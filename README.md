@@ -1,0 +1,86 @@
+# envoy-typescript
+
+An Envoy-compatible network proxy data plane implemented in TypeScript. The
+project follows Envoy's configuration model and upstream behavior, with the
+initial compatibility baseline set to Envoy v1.40.2.
+
+The runtime supports static bootstrap configuration, HTTP/1.1 and HTTP/2 routing
+and proxying, buffered request bodies, HTTP path and authority normalization,
+CORS, gRPC streams over HTTP/2, TCP proxy filter chains, downstream and upstream
+TLS, static and DNS-discovered upstream clusters, ordered aggregate-cluster failover,
+CDS cluster discovery, EDS endpoint assignments, RDS route tables, on-demand VHDS
+virtual hosts, LDS listeners, SDS certificates, validation contexts, generic HTTP
+credential secrets, and RTDS runtime layers through gRPC ADS with
+State-of-the-World or Delta discovery. Global LRS reports cluster, locality, and
+endpoint load through its own gRPC stream. Active HTTP, TCP, and gRPC health checks
+feed endpoint priority and healthy/degraded load balancing. Passive outlier
+detection ejects endpoints using consecutive failures, interval-based success
+rates and failure percentages, and configurable recovery backoff. Per-priority
+HTTP request circuit breakers apply concurrent
+request and retry limits, while HTTP/1.1 socket pools and HTTP/2 session pools
+bound connections and pending requests for each route priority. TCP proxy pools
+apply upstream connection and pending-connection limits. HTTP overflow responses
+include `x-envoy-overloaded`. The architecture is built to grow across Envoy
+listeners, filters, clusters, discovery, transport security, and observability.
+
+[Quick start](#quick-start) · [Guides](#guides) · [Development](#development) · [License](#license)
+
+## Quick start
+
+Use Node.js 22 or newer. Start a local upstream in one terminal.
+
+```sh
+node --input-type=module <<'EOF'
+import { createServer } from 'node:http';
+createServer((_, response) => response.end('Hello from the upstream'))
+  .listen(8080, '127.0.0.1');
+EOF
+```
+
+From the repository root, start the proxy in another terminal.
+
+```sh
+npm install
+npm run build
+npm start -- --config-path examples/bootstrap.yaml
+```
+
+Send a request through the example listener.
+
+```sh
+curl --fail --show-error http://127.0.0.1:10000/
+```
+
+The listener routes requests to the upstream at `127.0.0.1:8080`.
+
+## Guides
+
+[Guide index](docs/index.md)
+
+- [Architecture](docs/architecture.md)
+- [Configure a route](docs/routing.md)
+- [Upstream clusters](docs/clusters.md)
+- [Cluster and endpoint discovery with xDS](docs/xds.md)
+- [HTTP filters](docs/http-filters.md)
+- [TLS listeners](docs/tls-listeners.md)
+- [Library use](docs/library.md)
+- [Admin interface](docs/admin.md)
+- [Capabilities](docs/capabilities.md)
+
+## Development
+
+```sh
+npm install
+npm run check
+npm test
+```
+
+The install step builds the native TLS session-ticket adapter with the
+`node-gyp` shipped with npm. A C++20 compiler toolchain and Python 3 support the
+build across Node.js releases.
+
+See [UPSTREAM.md](UPSTREAM.md) for the upstream contract and [ROADMAP.md](ROADMAP.md) for project direction.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

@@ -1,0 +1,66 @@
+{
+  "name": "envoy-typescript",
+  "version": "0.1.0",
+  "description": "An Envoy-compatible network proxy data plane implemented in TypeScript.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    },
+    "./proxy": {
+      "types": "./dist/proxy.d.ts",
+      "import": "./dist/proxy.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "envoy-typescript": "./dist/cli.js"
+  },
+  "files": [
+    "binding.gyp",
+    "dist",
+    "src",
+    "scripts",
+    "native",
+    "README.md",
+    "ROADMAP.md",
+    "UPSTREAM.md",
+    "docs",
+    "examples",
+    "upstream",
+    "LICENSE"
+  ],
+  "scripts": {
+    "install": "node scripts/build-native.mjs",
+    "build:native": "node scripts/build-native.mjs",
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "re2js": ">=2.11.0",
+    "yaml": ">=2.8.1"
+  },
+  "devDependencies": {
+    "@babel/parser": ">=7.29.21",
+    "@types/node": ">=22.0.0",
+    "typescript": ">=5.9.0"
+  }
+}
