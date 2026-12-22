@@ -438,6 +438,46 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
       headerToMetadataConfig,
     )),
   ]);
+  const jsonToMetadataSelector = encodeStringField(1, 'tenant');
+  const jsonToMetadataPresentPair = Buffer.concat([
+    encodeStringField(1, 'envoy.lb'),
+    encodeStringField(2, 'tenant'),
+    encodeBytesField(3, encodeStringField(3, 'blue')),
+    encodeVarintField(4, 1),
+    encodeVarintField(5, 1),
+  ]);
+  const jsonToMetadataMissingPair = Buffer.concat([
+    encodeStringField(2, 'tenant'),
+    encodeBytesField(3, encodeDoubleField(2, 0)),
+    encodeVarintField(4, 2),
+  ]);
+  const jsonToMetadataRequestRule = Buffer.concat([
+    encodeBytesField(1, jsonToMetadataSelector),
+    encodeBytesField(2, jsonToMetadataPresentPair),
+    encodeBytesField(3, jsonToMetadataMissingPair),
+  ]);
+  const jsonToMetadataMatchRules = Buffer.concat([
+    encodeBytesField(1, jsonToMetadataRequestRule),
+    encodeStringField(2, 'application/json'),
+    encodeVarintField(3, 1),
+    encodeBytesField(4, encodeStringField(2, '^application/.+\\+json$')),
+  ]);
+  const jsonToMetadataResponseRule = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, 'result')),
+    encodeBytesField(2, encodeStringField(2, 'result')),
+  ]);
+  const jsonToMetadataResponseRules = encodeBytesField(1, jsonToMetadataResponseRule);
+  const jsonToMetadataConfig = Buffer.concat([
+    encodeBytesField(1, jsonToMetadataMatchRules),
+    encodeBytesField(2, jsonToMetadataResponseRules),
+  ]);
+  const jsonToMetadataFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.json_to_metadata'),
+    encodeBytesField(4, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata',
+      jsonToMetadataConfig,
+    )),
+  ]);
   const cdnLoopFilter = Buffer.concat([
     encodeStringField(1, 'envoy.filters.http.cdn_loop'),
     encodeBytesField(4, encodeAny(
@@ -611,6 +651,7 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
     encodeBytesField(5, decompressorFilter),
     encodeBytesField(5, healthCheckFilter),
     encodeBytesField(5, headerToMetadataFilter),
+    encodeBytesField(5, jsonToMetadataFilter),
     encodeBytesField(5, grpcStatsFilter),
     encodeBytesField(5, setFilterStateFilter),
     encodeBytesField(5, grpcHttp1BridgeFilter),
@@ -670,6 +711,36 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
       statsForAllMethods: false,
       enableUpstreamStats: true,
       replaceDotsInGrpcServiceName: true,
+    },
+  });
+  assert.deepEqual(listener.httpFilters.find((filter) => filter.kind === 'json_to_metadata'), {
+    kind: 'json_to_metadata',
+    enabled: true,
+    config: {
+      requestRules: {
+        rules: [{
+          selectors: ['tenant'],
+          onPresent: {
+            metadataNamespace: 'envoy.lb',
+            key: 'tenant',
+            value: 'blue',
+            type: 'STRING',
+            preserveExistingMetadataValue: true,
+          },
+          onMissing: { key: 'tenant', value: 0, type: 'NUMBER', preserveExistingMetadataValue: false },
+        }],
+        allowContentTypes: ['application/json'],
+        allowContentTypesRegex: '^application/.+\\+json$',
+        allowEmptyContentType: true,
+      },
+      responseRules: {
+        rules: [{
+          selectors: ['result'],
+          onPresent: { key: 'result', type: 'PROTOBUF_VALUE', preserveExistingMetadataValue: false },
+        }],
+        allowContentTypes: ['application/json'],
+        allowEmptyContentType: false,
+      },
     },
   });
   assert.deepEqual(listener.httpFilters.find((filter) => filter.kind === 'set_filter_state'), {
@@ -757,7 +828,7 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
   assert.equal(listener.virtualHosts[0].routes[0].action.cluster, 'backend');
   assert.deepEqual(listener.virtualHosts[0].routes[0].metadata, { 'envoy.billing': { scope: 'route' } });
   assert.deepEqual(listener.httpFilters.map(({ kind }) => kind), [
-    'local_rate_limit', 'compressor', 'decompressor', 'health_check', 'header_to_metadata', 'grpc_stats', 'set_filter_state', 'grpc_http1_bridge', 'cdn_loop', 'router',
+    'local_rate_limit', 'compressor', 'decompressor', 'health_check', 'header_to_metadata', 'json_to_metadata', 'grpc_stats', 'set_filter_state', 'grpc_http1_bridge', 'cdn_loop', 'router',
   ]);
   assert.deepEqual(listener.httpFilters[0].config.tokenBucket, {
     maxTokens: 4,
@@ -1798,6 +1869,63 @@ test('decodes BufferPerRoute Any configs with nested Buffer settings over RDS', 
   const decoded = parseXdsRouteConfiguration(decodeRouteConfiguration(routeConfiguration));
   assert.equal(decoded.virtualHosts[0].routes[0].bufferPerRouteConfig.disabled, false);
   assert.equal(decoded.virtualHosts[0].routes[0].bufferPerRouteConfig.maxRequestBytes, 4_096);
+});
+
+test('decodes JSON-to-Metadata route response rules from Any config over RDS', () => {
+  const selector = encodeStringField(1, 'account');
+  const onPresent = Buffer.concat([
+    encodeStringField(1, 'envoy.lb'),
+    encodeStringField(2, 'tenant'),
+  ]);
+  const rule = Buffer.concat([
+    encodeBytesField(1, selector),
+    encodeBytesField(2, onPresent),
+  ]);
+  const matchRules = encodeBytesField(1, rule);
+  const jsonToMetadata = encodeBytesField(2, matchRules);
+  const jsonToMetadataAny = encodeAny(
+    'type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata',
+    jsonToMetadata,
+  );
+  const typedFilterConfig = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.json_to_metadata'),
+    encodeBytesField(2, jsonToMetadataAny),
+  ]);
+  const routeMatch = encodeBytesField(1, encodeStringField(1, '/api'));
+  const route = Buffer.concat([
+    encodeBytesField(1, routeMatch),
+    encodeBytesField(2, encodeStringField(1, 'backend')),
+    encodeBytesField(13, typedFilterConfig),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'json-metadata-vhost'),
+    encodeStringField(2, 'api.example.test'),
+    encodeBytesField(3, route),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'json-metadata-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+
+  const decoded = parseXdsRouteConfiguration(decodeRouteConfiguration(routeConfiguration));
+  assert.deepEqual(decoded.virtualHosts[0].routes[0].jsonToMetadataPerRouteConfig, {
+    disabled: false,
+    config: {
+      responseRules: {
+        rules: [{
+          selectors: ['account'],
+          onPresent: {
+            metadataNamespace: 'envoy.lb',
+            key: 'tenant',
+            type: 'PROTOBUF_VALUE',
+            preserveExistingMetadataValue: false,
+          },
+        }],
+        allowContentTypes: ['application/json'],
+        allowEmptyContentType: false,
+      },
+    },
+  });
 });
 
 test('decodes Body Size Limit route disablement from Any config over RDS', () => {

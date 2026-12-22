@@ -487,6 +487,10 @@ export interface JsonToMetadataConfig {
   responseRules?: JsonToMetadataMatchRules;
 }
 
+export type JsonToMetadataPerRouteConfig =
+  | { disabled: true }
+  | { disabled: false; config: JsonToMetadataConfig };
+
 export interface SetMetadataConfig {
   entries: Array<{
     metadataNamespace: string;
@@ -701,6 +705,7 @@ export interface WeightedCluster {
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
+  jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
   hostRewriteLiteral?: string;
 }
 
@@ -812,6 +817,7 @@ export interface HttpRoute {
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
+  jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
   headerMutationPerRouteConfig?: HeaderMutationPerRouteConfig;
   legacyCorsPolicy?: CorsPolicy;
   retryPolicy?: RetryPolicy;
@@ -838,6 +844,7 @@ export interface VirtualHost {
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
+  jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
   headerMutationPerRouteConfig?: HeaderMutationPerRouteConfig;
   legacyCorsPolicy?: CorsPolicy;
   retryPolicy?: RetryPolicy;
@@ -902,6 +909,7 @@ export interface HttpListener {
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
+  jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
   headerMutationPerRouteConfig?: HeaderMutationPerRouteConfig;
   useRemoteAddress: boolean;
   skipXffAppend: boolean;
@@ -983,6 +991,7 @@ export interface DynamicRouteConfiguration {
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
+  jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
   headerMutationPerRouteConfig?: HeaderMutationPerRouteConfig;
 }
 
@@ -3519,6 +3528,155 @@ function parseHeaderToMetadataConfig(value: unknown, path: string): HeaderToMeta
   };
 }
 
+function parseJsonToMetadataKeyValue(value: unknown, path: string): JsonToMetadataKeyValue {
+  const pair = object(value, path);
+  validateProtoFields(pair, path, 'jsonToMetadataKeyValuePair');
+  const rawType = field(pair, 'type') ?? 'PROTOBUF_VALUE';
+  const types = ['PROTOBUF_VALUE', 'STRING', 'NUMBER'] as const;
+  const typeIndex = typeof rawType === 'number'
+    ? integer(rawType, `${path}.type`, 0, types.length - 1)
+    : types.indexOf(stringValue(rawType, `${path}.type`) as (typeof types)[number]);
+  if (typeIndex < 0) throw new ConfigurationError(`${path}.type must be PROTOBUF_VALUE, STRING, or NUMBER`);
+  const configuredValue = field(pair, 'value');
+  const key = requiredString(field(pair, 'key'), `${path}.key`);
+  if (key.length === 0) throw new ConfigurationError(`${path}.key must not be empty`);
+  return {
+    ...(field(pair, 'metadata_namespace') === undefined
+      ? {}
+      : { metadataNamespace: stringValue(field(pair, 'metadata_namespace'), `${path}.metadata_namespace`) }),
+    key,
+    ...(configuredValue === undefined ? {} : { value: configuredValue }),
+    type: types[typeIndex],
+    preserveExistingMetadataValue: booleanValue(
+      field(pair, 'preserve_existing_metadata_value'),
+      `${path}.preserve_existing_metadata_value`,
+      false,
+    ),
+  };
+}
+
+function parseJsonToMetadataRule(value: unknown, path: string): JsonToMetadataRule {
+  const rule = object(value, path);
+  validateProtoFields(rule, path, 'jsonToMetadataRule');
+  const selectors = array(field(rule, 'selectors'), `${path}.selectors`).map((selectorValue, index) => {
+    const selectorPath = `${path}.selectors[${index}]`;
+    const selector = object(selectorValue, selectorPath);
+    validateProtoFields(selector, selectorPath, 'jsonToMetadataSelector');
+    const key = requiredString(field(selector, 'key'), `${selectorPath}.key`);
+    if (key.length === 0) throw new ConfigurationError(`${selectorPath}.key must not be empty`);
+    return key;
+  });
+  if (selectors.length === 0) throw new ConfigurationError(`${path}.selectors must contain at least one key`);
+  const onPresentValue = field(rule, 'on_present');
+  const onMissingValue = field(rule, 'on_missing');
+  const onErrorValue = field(rule, 'on_error');
+  if (onPresentValue === undefined && onMissingValue === undefined) {
+    throw new ConfigurationError(`${path} must specify on_present or on_missing`);
+  }
+  const parseRequiredValue = (pairValue: unknown, pairPath: string, mode: 'on_missing' | 'on_error') => {
+    const pair = object(pairValue, pairPath);
+    if (field(pair, 'value') === undefined) {
+      throw new ConfigurationError(`${pairPath}.value is required for ${mode}`);
+    }
+    return parseJsonToMetadataKeyValue(pair, pairPath);
+  };
+  return {
+    selectors,
+    ...(onPresentValue === undefined
+      ? {}
+      : { onPresent: parseJsonToMetadataKeyValue(onPresentValue, `${path}.on_present`) }),
+    ...(onMissingValue === undefined
+      ? {}
+      : { onMissing: parseRequiredValue(onMissingValue, `${path}.on_missing`, 'on_missing') }),
+    ...(onErrorValue === undefined
+      ? {}
+      : { onError: parseRequiredValue(onErrorValue, `${path}.on_error`, 'on_error') }),
+  };
+}
+
+function parseJsonToMetadataMatchRules(value: unknown, path: string): JsonToMetadataMatchRules {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'jsonToMetadataMatchRules');
+  const configuredContentTypes = field(config, 'allow_content_types');
+  const configuredAllowContentTypes = configuredContentTypes === undefined
+    ? ['application/json']
+    : array(configuredContentTypes, `${path}.allow_content_types`).map((contentType, index) =>
+      requiredString(contentType, `${path}.allow_content_types[${index}]`));
+  const allowContentTypes = configuredAllowContentTypes.length === 0
+    ? ['application/json']
+    : configuredAllowContentTypes;
+  if (allowContentTypes.some((contentType) => contentType.length === 0)) {
+    throw new ConfigurationError(`${path}.allow_content_types entries must not be empty`);
+  }
+  const rules = field(config, 'rules') === undefined
+    ? []
+    : array(field(config, 'rules'), `${path}.rules`).map((rule, index) =>
+      parseJsonToMetadataRule(rule, `${path}.rules[${index}]`));
+  if (rules.length === 0) throw new ConfigurationError(`${path}.rules must contain at least one rule`);
+  const contentTypesRegexValue = field(config, 'allow_content_types_regex');
+  return {
+    rules,
+    allowContentTypes,
+    ...(contentTypesRegexValue === undefined
+      ? {}
+      : { allowContentTypesRegex: parseRegexMatcher(contentTypesRegexValue, `${path}.allow_content_types_regex`) }),
+    allowEmptyContentType: booleanValue(field(config, 'allow_empty_content_type'), `${path}.allow_empty_content_type`, false),
+  };
+}
+
+function parseJsonToMetadataConfig(value: unknown, path: string): JsonToMetadataConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'jsonToMetadataFilter');
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string'
+    || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata') {
+    throw new ConfigurationError(`${path} must identify envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata`);
+  }
+  const requestRules = field(config, 'request_rules');
+  const responseRules = field(config, 'response_rules');
+  if (requestRules === undefined && responseRules === undefined) {
+    throw new ConfigurationError(`${path} must specify request_rules or response_rules`);
+  }
+  return {
+    ...(requestRules === undefined
+      ? {}
+      : { requestRules: parseJsonToMetadataMatchRules(requestRules, `${path}.request_rules`) }),
+    ...(responseRules === undefined
+      ? {}
+      : { responseRules: parseJsonToMetadataMatchRules(responseRules, `${path}.response_rules`) }),
+  };
+}
+
+function parseJsonToMetadataPerRouteConfig(value: unknown, path: string): JsonToMetadataPerRouteConfig | undefined {
+  if (value === undefined) return undefined;
+  const configs = object(value, path);
+  const entries = Object.entries(configs);
+  const unsupported = entries.find(([name]) => !supportedHttpPerFilterConfigNames.has(name));
+  if (unsupported !== undefined) {
+    throw new ConfigurationError(`${path}.${unsupported[0]} requires its HTTP filter behavior`);
+  }
+  const entry = entries.find(([name]) => name === 'envoy.filters.http.json_to_metadata');
+  if (entry === undefined) return undefined;
+  const configPath = `${path}.${entry[0]}`;
+  const config = object(entry[1], configPath);
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string') {
+    throw new ConfigurationError(`${configPath} must identify a JSON-to-Metadata per-route configuration`);
+  }
+  if (typeUrl.split('/').at(-1) === 'envoy.config.route.v3.FilterConfig') {
+    validateProtoFields(config, configPath, 'filterConfig');
+    const disabled = booleanValue(field(config, 'disabled'), `${configPath}.disabled`, false);
+    booleanValue(field(config, 'is_optional'), `${configPath}.is_optional`, false);
+    if (disabled) return { disabled: true };
+    const nestedConfig = field(config, 'config');
+    if (nestedConfig === undefined) {
+      throw new ConfigurationError(`${configPath}.config is required when the filter is enabled`);
+    }
+    return { disabled: false, config: parseJsonToMetadataConfig(nestedConfig, `${configPath}.config`) };
+  }
+  return { disabled: false, config: parseJsonToMetadataConfig(config, configPath) };
+}
+
 function parseSetMetadataConfig(value: unknown, path: string): SetMetadataConfig {
   const config = object(value, path);
   validateProtoFields(config, path, 'setMetadataFilter');
@@ -4256,6 +4414,7 @@ const supportedHttpPerFilterConfigNames = new Set([
   'envoy.filters.http.csrf',
   'envoy.filters.http.fault',
   'envoy.filters.http.header_mutation',
+  'envoy.filters.http.json_to_metadata',
   'envoy.filters.http.compressor',
   'envoy.filters.http.local_ratelimit',
   'envoy.filters.http.rbac',
@@ -6637,6 +6796,10 @@ function parseWeightedClusters(value: unknown, path: string): { clusters: Weight
       field(config, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
     );
+    const jsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(
+      field(config, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
     const headerMutationPerRouteConfig = parseHeaderMutationPerRouteConfig(
       field(config, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
@@ -6657,6 +6820,7 @@ function parseWeightedClusters(value: unknown, path: string): { clusters: Weight
       ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
       ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
       ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
+      ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
       ...(typeof hostRewriteValue === 'string' && hostRewriteValue.length > 0 ? { hostRewriteLiteral: hostRewriteValue } : {}),
     };
   });
@@ -7205,6 +7369,20 @@ function parseHttpFilterChain(value: unknown, path: string): {
       });
       continue;
     }
+    if (name === 'envoy.filters.http.json_to_metadata') {
+      const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
+      booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
+      const jsonToMetadataConfigValue = field(httpFilter, 'typed_config');
+      if (jsonToMetadataConfigValue === undefined) {
+        throw new ConfigurationError(`${filterPath}.typed_config must identify envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata`);
+      }
+      parsedHttpFilters.push({
+        kind: 'json_to_metadata',
+        enabled: !disabled,
+        config: parseJsonToMetadataConfig(jsonToMetadataConfigValue, `${filterPath}.typed_config`),
+      });
+      continue;
+    }
     if (name === 'envoy.filters.http.set_metadata') {
       const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
       booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
@@ -7556,6 +7734,10 @@ function parseRoute(
     field(route, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
   );
+  const jsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(
+    field(route, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
   rejectConfiguredFields(route, path, ['route_specifiers'], 'its route behavior');
   const requestBodyBufferLimits = parseRequestBodyBufferLimits(route, path);
   if (action === 'redirect') {
@@ -7627,6 +7809,7 @@ function parseRoute(
       ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
       ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
       ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
+      ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
       ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
       ...requestBodyBufferLimits,
       action: {
@@ -7679,6 +7862,7 @@ function parseRoute(
       ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
       ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
       ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
+      ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
       ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
       ...requestBodyBufferLimits,
     };
@@ -7838,6 +8022,7 @@ function parseRoute(
     ...(bodySizeLimitPerRouteConfig === undefined ? {} : { bodySizeLimitPerRouteConfig }),
     ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
     ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
+    ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
     ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
     ...(legacyCorsPolicy === undefined ? {} : { legacyCorsPolicy }),
     ...requestBodyBufferLimits,
@@ -7935,6 +8120,10 @@ function parseVirtualHosts(
       field(host, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
     );
+    const jsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(
+      field(host, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
     const headerMutationPerRouteConfig = parseHeaderMutationPerRouteConfig(
       field(host, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
@@ -8009,6 +8198,7 @@ function parseVirtualHosts(
       ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
       ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
       ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
+    ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
       ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
       ...(legacyCorsPolicy === undefined ? {} : { legacyCorsPolicy }),
       ...requestBodyBufferLimits,
@@ -8099,6 +8289,10 @@ export function parseXdsRouteConfiguration(
     field(routeConfig, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
   );
+  const jsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(
+    field(routeConfig, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
   const headerMutationPerRouteConfig = parseHeaderMutationPerRouteConfig(
     field(routeConfig, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
@@ -8159,6 +8353,7 @@ export function parseXdsRouteConfiguration(
     ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
     ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
     ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
+      ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
     ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
   };
 }
@@ -8967,6 +9162,7 @@ function parseHttpFilter(
   const routeConfigBodySizeLimitPerRouteConfig = parseBodySizeLimitPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
   const routeConfigLocalRateLimitPerRouteConfig = parseLocalRateLimitPerFilterConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
   const routeConfigRbacPerRouteConfig = parseRbacPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
+  const routeConfigJsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
   rejectConfiguredFields(
     routeConfig,
     `${path}.typed_config.route_config`,
@@ -9063,6 +9259,7 @@ function parseHttpFilter(
     ...(routeConfigBodySizeLimitPerRouteConfig === undefined ? {} : { bodySizeLimitPerRouteConfig: routeConfigBodySizeLimitPerRouteConfig }),
     ...(routeConfigLocalRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig: routeConfigLocalRateLimitPerRouteConfig }),
     ...(routeConfigRbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig: routeConfigRbacPerRouteConfig }),
+    ...(routeConfigJsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig: routeConfigJsonToMetadataPerRouteConfig }),
     ...(routeConfigCompressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig: routeConfigCompressorPerRouteConfig }),
     ...(routeConfigHeaderMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig: routeConfigHeaderMutationPerRouteConfig }),
     upgradeConfigs,

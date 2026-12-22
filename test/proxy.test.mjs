@@ -284,6 +284,16 @@ function headerToMetadataFilter(config) {
   };
 }
 
+function jsonToMetadataFilter(config) {
+  return {
+    name: 'envoy.filters.http.json_to_metadata',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata',
+      ...config,
+    },
+  };
+}
+
 function credentialInjectorFilter(secretName, {
   overwrite = false,
   allowRequestWithoutCredential = false,
@@ -21382,6 +21392,338 @@ test('uses Override Host header and dynamic metadata sources and records the sel
   } finally {
     await proxy.stop();
     await Promise.all([upstreamA, upstreamB].map((server) => new Promise((resolve) => server.close(resolve))));
+  }
+});
+
+test('uses request JSON metadata for dynamic-metadata route selection and forwards the buffered body', async () => {
+  const receivedBodies = [];
+  const makeUpstream = (name) => createHttpServer((request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => {
+      receivedBodies.push({ name, body: Buffer.concat(chunks).toString('utf8') });
+      response.end(name);
+    });
+  });
+  const upstreamA = makeUpstream('blue');
+  const upstreamB = makeUpstream('fallback');
+  const portA = await start(upstreamA);
+  const portB = await start(upstreamB);
+  const bootstrap = httpBootstrap(portA);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const virtualHost = hcm.route_config.virtual_hosts[0];
+  const routeIndex = virtualHost.routes.findIndex((route) => route.route?.cluster === 'backend');
+  const route = virtualHost.routes[routeIndex];
+  const blueRoute = structuredClone(route);
+  blueRoute.name = 'tenant-blue';
+  blueRoute.match.dynamic_metadata = [{
+    filter: 'envoy.lb',
+    path: [{ key: 'tenant' }],
+    value: { string_match: { exact: 'blue' } },
+  }];
+  const fallbackRoute = structuredClone(route);
+  fallbackRoute.name = 'tenant-fallback';
+  fallbackRoute.route.cluster = 'backend-fallback';
+  virtualHost.routes.splice(routeIndex, 1, blueRoute, fallbackRoute);
+  bootstrap.static_resources.clusters.push({
+    name: 'backend-fallback',
+    type: 'STATIC',
+    connect_timeout: '5s',
+    lb_policy: 'ROUND_ROBIN',
+    load_assignment: {
+      cluster_name: 'backend-fallback',
+      endpoints: [{
+        lb_endpoints: [{
+          endpoint: { address: { socket_address: { address: '127.0.0.1', port_value: portB } } },
+        }],
+      }],
+    },
+  });
+  hcm.http_filters.unshift(
+    gzipDecompressorFilter(),
+    jsonToMetadataFilter({
+      request_rules: {
+        rules: [{
+          selectors: [{ key: 'tenant' }],
+          on_present: { metadata_namespace: 'envoy.lb', key: 'tenant' },
+        }],
+      },
+    }),
+  );
+
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const send = (tenant) => sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      body: gzipSync(JSON.stringify({ tenant })),
+    });
+    const blue = await send('blue');
+    assert.equal(blue.status, 200);
+    assert.equal(blue.body, 'blue');
+    const fallback = await send('green');
+    assert.equal(fallback.status, 200);
+    assert.equal(fallback.body, 'fallback');
+    assert.deepEqual(receivedBodies, [
+      { name: 'blue', body: '{"tenant":"blue"}' },
+      { name: 'fallback', body: '{"tenant":"green"}' },
+    ]);
+  } finally {
+    await proxy.stop();
+    await Promise.all([upstreamA, upstreamB].map((server) => new Promise((resolve) => server.close(resolve))));
+  }
+});
+
+test('uses buffered response JSON metadata in response header filters and applies route overrides', async () => {
+  const upstream = createHttpServer(async (_request, response) => {
+    response.setHeader('content-type', 'application/json');
+    response.setHeader('content-encoding', 'gzip');
+    response.end(gzipSync(JSON.stringify({ tenant: 'global', account: 'route' })));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const virtualHost = hcm.route_config.virtual_hosts[0];
+  const apiRoute = virtualHost.routes.find((route) => route.route?.cluster === 'backend');
+  apiRoute.typed_per_filter_config = {
+    'envoy.filters.http.json_to_metadata': {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata',
+      response_rules: {
+        rules: [{
+          selectors: [{ key: 'account' }],
+          on_present: { metadata_namespace: 'envoy.lb', key: 'tenant' },
+        }],
+      },
+    },
+  };
+  virtualHost.routes.unshift({
+    match: { prefix: '/global' },
+    route: { cluster: 'backend' },
+  });
+  hcm.http_filters.unshift(
+    {
+      name: 'envoy.filters.http.header_mutation',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation',
+        mutations: {
+          response_mutations: [{
+            append: {
+              header: {
+                key: 'x-json-tenant',
+                value: '%DYNAMIC_METADATA(envoy.lb:tenant)%',
+              },
+            },
+          }],
+        },
+      },
+    },
+    jsonToMetadataFilter({
+      response_rules: {
+        rules: [{
+          selectors: [{ key: 'tenant' }],
+          on_present: { metadata_namespace: 'envoy.lb', key: 'tenant' },
+        }],
+      },
+    }),
+    gzipDecompressorFilter(),
+  );
+
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const routeOverride = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(routeOverride.status, 200);
+    assert.equal(routeOverride.headers['x-json-tenant'], 'route');
+    assert.equal(routeOverride.headers['content-encoding'], undefined);
+    assert.equal(routeOverride.body, JSON.stringify({ tenant: 'global', account: 'route' }));
+
+    const global = await sendHttp(listener.port, {
+      host: 'api.example.test',
+      path: '/global',
+    });
+    assert.equal(global.status, 200);
+    assert.equal(global.headers['x-json-tenant'], 'global');
+    assert.equal(global.body, JSON.stringify({ tenant: 'global', account: 'route' }));
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('streams non-JSON responses without waiting for the body when JSON metadata rules do not match', async () => {
+  let finishUpstreamResponse;
+  const upstream = createHttpServer((_request, response) => {
+    response.setHeader('content-type', 'text/event-stream');
+    response.flushHeaders();
+    response.write('first event\n');
+    finishUpstreamResponse = () => response.end('second event\n');
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.http_filters.unshift(jsonToMetadataFilter({
+    response_rules: {
+      rules: [{
+        selectors: [{ key: 'tenant' }],
+        on_present: { metadata_namespace: 'envoy.lb', key: 'tenant' },
+      }],
+    },
+  }));
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const firstChunk = new Promise((resolve, reject) => {
+      const request = httpRequest({
+        hostname: '127.0.0.1',
+        port: listener.port,
+        method: 'POST',
+        path: '/api/items?limit=2',
+        headers: { host: 'api.example.test' },
+      }, (response) => {
+        const timeout = setTimeout(() => reject(new Error('timed out waiting for the streamed response chunk')), 1_000);
+        response.once('data', (chunk) => {
+          clearTimeout(timeout);
+          resolve({ status: response.statusCode, chunk: Buffer.from(chunk).toString('utf8') });
+        });
+        response.once('error', (error) => {
+          clearTimeout(timeout);
+          reject(error);
+        });
+      });
+      request.once('error', reject);
+      request.end();
+    });
+    const streamed = await firstChunk;
+    assert.equal(streamed.status, 200);
+    assert.equal(streamed.chunk, 'first event\n');
+  } finally {
+    finishUpstreamResponse?.();
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('buffers a response when an earlier response filter changes Content-Type for JSON metadata extraction', async () => {
+  const upstream = createHttpServer((_request, response) => {
+    response.setHeader('content-type', 'text/plain');
+    response.end(JSON.stringify({ tenant: 'promoted' }));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const headerMutationFilter = (mutations) => ({
+    name: 'envoy.filters.http.header_mutation',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation',
+      mutations: { response_mutations: mutations },
+    },
+  });
+  hcm.http_filters.unshift(
+    headerMutationFilter([{
+      append: {
+        header: { key: 'x-json-tenant', value: '%DYNAMIC_METADATA(envoy.lb:tenant)%' },
+      },
+    }]),
+    jsonToMetadataFilter({
+      response_rules: {
+        rules: [{
+          selectors: [{ key: 'tenant' }],
+          on_present: { metadata_namespace: 'envoy.lb', key: 'tenant' },
+        }],
+      },
+    }),
+    headerMutationFilter([{
+      append: {
+        header: { key: 'content-type', value: 'application/json' },
+        append_action: 'OVERWRITE_IF_EXISTS_OR_ADD',
+      },
+    }]),
+  );
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers['x-json-tenant'], 'promoted');
+    assert.equal(response.headers['content-type'], 'application/json');
+    assert.equal(response.body, JSON.stringify({ tenant: 'promoted' }));
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('applies response JSON metadata after the final retried upstream attempt', async () => {
+  let attempts = 0;
+  const upstream = createHttpServer((_request, response) => {
+    attempts += 1;
+    response.setHeader('content-type', 'application/json');
+    if (attempts === 1) {
+      response.statusCode = 503;
+      response.end(JSON.stringify({ tenant: 'retry' }));
+      return;
+    }
+    response.end(JSON.stringify({ tenant: 'final' }));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const route = hcm.route_config.virtual_hosts[0].routes.find((candidate) => candidate.route?.cluster === 'backend');
+  route.route.retry_policy = { retry_on: '5xx', num_retries: 1 };
+  hcm.http_filters.unshift(
+    {
+      name: 'envoy.filters.http.header_mutation',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation',
+        mutations: {
+          response_mutations: [{
+            append: {
+              header: { key: 'x-json-tenant', value: '%DYNAMIC_METADATA(envoy.lb:tenant)%' },
+            },
+          }],
+        },
+      },
+    },
+    jsonToMetadataFilter({
+      response_rules: {
+        rules: [{
+          selectors: [{ key: 'tenant' }],
+          on_present: { metadata_namespace: 'envoy.lb', key: 'tenant' },
+        }],
+      },
+    }),
+  );
+
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const result = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers['x-json-tenant'], 'final');
+    assert.equal(result.body, JSON.stringify({ tenant: 'final' }));
+    assert.equal(attempts, 2);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
   }
 });
 

@@ -18,8 +18,9 @@ import { selectRandomSubsetEndpointIndices } from './random-subsetting.js';
 import { countCdnLoopOccurrences } from './cdn-loop.js';
 
 const processLoadBalancingClientIdentity = randomUUID();
-import { bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost, validateClusterReferences, validateEndpointHealthCheckCompatibility, validateUdpProxyClusters, type ActiveHealthCheck, type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy, type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig, type CorsPolicy, type DownstreamTlsConfig, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig, type FilterMetadata, type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher, type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate, type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig, type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer, type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig, type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig, type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener, type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy, type HttpRoute, type HttpUpgradeConfig, type ListenerFilterChainMatch, type ListenerFilterSettings, type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress, type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain, type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation, type RequestMirrorHeaderMutation, type RequestMirrorPolicy, type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference, type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy, type TlsDataSource, type TlsTrustChainVerification, type UdpListener, type UdpMatcher, type UdpMatcherContext, type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type UpstreamTlsConfig, type VirtualHost, type WeightedCluster, type XdsResourceLocator } from './config.js';
+import { bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost, validateClusterReferences, validateEndpointHealthCheckCompatibility, validateUdpProxyClusters, type ActiveHealthCheck, type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy, type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig, type CorsPolicy, type DownstreamTlsConfig, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig, type FilterMetadata, type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher, type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate, type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig, type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer, type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig, type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig, type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener, type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy, type HttpRoute, type HttpUpgradeConfig, type JsonToMetadataPerRouteConfig, type ListenerFilterChainMatch, type ListenerFilterSettings, type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress, type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain, type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation, type RequestMirrorHeaderMutation, type RequestMirrorPolicy, type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference, type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy, type TlsDataSource, type TlsTrustChainVerification, type UdpListener, type UdpMatcher, type UdpMatcherContext, type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type UpstreamTlsConfig, type VirtualHost, type WeightedCluster, type XdsResourceLocator } from './config.js';
 import { applyHeaderToMetadataRules } from './header-to-metadata.js';
+import { applyJsonToMetadataRules, jsonToMetadataContentTypeAllowed } from './json-to-metadata.js';
 import { injectGenericCredential } from './credential-injector.js';
 import { applyIpTagging } from './ip-tagging.js';
 import { applySetMetadata, applySetTypedMetadata } from './set-metadata.js';
@@ -2868,6 +2869,7 @@ function applyHttpFilterResponseHeaders(
   rawResponseHeaders?: IncomingHttpHeaders,
   bodyLength?: number,
   responseIsUpgrade = false,
+  responseBody?: Uint8Array,
 ): IncomingHttpHeaders {
   if (responseCode !== undefined && corsContext !== undefined) corsContext.responseCode = responseCode;
   if (responseCode !== undefined && corsContext?.recordHealthCheckResponse !== undefined
@@ -3044,6 +3046,26 @@ function applyHttpFilterResponseHeaders(
           statsPrefix: gzipDecompressorStatsPrefix(listener, 'response'),
         });
       }
+    } else if (filter.kind === 'json_to_metadata' && filter.enabled && filter.config.responseRules !== undefined
+      && corsContext !== undefined) {
+      let bodyForFilter = responseBody;
+      if (bodyForFilter !== undefined && (corsContext.responseBodyTransforms?.length ?? 0) > 0) {
+        try {
+          bodyForFilter = transformBodySync(Buffer.from(bodyForFilter), corsContext.responseBodyTransforms);
+        } catch {
+          bodyForFilter = Buffer.from('{');
+        }
+      }
+      const result = applyJsonToMetadataRules(
+        output,
+        bodyForFilter,
+        corsContext.dynamicMetadata ?? new Map(),
+        filter.config.responseRules,
+        'response',
+        listener.statPrefix,
+        corsContext.recordCounter,
+      );
+      corsContext.dynamicMetadata = result.dynamicMetadata;
     } else if (filter.kind === 'header_mutation' && filter.enabled) {
       output = applyHeaderMutations(output, [filter.mutations], 'response', {
         request: corsContext?.request,
@@ -3079,10 +3101,12 @@ function responseFilterContext(
   const compressor = filters?.find((filter) => filter.kind === 'compressor');
   const decompressor = filters?.find((filter) => filter.kind === 'decompressor');
   const healthCheck = filters?.find((filter) => filter.kind === 'health_check');
+  const jsonToMetadata = filters?.find((filter) => filter.kind === 'json_to_metadata');
   if (filters === undefined
     || compressor?.kind !== 'compressor'
       && decompressor?.kind !== 'decompressor'
-      && healthCheck?.kind !== 'health_check') return undefined;
+      && healthCheck?.kind !== 'health_check'
+      && jsonToMetadata?.kind !== 'json_to_metadata') return undefined;
   const acceptEncoding = requestHeaders === undefined ? undefined : firstHeaderValue(requestHeaders, 'accept-encoding');
   return {
     originAllowed: false,
@@ -5093,6 +5117,9 @@ interface HttpRequestFilterPreview {
   preferEffectiveHeaderMatches: boolean;
   ipTaggingRuntimeEnabled: Map<HttpFilterConfig, boolean>;
   credentialDenied: boolean;
+  bufferedRequestBody?: Buffer;
+  bufferFailure?: Exclude<BufferRequestBodyResult, { kind: 'buffered' }>;
+  jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
 }
 
 function previewRequestHttpFilters(
@@ -5102,6 +5129,9 @@ function previewRequestHttpFilters(
   runtimeLayers: ProxyConfig['runtimeLayers'],
   credentialValues: ReadonlyMap<string, Buffer>,
   upgradeType?: string,
+  bufferedRequestBody?: Buffer,
+  bodyBufferFailed = false,
+  jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig,
 ): HttpRequestFilterPreview {
   const configuredHttpFilters = upgradeFilterConfig(listener, upgradeType)?.filters ?? listener.httpFilters;
   const hasRequestPath = request.method !== 'CONNECT'
@@ -5113,6 +5143,9 @@ function previewRequestHttpFilters(
   let preferEffectiveHeaderMatches = request.headers['x-envoy-ip-tags'] !== undefined
     && headers['x-envoy-ip-tags'] === undefined;
   let dynamicMetadata = new Map<string, Record<string, unknown>>();
+  let previewBody = bufferedRequestBody;
+  let previewBodyBufferFailed = bodyBufferFailed;
+  const previewBodyTransforms: HttpBodyTransform[] = [];
   const filterState = new Map<string, string>();
   let routeFilterState = new Map<string, string>();
   const ipTaggingRuntimeEnabled = new Map<HttpFilterConfig, boolean>();
@@ -5131,6 +5164,31 @@ function previewRequestHttpFilters(
       effectiveHeaders = result.headers;
       dynamicMetadata = result.dynamicMetadata;
       if (result.removedHeaders.length > 0) preferEffectiveHeaderMatches = true;
+    } else if (filter.kind === 'json_to_metadata') {
+      if (jsonToMetadataPerRouteConfig?.disabled === true) continue;
+      const config = jsonToMetadataPerRouteConfig?.disabled === false
+        ? jsonToMetadataPerRouteConfig.config
+        : filter.config;
+      if (config.requestRules !== undefined) {
+        if (previewBody !== undefined && previewBodyTransforms.length > 0) {
+          try {
+            previewBody = transformBodySync(previewBody, previewBodyTransforms);
+          } catch {
+            previewBody = Buffer.from('{');
+            previewBodyBufferFailed = true;
+          }
+          previewBodyTransforms.length = 0;
+        }
+        const result = applyJsonToMetadataRules(
+          effectiveHeaders,
+          previewBodyBufferFailed ? Buffer.from('{') : previewBody,
+          dynamicMetadata,
+          config.requestRules,
+          'request',
+          listener.statPrefix,
+        );
+        dynamicMetadata = result.dynamicMetadata;
+      }
     } else if (filter.kind === 'set_metadata') {
       dynamicMetadata = applySetMetadata(filter.config, dynamicMetadata);
     } else if (filter.kind === 'set_filter_state' && filter.enabled) {
@@ -5179,6 +5237,46 @@ function previewRequestHttpFilters(
         delete effectiveHeaders['content-length'];
         preferEffectiveHeaderMatches = true;
       }
+      if (!isHttp2Request(request) && upgradedProtobuf && requestHasBody(request, effectiveHeaders)) {
+        previewBodyTransforms.push({
+          kind: 'grpc_frame_encode',
+          maxBytes: listener.perConnectionBufferLimitBytes ?? 1_048_576,
+        });
+      }
+    } else if (filter.kind === 'body_size_limit') {
+      previewBodyTransforms.push({ kind: 'body_size_limit', maxRequestBytes: filter.config.maxRequestBytes });
+    } else if (filter.kind === 'compressor') {
+      if (filter.config.requestEnabled && requestCompressionEligible(request, effectiveHeaders, filter.config)) {
+        effectiveHeaders['content-encoding'] = 'gzip';
+        delete effectiveHeaders['content-length'];
+        previewBodyTransforms.push({ kind: 'compress', config: filter.config.gzip });
+      }
+    } else if (filter.kind === 'decompressor') {
+      const shouldDecompress = requestDecompressionEligible(request, headers, effectiveHeaders, filter.config);
+      if (filter.config.responseEnabled && filter.config.advertiseAcceptEncoding) {
+        effectiveHeaders['accept-encoding'] = addEncodingToAcceptEncoding(
+          firstHeaderValue(effectiveHeaders, 'accept-encoding'),
+          'gzip',
+        );
+      }
+      if (shouldDecompress) {
+        removeFirstContentEncoding(effectiveHeaders);
+        delete effectiveHeaders['content-length'];
+        previewBodyTransforms.push({ kind: 'decompress', config: filter.config.gzip, statsPrefix: '' });
+      }
+    } else if (filter.kind === 'grpc_web') {
+      const contentType = firstHeaderValue(effectiveHeaders, 'content-type');
+      if (contentType !== undefined && grpcWebRequestContentTypes.has(contentType)) {
+        const textRequest = contentType === 'application/grpc-web-text'
+          || contentType === 'application/grpc-web-text+proto';
+        delete effectiveHeaders['content-length'];
+        effectiveHeaders['content-type'] = 'application/grpc';
+        effectiveHeaders.te = 'trailers';
+        if ((firstHeaderValue(effectiveHeaders, 'grpc-accept-encoding') ?? '') === '') {
+          effectiveHeaders['grpc-accept-encoding'] = 'identity';
+        }
+        if (textRequest) previewBodyTransforms.push({ kind: 'grpc_web_text_decode' });
+      }
     }
   }
   return {
@@ -5188,7 +5286,124 @@ function previewRequestHttpFilters(
     preferEffectiveHeaderMatches,
     ipTaggingRuntimeEnabled,
     credentialDenied,
+    ...(bufferedRequestBody === undefined ? {} : { bufferedRequestBody }),
   };
+}
+
+function jsonToMetadataHasRequestRules(
+  config: JsonToMetadataPerRouteConfig | undefined,
+): boolean {
+  return config?.disabled === false
+    && config.config.requestRules !== undefined
+    && config.config.requestRules.rules.length > 0;
+}
+
+function listenerHasJsonToMetadataRequestRules(
+  listener: HttpListener,
+  upgradeType?: string,
+): boolean {
+  const filters = upgradeFilterConfig(listener, upgradeType)?.filters ?? listener.httpFilters ?? [];
+  if (filters.some((filter) => filter.kind === 'json_to_metadata' && filter.enabled
+    && filter.config.requestRules !== undefined
+    && filter.config.requestRules.rules.length > 0)) return true;
+  if (jsonToMetadataHasRequestRules(listener.jsonToMetadataPerRouteConfig)) return true;
+  for (const virtualHost of listener.virtualHosts) {
+    if (jsonToMetadataHasRequestRules(virtualHost.jsonToMetadataPerRouteConfig)) return true;
+    for (const route of virtualHost.routes) {
+      if (jsonToMetadataHasRequestRules(route.jsonToMetadataPerRouteConfig)) return true;
+      if (route.action.kind === 'weighted_clusters'
+        && route.action.clusters.some((cluster) => jsonToMetadataHasRequestRules(cluster.jsonToMetadataPerRouteConfig))) return true;
+    }
+  }
+  return false;
+}
+
+async function previewRequestHttpFiltersWithBody(
+  listener: HttpListener,
+  request: ProxyHttpRequest,
+  headers: IncomingHttpHeaders,
+  runtimeLayers: ProxyConfig['runtimeLayers'],
+  credentialValues: ReadonlyMap<string, Buffer>,
+  upgradeType?: string,
+): Promise<HttpRequestFilterPreview> {
+  let bufferedRequestBody: Buffer | undefined;
+  let bufferFailure: Exclude<BufferRequestBodyResult, { kind: 'buffered' }> | undefined;
+  if (listenerHasJsonToMetadataRequestRules(listener, upgradeType) && requestHasBody(request, headers)) {
+    const result = await bufferRequestBody(
+      request,
+      [],
+      Number.MAX_SAFE_INTEGER,
+      () => undefined,
+    );
+    if (result.kind === 'buffered') bufferedRequestBody = result.body;
+    else bufferFailure = result;
+  }
+  const preview = previewRequestHttpFilters(
+    listener,
+    request,
+    headers,
+    runtimeLayers,
+    credentialValues,
+    upgradeType,
+    bufferedRequestBody,
+    bufferFailure !== undefined,
+  );
+  if (bufferFailure !== undefined) preview.bufferFailure = bufferFailure;
+  return preview;
+}
+
+function refreshRouteForJsonToMetadataPerRouteConfig(
+  listener: HttpListener,
+  request: ProxyHttpRequest,
+  headers: IncomingHttpHeaders,
+  runtimeLayers: ProxyConfig['runtimeLayers'],
+  credentialValues: ReadonlyMap<string, Buffer>,
+  preview: HttpRequestFilterPreview,
+  virtualHost: VirtualHost | undefined,
+  initialRoute: HttpRoute | undefined,
+  upgradeType?: string,
+): { preview: HttpRequestFilterPreview; route: HttpRoute | undefined; weightedCluster: WeightedCluster | undefined } {
+  const initialWeightedCluster = initialRoute?.action.kind === 'weighted_clusters'
+    ? selectWeightedCluster(initialRoute.action, preview.headers, request, initialRoute.hashPolicies ?? [], runtimeLayers)
+    : undefined;
+  const jsonToMetadataPerRouteConfig = [
+    initialWeightedCluster?.jsonToMetadataPerRouteConfig,
+    initialRoute?.jsonToMetadataPerRouteConfig,
+    virtualHost?.jsonToMetadataPerRouteConfig,
+    listener.jsonToMetadataPerRouteConfig,
+  ].find((config): config is JsonToMetadataPerRouteConfig => config !== undefined);
+  if (jsonToMetadataPerRouteConfig === undefined) {
+    return { preview, route: initialRoute, weightedCluster: initialWeightedCluster };
+  }
+  const refreshedPreview = previewRequestHttpFilters(
+    listener,
+    request,
+    headers,
+    runtimeLayers,
+    credentialValues,
+    upgradeType,
+    preview.bufferedRequestBody,
+    preview.bufferFailure !== undefined,
+    jsonToMetadataPerRouteConfig,
+  );
+  refreshedPreview.jsonToMetadataPerRouteConfig = jsonToMetadataPerRouteConfig;
+  if (preview.bufferFailure !== undefined) refreshedPreview.bufferFailure = preview.bufferFailure;
+  const route = selectVirtualHostRoute(
+    virtualHost,
+    request,
+    refreshedPreview.headers,
+    listener.ignorePathParametersInPathMatching,
+    runtimeLayers,
+    (upgradeFilterConfig(listener, upgradeType)?.filters ?? listener.httpFilters)?.some((filter) =>
+      filter.kind === 'grpc_web' && filter.enabled) === true,
+    listener.addUserAgent === true || listener.useRemoteAddress || refreshedPreview.preferEffectiveHeaderMatches,
+    refreshedPreview.dynamicMetadata,
+    refreshedPreview.filterState,
+  );
+  const weightedCluster = route?.action.kind === 'weighted_clusters'
+    ? selectWeightedCluster(route.action, refreshedPreview.headers, request, route.hashPolicies ?? [], runtimeLayers)
+    : undefined;
+  return { preview: refreshedPreview, route, weightedCluster };
 }
 
 function headerMatches(
@@ -6912,7 +7127,16 @@ function responseError(
     : responseHeaders;
   const filteredHeaders = listener === undefined
     ? applyCorsResponseHeaders(outputHeaders, filterContext)
-    : applyHttpFilterResponseHeaders(listener, outputHeaders, filterContext, outputStatus, undefined, responseBody.byteLength);
+    : applyHttpFilterResponseHeaders(
+      listener,
+      outputHeaders,
+      filterContext,
+      outputStatus,
+      undefined,
+      responseBody.byteLength,
+      false,
+      responseBody,
+    );
   if (grpcWebReply) {
     const grpcWebHeaders = grpcWebLocalResponseHeaders(filteredHeaders, status, grpcFaultReply ? body : message);
     if (grpcFaultReply) grpcWebHeaders['grpc-status'] = String(grpcStatus);
@@ -7036,6 +7260,96 @@ function writeHttpResponseHead(response: ProxyHttpResponse, status: number, head
     httpResponseHeaderCallbacks.delete(response);
     onHeaders(status, headers);
   }
+}
+
+function responseRequiresJsonToMetadataBuffer(
+  listener: HttpListener,
+  context: CorsRequestContext | undefined,
+  headers: IncomingHttpHeaders,
+): boolean {
+  const filters = context?.httpFilters ?? listener.httpFilters ?? [];
+  const reachedFilters = filters.slice(0, context?.responseFilterCount ?? filters.length);
+  return reachedFilters.some((filter, index) => {
+    if (filter.kind !== 'json_to_metadata' || !filter.enabled || filter.config.responseRules === undefined) return false;
+    if (jsonToMetadataContentTypeAllowed(headers, filter.config.responseRules)) return true;
+    return reachedFilters.slice(index + 1).some((laterFilter) => responseFilterMayChangeContentType(laterFilter));
+  });
+}
+
+function responseFilterMayChangeContentType(filter: HttpFilterConfig): boolean {
+  if ('enabled' in filter && !filter.enabled) return false;
+  if (filter.kind === 'grpc_web') return true;
+  if (filter.kind === 'header_to_metadata') {
+    return filter.config.responseRules.some((rule) => rule.header === 'content-type' && rule.remove);
+  }
+  if (filter.kind !== 'header_mutation') return false;
+  const mutations = filter.mutations;
+  return mutations.responseAdditions.some((header) => header.name === 'content-type')
+    || mutations.responseRemovals.includes('content-type')
+    || mutations.responseKeyRemovals?.some((matcher) => headerKeyMatches(matcher, 'content-type')) === true
+    || mutations.responseOperations?.some((operation) => operation.kind === 'remove'
+      ? operation.name === 'content-type'
+      : operation.kind === 'append'
+        ? operation.header.name === 'content-type'
+        : headerKeyMatches(operation.matcher, 'content-type')) === true;
+}
+
+function bufferUpstreamResponseForJsonToMetadata(
+  response: UpstreamResponse,
+  onActivity?: () => void,
+): Promise<UpstreamResponse & { bufferedBody: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bodyLength = 0;
+    let settled = false;
+    onActivity?.();
+    const cleanup = (): void => {
+      response.removeListener('data', onData);
+      response.removeListener('end', onEnd);
+      response.removeListener('aborted', onAborted);
+      response.removeListener('error', onError);
+      response.removeListener('trailers', onTrailers);
+    };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onData = (chunkValue: Buffer | string): void => {
+      onActivity?.();
+      if (settled) return;
+      const chunk = Buffer.isBuffer(chunkValue) ? chunkValue : Buffer.from(chunkValue);
+      chunks.push(Buffer.from(chunk));
+      bodyLength += chunk.length;
+    };
+    const onEnd = (): void => {
+      onActivity?.();
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const body = Buffer.concat(chunks, bodyLength);
+      const buffered = Object.assign(Readable.from([body]), {
+        bufferedBody: body,
+        statusCode: response.statusCode,
+        statusMessage: response.statusMessage,
+        headers: { ...response.headers },
+        trailers: copyTrailerFields(response.trailers ?? {}),
+        complete: true,
+        headersOnly: false,
+        aborted: false,
+      }) as UpstreamResponse & { bufferedBody: Buffer };
+      resolve(buffered);
+    };
+    const onAborted = (): void => fail(new Error('upstream response ended before completion'));
+    const onError = (error: Error): void => fail(error);
+    const onTrailers = (): void => onActivity?.();
+    response.on('data', onData);
+    response.once('end', onEnd);
+    response.once('aborted', onAborted);
+    response.once('error', onError);
+    response.on('trailers', onTrailers);
+  });
 }
 
 function prepareGrpcResponseHeaders(
@@ -13132,6 +13446,12 @@ export class EnvoyProxy {
       virtualHost?.csrfPerRouteConfig,
       listener.csrfPerRouteConfig,
     ].find((config) => config !== undefined);
+    const jsonToMetadataRouteConfig = filterPreview?.jsonToMetadataPerRouteConfig ?? [
+      weightedCluster?.jsonToMetadataPerRouteConfig,
+      route?.jsonToMetadataPerRouteConfig,
+      virtualHost?.jsonToMetadataPerRouteConfig,
+      listener.jsonToMetadataPerRouteConfig,
+    ].find((config): config is JsonToMetadataPerRouteConfig => config !== undefined);
     const mostSpecificRouteConfig = routeConfigScopes.find((config) => config !== undefined);
     let compressorRequest: {
       config: HttpCompressorConfig;
@@ -13141,9 +13461,9 @@ export class EnvoyProxy {
       requestCompression?: GzipCompressorConfig;
     } | undefined;
     const requestBodyTransforms: HttpBodyTransform[] = [];
-    let bufferedRequestBody: Buffer | undefined;
+    let bufferedRequestBody: Buffer | undefined = filterPreview?.bufferedRequestBody;
     let bufferedRequestDecompressionMetrics: DecompressionByteTotals[] | undefined;
-    let bufferFailure: Exclude<BufferRequestBodyResult, { kind: 'buffered' }> | undefined;
+    let bufferFailure: Exclude<BufferRequestBodyResult, { kind: 'buffered' }> | undefined = filterPreview?.bufferFailure;
     let bufferFailureResponseFilterCount: number | undefined;
     let requestBodyDecompressionMetrics: DecompressionByteTotals[] = [];
   let grpcWebRequest: { textResponse: boolean } | undefined;
@@ -13192,6 +13512,11 @@ export class EnvoyProxy {
       if (filter.kind === 'rbac') {
         if (rbacRouteConfig?.disabled === true) return { ...filter, enabled: false };
         if (rbacRouteConfig?.config !== undefined) return { ...filter, config: rbacRouteConfig.config };
+        return filter;
+      }
+      if (filter.kind === 'json_to_metadata') {
+        if (jsonToMetadataRouteConfig?.disabled === true) return { ...filter, enabled: false };
+        if (jsonToMetadataRouteConfig?.disabled === false) return { ...filter, config: jsonToMetadataRouteConfig.config };
         return filter;
       }
       if (filter.kind !== 'header_mutation') return filter;
@@ -13269,6 +13594,7 @@ export class EnvoyProxy {
     };
     for (let index = 0; index < httpFilters.length; index += 1) {
       const filter = httpFilters[index];
+      if (bufferFailure !== undefined) break;
       if (filter.kind === 'csrf' && filter.enabled) {
         if (csrfRouteConfig?.disabled === true) continue;
         const config = csrfRouteConfig?.disabled === false ? csrfRouteConfig.config : filter.config;
@@ -13662,6 +13988,39 @@ export class EnvoyProxy {
           (name, amount) => this.incrementCounter(name, amount),
         );
         effectiveHeaders = result.headers;
+        dynamicMetadata = result.dynamicMetadata;
+      } else if (filter.kind === 'json_to_metadata' && filter.enabled && filter.config.requestRules !== undefined) {
+        if (bufferedRequestBody !== undefined && requestBodyTransforms.length > 0) {
+          try {
+            bufferedRequestBody = transformBodySync(
+              bufferedRequestBody,
+              requestBodyTransforms,
+              (metrics) => { requestBodyDecompressionMetrics = metrics; },
+            );
+            const decompressionMetrics = [
+              ...(bufferedRequestDecompressionMetrics ?? []),
+              ...requestBodyDecompressionMetrics,
+            ];
+            bufferedRequestDecompressionMetrics = decompressionMetrics.length === 0 ? undefined : decompressionMetrics;
+            requestBodyDecompressionMetrics = [];
+            requestBodyTransforms.length = 0;
+          } catch (error) {
+            bufferFailure = error instanceof HttpRequestBodyTooLargeError
+              ? { kind: 'too_large' }
+              : { kind: 'transform_error', error: error instanceof Error ? error : new Error(String(error)) };
+            bufferFailureResponseFilterCount = index + 1;
+            break;
+          }
+        }
+        const result = applyJsonToMetadataRules(
+          effectiveHeaders,
+          bufferedRequestBody,
+          dynamicMetadata,
+          filter.config.requestRules,
+          'request',
+          listener.statPrefix,
+          (name, amount) => this.incrementCounter(name, amount),
+        );
         dynamicMetadata = result.dynamicMetadata;
       } else if (filter.kind === 'set_metadata' && filter.enabled) {
         const recordOverwriteDenied = () => this.incrementCounter(
@@ -15837,7 +16196,7 @@ export class EnvoyProxy {
       return;
     }
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
-    const routeFilterPreview = previewRequestHttpFilters(
+    let routeFilterPreview = await previewRequestHttpFiltersWithBody(
       listener,
       request,
       connectionHeaders,
@@ -15875,7 +16234,7 @@ export class EnvoyProxy {
       && this.handleHealthCheckFilterRequest(listener, request, response, connectionHeaders, healthCheckFilter)) return;
     const host = hostHeader(request, listener.ignorePortInHostMatching === true, listener.vhostHeader, routeFilterPreview.headers);
     const virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
-    const route = selectVirtualHostRoute(
+    let route = selectVirtualHostRoute(
       virtualHost,
       request,
       routeFilterPreview.headers,
@@ -15886,6 +16245,19 @@ export class EnvoyProxy {
       routeFilterPreview.dynamicMetadata,
       routeFilterPreview.filterState,
     );
+    const routeSelection = refreshRouteForJsonToMetadataPerRouteConfig(
+      listener,
+      request,
+      connectionHeaders,
+      this.config.runtimeLayers,
+      this.genericCredentialValues,
+      routeFilterPreview,
+      virtualHost,
+      route,
+    );
+    routeFilterPreview = routeSelection.preview;
+    route = routeSelection.route;
+    const weightedCluster = routeSelection.weightedCluster;
     if (!route) {
       const unmatchedFilterResult = await this.decodeUnmatchedHttpFilters(
         listener,
@@ -15947,9 +16319,6 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
     }
     this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders);
     if (streamIdleTimeout.hasExpired) return;
-    const weightedCluster = route.action.kind === 'weighted_clusters'
-      ? selectWeightedCluster(route.action, routeFilterPreview.headers, request, route.hashPolicies ?? [], this.config.runtimeLayers)
-      : undefined;
     const filterResult = await this.decodeHttpFilters(
       listener,
       request,
@@ -16012,7 +16381,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       const responseHeaders = applyServerHeader(applyRequestIdResponse(applyHttpFilterResponseHeaders(listener, applyResponseHeaderMutations({
         'content-length': String(body.length),
         ...(body.length > 0 ? { 'content-type': 'text/plain; charset=utf-8' } : {}),
-      }, route.headerMutationLayers, corsContext, route.action.status), corsContext, route.action.status, undefined, body.length), connectionHeaders, listener), listener);
+      }, route.headerMutationLayers, corsContext, route.action.status), corsContext, route.action.status, undefined, body.length, false, body), connectionHeaders, listener), listener);
       if (corsContext?.grpcWebRequest !== undefined) {
         writeHttpResponseHead(
           response,
@@ -16191,7 +16560,8 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
               headerMutationLayers,
               corsContext,
               status,
-            ), corsContext, status, bufferedResponse.headers, bufferedResponse.bufferedBody.length);
+            ), corsContext, status, bufferedResponse.headers, bufferedResponse.bufferedBody.length, false,
+            bufferedResponse.bufferedBody);
             const responseHeaders = stripHopByHop(applyServerHeader(
               applyRequestIdResponse(filteredResponseHeaders, headers, listener),
               listener,
@@ -16235,15 +16605,121 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
           });
           return;
         }
-        const filteredResponseHeaders = applyHttpFilterResponseHeaders(listener, applyResponseHeaderMutations(
-          upstreamServiceTimeHeaders(stripHopByHop(upstreamResponse.headers), requestCompleteAt, listener.suppressEnvoyHeaders),
+        const responseStatus = upstreamResponse.statusCode ?? 502;
+        const responseHeadersBeforeFilters = applyResponseHeaderMutations(
+          upstreamServiceTimeHeaders(
+            stripHopByHop(upstreamResponse.headers),
+            requestCompleteAt,
+            listener.suppressEnvoyHeaders,
+          ),
           headerMutationLayers,
           corsContext,
-          upstreamResponse.statusCode ?? 502,
-        ), corsContext, upstreamResponse.statusCode ?? 502, upstreamResponse.headers,
-        upstreamResponseHeadersOnly(upstreamResponse) ? 0 : undefined);
+          responseStatus,
+        );
+        if (responseRequiresJsonToMetadataBuffer(listener, corsContext, responseHeadersBeforeFilters)
+          && !upstreamResponseHeadersOnly(upstreamResponse)) {
+          void bufferUpstreamResponseForJsonToMetadata(
+            upstreamResponse,
+            () => streamIdleTimeout.noteActivity(),
+          ).then((bufferedResponse) => {
+            const filteredResponseHeaders = applyHttpFilterResponseHeaders(
+              listener,
+              responseHeadersBeforeFilters,
+              corsContext,
+              responseStatus,
+              bufferedResponse.headers,
+              bufferedResponse.bufferedBody.length,
+              false,
+              bufferedResponse.bufferedBody,
+            );
+            const responseHeaders = stripHopByHop(applyServerHeader(
+              applyRequestIdResponse(filteredResponseHeaders, headers, listener),
+              listener,
+            ));
+            if (corsContext?.grpcWebRequest !== undefined
+              && grpcWebResponseNeedsHttpErrorTranslation(
+                responseStatus,
+                bufferedResponse.headers,
+                false,
+              )) {
+              void collectGrpcWebErrorBody(bufferedResponse).then((body) => {
+                recordUpstreamRequestTime();
+                clearRequestTimer();
+                if (!request.readableEnded) stopRequestBody();
+                release();
+                writeGrpcWebHttpErrorResponse(response, responseStatus, responseHeaders, body);
+              }).catch(() => {
+                recordUpstreamRequestTime();
+                clearRequestTimer();
+                stopRequestBody();
+                release();
+                responseError(response, 502, 'upstream response ended before completion', listener, headers, corsContext);
+              });
+              return;
+            }
+            const grpcResponseHeaders = prepareGrpcResponseHeaders(response, request, connectionHeaders, responseHeaders, corsContext);
+            writeHttpResponseHead(
+              response,
+              responseStatus,
+              prepareDownstreamResponseTrailerHeaders(
+                grpcResponseHeaders,
+                filteredResponseHeaders,
+                runtime.config.upstreamProtocol,
+                request,
+                listener,
+                corsContext,
+              ),
+            );
+            bufferedResponse.once('end', () => {
+              recordUpstreamRequestTime();
+              clearRequestTimer();
+              if (!request.readableEnded) stopRequestBody();
+              release();
+            });
+            bufferedResponse.once('close', () => {
+              if (bufferedResponse.complete) recordUpstreamRequestTime();
+              clearRequestTimer();
+              if (!request.readableEnded) stopRequestBody();
+              release();
+            });
+            bufferedResponse.once('aborted', () => {
+              recordUpstreamRequestTime();
+              clearRequestTimer();
+              stopRequestBody();
+              release();
+              responseError(response, 502, 'upstream response ended before completion', listener, headers, corsContext);
+            });
+            pipeUpstreamResponse(response, bufferedResponse, (trailers) =>
+              applyHttpFilterResponseTrailers(listener, trailers, corsContext), corsContext);
+          }).catch(() => {
+            recordUpstreamRequestTime();
+            clearRequestTimer();
+            stopRequestBody();
+            release();
+            if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
+            const didTimeOut = timedOut || connectionTimedOut;
+            responseError(
+              response,
+              didTimeOut ? 504 : 502,
+              didTimeOut ? 'upstream request timed out' : 'upstream response ended before completion',
+              listener,
+              headers,
+              corsContext,
+              undefined,
+              didTimeOut ? grpcTimeoutStatus(headers, this.config.runtimeLayers) : undefined,
+            );
+          });
+          return;
+        }
+        const filteredResponseHeaders = applyHttpFilterResponseHeaders(
+          listener,
+          responseHeadersBeforeFilters,
+          corsContext,
+          responseStatus,
+          upstreamResponse.headers,
+          upstreamResponseHeadersOnly(upstreamResponse) ? 0 : undefined,
+        );
         const responseHeaders = stripHopByHop(applyServerHeader(applyRequestIdResponse(filteredResponseHeaders, headers, listener), listener));
-        const responseStatus = upstreamResponse.statusCode ?? 502;
         if (corsContext?.grpcWebRequest !== undefined
           && grpcWebResponseNeedsHttpErrorTranslation(
             responseStatus,
@@ -16746,7 +17222,8 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
                 headerMutationLayers,
                 corsContext,
                 bridgedStatus,
-              ), corsContext, bridgedStatus, bufferedResponse.headers, bufferedResponse.bufferedBody.length);
+              ), corsContext, bridgedStatus, bufferedResponse.headers, bufferedResponse.bufferedBody.length, false,
+              bufferedResponse.bufferedBody);
               const responseHeaders = stripHopByHop(applyServerHeader(
                 applyRequestIdResponse(filteredResponseHeaders, headers, listener),
                 listener,
@@ -16775,12 +17252,97 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
             return;
           }
 
-          const filteredResponseHeaders = applyHttpFilterResponseHeaders(listener, applyResponseHeaderMutations(
-            upstreamServiceTimeHeaders(stripHopByHop(upstreamResponse.headers), requestCompleteAt, listener.suppressEnvoyHeaders),
+          const responseHeadersBeforeFilters = applyResponseHeaderMutations(
+            upstreamServiceTimeHeaders(
+              stripHopByHop(upstreamResponse.headers),
+              requestCompleteAt,
+              listener.suppressEnvoyHeaders,
+            ),
             headerMutationLayers,
             corsContext,
             status,
-          ), corsContext, status, upstreamResponse.headers, upstreamResponseHeadersOnly(upstreamResponse) ? 0 : undefined);
+          );
+          if (responseRequiresJsonToMetadataBuffer(listener, corsContext, responseHeadersBeforeFilters)
+            && !upstreamResponseHeadersOnly(upstreamResponse)) {
+            void bufferUpstreamResponseForJsonToMetadata(
+              upstreamResponse,
+              () => streamIdleTimeout.noteActivity(),
+            ).then((bufferedResponse) => {
+              if (terminal) return;
+              const bufferedStatus = bufferedResponse.statusCode ?? 502;
+              const filteredResponseHeaders = applyHttpFilterResponseHeaders(
+                listener,
+                responseHeadersBeforeFilters,
+                corsContext,
+                bufferedStatus,
+                bufferedResponse.headers,
+                bufferedResponse.bufferedBody.length,
+                false,
+                bufferedResponse.bufferedBody,
+              );
+              const responseHeaders = stripHopByHop(applyServerHeader(
+                applyRequestIdResponse(filteredResponseHeaders, headers, listener),
+                listener,
+              ));
+              if (corsContext?.grpcWebRequest !== undefined
+                && grpcWebResponseNeedsHttpErrorTranslation(bufferedStatus, bufferedResponse.headers, false)) {
+                void collectGrpcWebErrorBody(bufferedResponse).then((body) => {
+                  recordUpstreamRequestTime();
+                  finishResponse();
+                  writeGrpcWebHttpErrorResponse(response, bufferedStatus, responseHeaders, body);
+                }).catch(() => {
+                  recordUpstreamRequestTime();
+                  finishResponse();
+                  responseError(response, 502, 'upstream response ended before completion', listener, headers, corsContext);
+                });
+                return;
+              }
+              const grpcResponseHeaders = prepareGrpcResponseHeaders(response, request, connectionHeaders, responseHeaders, corsContext);
+              writeHttpResponseHead(
+                response,
+                bufferedStatus,
+                prepareDownstreamResponseTrailerHeaders(
+                  grpcResponseHeaders,
+                  filteredResponseHeaders,
+                  runtime.config.upstreamProtocol,
+                  request,
+                  listener,
+                  corsContext,
+                ),
+              );
+              bufferedResponse.once('end', () => {
+                recordUpstreamRequestTime();
+                finishResponse();
+              });
+              bufferedResponse.once('close', () => {
+                if (bufferedResponse.complete) recordUpstreamRequestTime();
+                finishResponse();
+              });
+              bufferedResponse.once('aborted', () => {
+                if (terminal) return;
+                recordUpstreamRequestTime();
+                finishResponse();
+                responseError(response, 502, 'upstream response ended before completion', listener, headers, corsContext);
+              });
+              pipeUpstreamResponse(response, bufferedResponse, (trailers) =>
+                applyHttpFilterResponseTrailers(listener, trailers, corsContext), corsContext);
+            }).catch(() => {
+              if (terminal) return;
+              recordUpstreamRequestTime();
+              finishResponse();
+              responseError(response, 502, 'upstream response ended before completion', listener, headers, corsContext);
+            });
+            return;
+          }
+
+          const filteredResponseHeaders = applyHttpFilterResponseHeaders(
+            listener,
+            responseHeadersBeforeFilters,
+            corsContext,
+            status,
+            upstreamResponse.headers,
+            upstreamResponseHeadersOnly(upstreamResponse) ? 0 : undefined,
+          );
           const responseHeaders = stripHopByHop(applyServerHeader(applyRequestIdResponse(filteredResponseHeaders, headers, listener), listener));
           if (corsContext?.grpcWebRequest !== undefined
             && grpcWebResponseNeedsHttpErrorTranslation(status, upstreamResponse.headers, upstreamResponseHeadersOnly(upstreamResponse))) {
@@ -17093,7 +17655,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     }
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
     const routeFilterUpgradeType = upgradeType ?? 'connect';
-    const routeFilterPreview = previewRequestHttpFilters(
+    let routeFilterPreview = await previewRequestHttpFiltersWithBody(
       listener,
       request,
       connectionHeaders,
@@ -17108,7 +17670,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     }
     const host = hostHeader(request, listener.ignorePortInHostMatching === true, listener.vhostHeader, routeFilterPreview.headers);
     const virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
-    const route = selectVirtualHostRoute(
+    let route = selectVirtualHostRoute(
       virtualHost,
       request,
       routeFilterPreview.headers,
@@ -17119,6 +17681,19 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       routeFilterPreview.dynamicMetadata,
       routeFilterPreview.filterState,
     );
+    const routeSelection = refreshRouteForJsonToMetadataPerRouteConfig(
+      listener,
+      request,
+      connectionHeaders,
+      this.config.runtimeLayers,
+      this.genericCredentialValues,
+      routeFilterPreview,
+      virtualHost,
+      route,
+      routeFilterUpgradeType,
+    );
+    routeFilterPreview = routeSelection.preview;
+    route = routeSelection.route;
     if (!route) {
       const unmatchedFilterResult = await this.decodeUnmatchedHttpFilters(
         listener,
@@ -17222,7 +17797,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       const responseHeaders = applyServerHeader(applyRequestIdResponse(applyHttpFilterResponseHeaders(listener, applyResponseHeaderMutations({
         'content-length': String(body.length),
         ...(body.length > 0 ? { 'content-type': 'text/plain; charset=utf-8' } : {}),
-      }, route.headerMutationLayers, corsContext, route.action.status), corsContext, route.action.status, undefined, body.length), connectionHeaders, listener), listener);
+      }, route.headerMutationLayers, corsContext, route.action.status), corsContext, route.action.status, undefined, body.length, false, body), connectionHeaders, listener), listener);
       writeHttpResponseHead(response, route.action.status, stripHopByHop(responseHeaders));
       pipeBufferedResponseBody(body, response, corsContext);
       return;
@@ -17616,7 +18191,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       return;
     }
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
-    const routeFilterPreview = previewRequestHttpFilters(
+    let routeFilterPreview = await previewRequestHttpFiltersWithBody(
       listener,
       request,
       connectionHeaders,
@@ -17631,7 +18206,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     }
     const host = hostHeader(request, listener.ignorePortInHostMatching === true, listener.vhostHeader, routeFilterPreview.headers);
     const virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
-    const route = selectVirtualHostRoute(
+    let route = selectVirtualHostRoute(
       virtualHost,
       request,
       routeFilterPreview.headers,
@@ -17642,6 +18217,19 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       routeFilterPreview.dynamicMetadata,
       routeFilterPreview.filterState,
     );
+    const routeSelection = refreshRouteForJsonToMetadataPerRouteConfig(
+      listener,
+      request,
+      connectionHeaders,
+      this.config.runtimeLayers,
+      this.genericCredentialValues,
+      routeFilterPreview,
+      virtualHost,
+      route,
+      upgradeType,
+    );
+    routeFilterPreview = routeSelection.preview;
+    route = routeSelection.route;
     if (!route) {
       const unmatchedFilterResult = await this.decodeUnmatchedHttpFilters(
         listener,
@@ -17744,7 +18332,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       const responseHeaders = applyServerHeader(applyRequestIdResponse(applyHttpFilterResponseHeaders(listener, applyResponseHeaderMutations({
         'content-length': String(body.length),
         ...(body.length > 0 ? { 'content-type': 'text/plain; charset=utf-8' } : {}),
-      }, route.headerMutationLayers, corsContext, route.action.status), corsContext, route.action.status, undefined, body.length), connectionHeaders, listener), listener);
+      }, route.headerMutationLayers, corsContext, route.action.status), corsContext, route.action.status, undefined, body.length, false, body), connectionHeaders, listener), listener);
       socketHttpResponse(downstream, route.action.status, responseHeaders, body, corsContext);
       return;
     }
@@ -17986,7 +18574,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       return;
     }
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
-    const routeFilterPreview = previewRequestHttpFilters(
+    let routeFilterPreview = await previewRequestHttpFiltersWithBody(
       listener,
       request,
       connectionHeaders,
@@ -18001,7 +18589,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     }
     const host = hostHeader(request, listener.ignorePortInHostMatching === true, listener.vhostHeader, routeFilterPreview.headers);
     const virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
-    const route = selectVirtualHostRoute(
+    let route = selectVirtualHostRoute(
       virtualHost,
       request,
       routeFilterPreview.headers,
@@ -18012,6 +18600,19 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       routeFilterPreview.dynamicMetadata,
       routeFilterPreview.filterState,
     );
+    const routeSelection = refreshRouteForJsonToMetadataPerRouteConfig(
+      listener,
+      request,
+      connectionHeaders,
+      this.config.runtimeLayers,
+      this.genericCredentialValues,
+      routeFilterPreview,
+      virtualHost,
+      route,
+      'connect',
+    );
+    routeFilterPreview = routeSelection.preview;
+    route = routeSelection.route;
     if (!route) {
       const unmatchedFilterResult = await this.decodeUnmatchedHttpFilters(
         listener,
@@ -18105,7 +18706,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       const responseHeaders = applyServerHeader(applyRequestIdResponse(applyHttpFilterResponseHeaders(listener, applyResponseHeaderMutations({
         'content-length': String(body.length),
         ...(body.length > 0 ? { 'content-type': 'text/plain; charset=utf-8' } : {}),
-      }, route.headerMutationLayers, corsContext, route.action.status), corsContext, route.action.status, undefined, body.length), connectionHeaders, listener), listener);
+      }, route.headerMutationLayers, corsContext, route.action.status), corsContext, route.action.status, undefined, body.length, false, body), connectionHeaders, listener), listener);
       downstream.write(serializeHttp1Response(route.action.status, stripHopByHop(responseHeaders), undefined, true));
       pipeBufferedResponseBody(body, downstream, corsContext);
       return;

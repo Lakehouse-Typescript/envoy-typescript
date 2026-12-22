@@ -2800,7 +2800,6 @@ test('parses CDN Loop filter settings and requires a configured CDN identifier',
       max_allowed_occurrences: 2,
     },
   });
-
   const filter = normalizeBootstrap(bootstrap).listeners[0].httpFilters[0];
   assert.deepEqual(filter, {
     kind: 'cdn_loop',
@@ -3177,6 +3176,106 @@ test('parses Header-to-Metadata rules and dynamic metadata route matchers', () =
   invalidMatcher.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.route_config
     .virtual_hosts[0].routes[0].match.dynamic_metadata[0].path = [];
   assert.throws(() => normalizeBootstrap(invalidMatcher), /path must contain at least one segment/);
+});
+
+test('parses JSON-to-Metadata request and response rules with protobuf values and content-type defaults', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.http_filters.unshift({
+    name: 'envoy.filters.http.json_to_metadata',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata',
+      request_rules: {
+        allow_content_types: [],
+        rules: [{
+          selectors: [{ key: 'tenant' }, { key: 'name' }],
+          on_present: {
+            metadata_namespace: 'envoy.lb',
+            key: 'tenant',
+            value: 'override',
+            type: 'STRING',
+            preserve_existing_metadata_value: true,
+          },
+          on_missing: { key: 'tenant', value: 0, type: 'NUMBER' },
+          on_error: { key: 'tenant', value: false },
+        }],
+      },
+      response_rules: {
+        rules: [{
+          selectors: [{ key: 'result' }],
+          on_present: { key: 'result', type: 'PROTOBUF_VALUE' },
+        }],
+        allow_content_types: ['application/json', 'application/vnd.example+json'],
+        allow_content_types_regex: { google_re2: {}, regex: '^application/.+\\+json$' },
+        allow_empty_content_type: true,
+      },
+    },
+  });
+  hcm.route_config.virtual_hosts[0].routes[0].typed_per_filter_config = {
+    'envoy.filters.http.json_to_metadata': {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata',
+      request_rules: {
+        rules: [{
+          selectors: [{ key: 'tenant' }],
+          on_present: { metadata_namespace: 'envoy.lb', key: 'tenant', value: 'route-override' },
+        }],
+      },
+    },
+  };
+
+  const filter = normalizeBootstrap(bootstrap).listeners[0].httpFilters[0];
+  assert.equal(filter.kind, 'json_to_metadata');
+  assert.deepEqual(filter.config, {
+    requestRules: {
+      rules: [{
+        selectors: ['tenant', 'name'],
+        onPresent: {
+          metadataNamespace: 'envoy.lb',
+          key: 'tenant',
+          value: 'override',
+          type: 'STRING',
+          preserveExistingMetadataValue: true,
+        },
+        onMissing: { key: 'tenant', value: 0, type: 'NUMBER', preserveExistingMetadataValue: false },
+        onError: { key: 'tenant', value: false, type: 'PROTOBUF_VALUE', preserveExistingMetadataValue: false },
+      }],
+      allowContentTypes: ['application/json'],
+      allowEmptyContentType: false,
+    },
+    responseRules: {
+      rules: [{
+        selectors: ['result'],
+        onPresent: { key: 'result', type: 'PROTOBUF_VALUE', preserveExistingMetadataValue: false },
+      }],
+      allowContentTypes: ['application/json', 'application/vnd.example+json'],
+      allowContentTypesRegex: '^application/.+\\+json$',
+      allowEmptyContentType: true,
+    },
+  });
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].virtualHosts[0].routes[0].jsonToMetadataPerRouteConfig, {
+    disabled: false,
+    config: {
+      requestRules: {
+        rules: [{
+          selectors: ['tenant'],
+          onPresent: {
+            metadataNamespace: 'envoy.lb',
+            key: 'tenant',
+            value: 'route-override',
+            type: 'PROTOBUF_VALUE',
+            preserveExistingMetadataValue: false,
+          },
+        }],
+        allowContentTypes: ['application/json'],
+        allowEmptyContentType: false,
+      },
+    },
+  });
+
+  const emptyRules = structuredClone(bootstrap);
+  emptyRules.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
+    .typed_config.request_rules.rules = [];
+  assert.throws(() => normalizeBootstrap(emptyRules), /request_rules\.rules must contain at least one rule/);
 });
 
 test('parses string filter state setters and route matchers', () => {

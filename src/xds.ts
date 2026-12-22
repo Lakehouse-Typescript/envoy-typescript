@@ -969,7 +969,7 @@ export function decodeClusterLoadAssignmentConfig(bytes: Buffer): Record<string,
 type RouteProtoScalar = 'string' | 'bool' | 'uint32' | 'uint64' | 'int32' | 'int64' | 'float' | 'double' | 'base64' | 'enum';
 interface RouteProtoField {
   name: string;
-  kind: RouteProtoScalar | 'message' | 'wrapper' | 'any' | 'map';
+  kind: RouteProtoScalar | 'message' | 'wrapper' | 'any' | 'map' | 'protobufValue';
   repeated?: boolean;
   message?: string;
   wrappedKind?: RouteProtoScalar;
@@ -1507,6 +1507,30 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     4: routeProtoField('type', 'enum', { enumValues: { 0: 'STRING', 1: 'NUMBER', 2: 'PROTOBUF_VALUE' } }),
     5: routeProtoField('encode', 'enum', { enumValues: { 0: 'NONE', 1: 'BASE64' } }),
     6: routeProtoField('regex_value_rewrite', 'message', { message: 'regexRewrite' }),
+  },
+  jsonToMetadataFilter: {
+    1: routeProtoField('request_rules', 'message', { message: 'jsonToMetadataMatchRules' }),
+    2: routeProtoField('response_rules', 'message', { message: 'jsonToMetadataMatchRules' }),
+  },
+  jsonToMetadataMatchRules: {
+    1: routeProtoField('rules', 'message', { message: 'jsonToMetadataRule', repeated: true }),
+    2: routeProtoField('allow_content_types', 'string', { repeated: true }),
+    3: routeProtoField('allow_empty_content_type', 'bool'),
+    4: routeProtoField('allow_content_types_regex', 'message', { message: 'regexMatcher' }),
+  },
+  jsonToMetadataRule: {
+    1: routeProtoField('selectors', 'message', { message: 'jsonToMetadataSelector', repeated: true }),
+    2: routeProtoField('on_present', 'message', { message: 'jsonToMetadataKeyValuePair' }),
+    3: routeProtoField('on_missing', 'message', { message: 'jsonToMetadataKeyValuePair' }),
+    4: routeProtoField('on_error', 'message', { message: 'jsonToMetadataKeyValuePair' }),
+  },
+  jsonToMetadataSelector: { 1: routeProtoField('key', 'string') },
+  jsonToMetadataKeyValuePair: {
+    1: routeProtoField('metadata_namespace', 'string'),
+    2: routeProtoField('key', 'string'),
+    3: routeProtoField('value', 'protobufValue', { message: 'structValue' }),
+    4: routeProtoField('type', 'enum', { enumValues: { 0: 'PROTOBUF_VALUE', 1: 'STRING', 2: 'NUMBER' } }),
+    5: routeProtoField('preserve_existing_metadata_value', 'bool'),
   },
   compressorResponseDirectionOverrides: {
     1: routeProtoField('remove_accept_encoding_header', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
@@ -2575,6 +2599,12 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
 };
 
 function decodeProtoScalar(field: WireField, descriptor: RouteProtoField, path: string): unknown {
+  if (descriptor.kind === 'protobufValue') {
+    if (field.wireType !== 2 || field.bytes === undefined) {
+      throw new ConfigurationError(`${path} must be a length-delimited protobuf Value`);
+    }
+    return decodeRuntimeStructValue(decodeProtoObject(field.bytes, descriptor.message!, path), path);
+  }
   if (descriptor.kind === 'any') {
     if (field.wireType !== 2 || field.bytes === undefined) {
       throw new ConfigurationError(`${path} must be a length-delimited protobuf Any`);
@@ -2665,6 +2695,7 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
     'envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute': 'headerMutationPerRoute',
     'envoy.extensions.filters.http.header_mutation.v3.HeaderMutation': 'headerMutationFilter',
     'envoy.extensions.filters.http.header_to_metadata.v3.Config': 'headerToMetadataFilter',
+    'envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata': 'jsonToMetadataFilter',
     'envoy.extensions.filters.http.compressor.v3.CompressorPerRoute': 'compressorPerRoute',
     'envoy.extensions.filters.http.compressor.v3.Compressor': 'compressorFilter',
     'envoy.extensions.filters.http.buffer.v3.BufferPerRoute': 'bufferPerRoute',
