@@ -22,6 +22,7 @@ On this page
 - [gRPC-Web](#grpc-web)
 - [gRPC Stats](#grpc-stats)
 - [Header-to-Metadata](#header-to-metadata)
+- [JSON-to-Metadata](#json-to-metadata)
 - [Set-Metadata](#set-metadata)
 - [Set-Filter-State](#set-filter-state)
 - [Credential injection](#credential-injection)
@@ -41,7 +42,7 @@ requests. Response filters run in reverse order, following Envoy's encoder
 lifecycle. The router is the final filter in the chain.
 
 The current filter set includes the gRPC HTTP/1 Bridge, gRPC-Web, gRPC Stats,
-Header-to-Metadata, Set-Metadata, Set-Filter-State, IP Tagging, credential injection, CSRF
+Header-to-Metadata, JSON-to-Metadata, Set-Metadata, Set-Filter-State, IP Tagging, credential injection, CSRF
 protection, CDN Loop, health checks, CORS, request and response compression and
 decompression, request buffering and size limits, HTTP fault injection, local
 rate limits, and header mutation. See
@@ -587,6 +588,82 @@ match:
       string_match:
         exact: blue
 ```
+
+## JSON-to-Metadata
+
+The JSON-to-Metadata filter reads nested properties from JSON request and
+response bodies and writes values to dynamic metadata. Request metadata is
+available to route matchers. Extracted request and response values are also
+available to formatters and later filters at their position in the filter
+chain.
+
+Each rule selects an ordered path of object keys. `on_present` writes the
+selected JSON scalar or a configured constant. `PROTOBUF_VALUE` keeps the
+selected scalar's JSON type, `STRING` formats strings, booleans, and numbers,
+and `NUMBER` converts numbers, booleans, or numeric strings to a number.
+`on_missing` supplies a value for a missing key or a conversion error.
+`on_error` supplies a value for a content-type mismatch or a body parsing
+error. `preserve_existing_metadata_value`
+keeps an existing key in the selected namespace. An empty namespace uses
+`envoy.filters.http.json_to_metadata`.
+
+`allow_content_types` defaults to `application/json`, including when the list
+is empty. `allow_content_types_regex` adds a regular-expression match, and
+`allow_empty_content_type` enables requests or responses with no content-type
+header. Request bodies are buffered for extraction before route selection.
+Eligible response bodies are buffered for extraction so their metadata is
+available to response filters. Responses outside the configured content types
+continue through the stream unless an earlier response filter can make their
+content type eligible.
+
+```yaml
+http_filters:
+- name: envoy.filters.http.json_to_metadata
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata
+    request_rules:
+      rules:
+      - selectors:
+        - key: tenant
+        - key: id
+        on_present:
+          metadata_namespace: envoy.lb
+          key: tenant_id
+          type: STRING
+        on_missing:
+          metadata_namespace: envoy.lb
+          key: tenant_id
+          value: public
+          type: STRING
+        on_error:
+          metadata_namespace: envoy.lb
+          key: tenant_id
+          value: invalid
+          type: STRING
+    response_rules:
+      allow_content_types:
+      - application/json
+      rules:
+      - selectors:
+        - key: result
+        on_present:
+          metadata_namespace: envoy.response
+          key: result
+          type: PROTOBUF_VALUE
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+```
+
+Route, virtual-host, route-configuration, and weighted-cluster scopes can
+provide a filter-specific `typed_per_filter_config`. The most specific
+configuration supplies the rules for that route. An `envoy.config.route.v3.FilterConfig`
+entry can enable or disable the filter for its scope.
+
+The filter records request outcomes under
+`http.<stat_prefix>.json_to_metadata.rq.*` and response outcomes under
+`http.<stat_prefix>.json_to_metadata.resp.*`. Outcomes include `success`,
+`mismatched_content_type`, `no_body`, and `invalid_json_body`.
 
 ## Set-Metadata
 

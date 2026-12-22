@@ -72,6 +72,7 @@ proxy data plane, following the v1.40.2 configuration and protocol contracts.
 - [x] Add the gRPC-Web HTTP filter with binary and base64-text proto bridging, streamed text request decoding, response trailer frames, and HTTP error metadata.
 - [x] Add the gRPC Stats HTTP filter with aggregate and selected method metrics, gRPC and Connect frame counts, status outcomes, optional upstream timing, and per-request filter state.
 - [x] Add the Header-to-Metadata HTTP filter with request and response rules, dynamic metadata route matching, value conversion, and header removal.
+- [x] Add the JSON-to-Metadata HTTP filter with request and response body extraction, content-type matching, value conversion, metadata preservation, route selection, and scoped overrides.
 - [x] Add the Set-Metadata HTTP filter with typed and untyped namespace values, overwrite behavior, and request dynamic metadata route matching.
 - [x] Add HTTP Set-Filter-State with ordered text and JSON values, formatter operators, empty-value handling, route-cache refresh, and string filter-state route matching.
 - [x] Add the IP Tagging HTTP filter with static IPv4 and IPv6 CIDR lists, request-type selection, header actions, runtime enablement, and route matching.

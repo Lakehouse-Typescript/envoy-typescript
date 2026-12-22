@@ -142,6 +142,12 @@
   configured namespace values with recursive object merging, array appending,
   typed Any values, and overwrite control. Untyped request metadata from both
   filters is available to dynamic metadata route matchers.
+- The JSON-to-Metadata HTTP filter extracts nested values from request and
+  response JSON bodies into dynamic metadata. It supports configurable content
+  types, protobuf, string, and number conversions, fallback values, metadata
+  preservation, and weighted-cluster, route, virtual-host, and route-configuration
+  overrides. Request metadata is available to dynamic route matchers, and
+  response metadata is available to response header filters.
 - The Set-Filter-State HTTP filter writes ordered text- or JSON-formatted
   generic string values, supports typed JSON constants, empty-value handling,
   and route-cache refresh, and exposes state to later `FILTER_STATE` formatters
