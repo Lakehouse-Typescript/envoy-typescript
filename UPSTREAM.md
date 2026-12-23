@@ -32,6 +32,5 @@ The API definitions describe the configuration and discovery contracts. Envoy's
 v1.40.2 implementation is the behavioral reference for request processing,
 protocol handling, defaults, and edge cases.
 
-The tagged API tree is included in
-[`upstream/envoy-v1.40.2/api`](upstream/envoy-v1.40.2/api). Its source revision
-and license are recorded in that directory's [README](upstream/envoy-v1.40.2/README.md).
+The tagged API tree and its license are available in the
+[Envoy v1.40.2 source snapshot](https://github.com/Lakehouse-Typescript/envoy-typescript/tree/main/upstream/envoy-v1.40.2).

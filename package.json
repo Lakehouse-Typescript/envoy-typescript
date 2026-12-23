@@ -28,20 +28,19 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "envoy-typescript": "./dist/cli.js"
+    "envoy-typescript": "dist/cli.js"
   },
   "files": [
     "binding.gyp",
     "dist",
     "src",
-    "scripts",
+    "scripts/build-native.mjs",
     "native",
     "README.md",
     "ROADMAP.md",
     "UPSTREAM.md",
     "docs",
     "examples",
-    "upstream",
     "LICENSE"
   ],
   "scripts": {
@@ -52,6 +51,9 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
+    "conformance": "npm run build && node scripts/run-conformance.mjs",
+    "check:package": "node scripts/check-package.mjs",
+    "prepack": "npm run build",
     "start": "node dist/cli.js"
   },
   "dependencies": {
