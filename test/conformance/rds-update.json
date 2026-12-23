@@ -1,0 +1,112 @@
+{
+  "name": "gRPC xDS route updates",
+  "bootstrap": {
+    "node": {
+      "id": "conformance-node",
+      "cluster": "conformance-cluster"
+    },
+    "admin": {
+      "address": {
+        "socket_address": {
+          "address": "127.0.0.1",
+          "port_value": 0
+        }
+      }
+    },
+    "dynamic_resources": {
+      "ads_config": {
+        "api_type": "GRPC",
+        "grpc_services": [
+          { "envoy_grpc": { "cluster_name": "xds-control-plane" } }
+        ],
+        "transport_api_version": "V3"
+      }
+    },
+    "static_resources": {
+      "listeners": [
+        {
+          "name": "rds_fixture",
+          "address": {
+            "socket_address": {
+              "address": "127.0.0.1",
+              "port_value": 0
+            }
+          },
+          "filter_chains": [
+            {
+              "filters": [
+                {
+                  "name": "envoy.filters.network.http_connection_manager",
+                  "typed_config": {
+                    "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                    "stat_prefix": "rds_fixture",
+                    "codec_type": "HTTP1",
+                    "rds": {
+                      "route_config_name": "dynamic-routes",
+                      "config_source": {
+                        "ads": {},
+                        "initial_fetch_timeout": "5s",
+                        "resource_api_version": "V3"
+                      }
+                    },
+                    "http_filters": [
+                      {
+                        "name": "envoy.filters.http.router",
+                        "typed_config": {
+                          "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "clusters": [
+        {
+          "name": "xds-control-plane",
+          "type": "STATIC",
+          "connect_timeout": "1s",
+          "http2_protocol_options": {},
+          "load_assignment": {
+            "cluster_name": "xds-control-plane",
+            "endpoints": [
+              {
+                "lb_endpoints": [
+                  {
+                    "endpoint": {
+                      "address": {
+                        "socket_address": {
+                          "address": "127.0.0.1",
+                          "port_value": 0
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "discovery": {
+    "cluster_name": "xds-control-plane",
+    "resource_name": "dynamic-routes",
+    "initial_version": "rds-v1",
+    "initial_nonce": "rds-nonce-v1",
+    "initial": { "path": "/dynamic", "status": 201, "body": "from xDS v1" },
+    "updated_version": "rds-v2",
+    "updated_nonce": "rds-nonce-v2",
+    "updated": { "path": "/dynamic", "status": 202, "body": "from xDS v2" }
+  },
+  "initial_requests": [
+    { "method": "GET", "path": "/dynamic", "status": 201, "body": "from xDS v1" }
+  ],
+  "updated_requests": [
+    { "method": "GET", "path": "/dynamic", "status": 202, "body": "from xDS v2" }
+  ]
+}

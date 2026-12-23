@@ -1,0 +1,92 @@
+{
+  "name": "cleartext HTTP/2 direct responses",
+  "bootstrap": {
+    "admin": {
+      "address": {
+        "socket_address": {
+          "address": "127.0.0.1",
+          "port_value": 0
+        }
+      }
+    },
+    "static_resources": {
+      "listeners": [
+        {
+          "name": "http2_fixture",
+          "address": {
+            "socket_address": {
+              "address": "127.0.0.1",
+              "port_value": 0
+            }
+          },
+          "filter_chains": [
+            {
+              "filters": [
+                {
+                  "name": "envoy.filters.network.http_connection_manager",
+                  "typed_config": {
+                    "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                    "stat_prefix": "http2_fixture",
+                    "codec_type": "HTTP2",
+                    "route_config": {
+                      "name": "http2_routes",
+                      "virtual_hosts": [
+                        {
+                          "name": "http2_host",
+                          "domains": ["*"],
+                          "routes": [
+                            {
+                              "match": { "path": "/h2/ready" },
+                              "direct_response": { "status": 204 }
+                            },
+                            {
+                              "match": { "prefix": "/h2/" },
+                              "direct_response": {
+                                "status": 202,
+                                "body": { "inline_string": "HTTP/2 response" }
+                              },
+                              "response_headers_to_add": [
+                                { "header": { "key": "x-conformance-protocol", "value": "h2" } }
+                              ]
+                            },
+                            {
+                              "match": { "prefix": "/" },
+                              "direct_response": {
+                                "status": 404,
+                                "body": { "inline_string": "not found" }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "http_filters": [
+                      {
+                        "name": "envoy.filters.http.router",
+                        "typed_config": {
+                          "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "requests": [
+    { "protocol": "HTTP2", "method": "GET", "path": "/h2/ready", "status": 204, "body": "" },
+    {
+      "protocol": "HTTP2",
+      "method": "GET",
+      "path": "/h2/resource",
+      "status": 202,
+      "body": "HTTP/2 response",
+      "response_headers": { "x-conformance-protocol": "h2" }
+    },
+    { "protocol": "HTTP2", "method": "GET", "path": "/other", "status": 404, "body": "not found" }
+  ]
+}
