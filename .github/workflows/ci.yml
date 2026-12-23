@@ -25,6 +25,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - run: npm run build
       - run: npm run lint
       - run: node --test test/api-key-auth.test.mjs test/basic-auth.test.mjs test/ext-authz.test.mjs test/jwt-authn.test.mjs test/oauth2-config.test.mjs test/oauth2.test.mjs test/proxy-protocol.test.mjs test/rate-limit.test.mjs test/tracing.test.mjs test/transparent-udp.test.mjs test/udp-capsule.test.mjs test/xray.test.mjs
       - run: npm run check:package
