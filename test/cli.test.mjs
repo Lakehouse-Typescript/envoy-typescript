@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,6 +78,19 @@ async function close(server) {
   if (server.listening) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
 
+test('prints help when the npm executable is invoked through a symlink', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'envoy-typescript-bin-'));
+  const executable = join(directory, 'envoy-typescript');
+  try {
+    await symlink(join(process.cwd(), 'dist/bin.js'), executable);
+    const result = spawnSync(process.execPath, [executable, '--help'], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Usage: envoy-typescript/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('starts from a bootstrap file and stops on SIGTERM', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'envoy-typescript-'));
   const configPath = join(directory, 'bootstrap.json');
@@ -85,7 +98,7 @@ test('starts from a bootstrap file and stops on SIGTERM', async () => {
   let exited = false;
   try {
     await writeFile(configPath, JSON.stringify(httpBootstrap(8080)), 'utf8');
-    child = spawn(process.execPath, ['dist/cli.js', '--config-path', configPath], {
+    child = spawn(process.execPath, ['dist/bin.js', '--config-path', configPath], {
       cwd: process.cwd(),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -123,7 +136,7 @@ test('prints the bound admin address and serves readiness from the CLI', async (
       allow_paths: [{ exact: '/ready' }],
     };
     await writeFile(configPath, JSON.stringify(bootstrap), 'utf8');
-    child = spawn(process.execPath, ['dist/cli.js', '--config-path', configPath], {
+    child = spawn(process.execPath, ['dist/bin.js', '--config-path', configPath], {
       cwd: process.cwd(),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -180,7 +193,7 @@ test('uses the service zone CLI option for zone-aware upstream routing', async (
       },
     });
     await writeFile(configPath, JSON.stringify(bootstrap), 'utf8');
-    child = spawn(process.execPath, ['dist/cli.js', '--config-path', configPath, '--service-zone', 'zone-b'], {
+    child = spawn(process.execPath, ['dist/bin.js', '--config-path', configPath, '--service-zone', 'zone-b'], {
       cwd: process.cwd(),
       stdio: ['ignore', 'pipe', 'pipe'],
     });

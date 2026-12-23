@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { pathToFileURL } from 'node:url';
 import { readBootstrap } from './config.js';
 import { EnvoyProxy } from './proxy.js';
 
@@ -75,12 +74,4 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   };
   process.once('SIGINT', () => void stop().then(() => { process.exitCode = 0; }));
   process.once('SIGTERM', () => void stop().then(() => { process.exitCode = 0; }));
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((error: unknown) => {
-    const detail = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`envoy-typescript: ${detail}\n`);
-    process.exitCode = 1;
-  });
 }
