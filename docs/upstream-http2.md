@@ -86,6 +86,40 @@ root source to validate the server's certificate chain alongside its identity.
 These checks apply to upstream HTTP/1, HTTP/2, TCP, and TLS health-check
 connections, including validation contexts delivered through SDS.
 
+## Upstream PROXY protocol
+
+Wrap an upstream raw or TLS transport socket with Envoy's upstream PROXY
+protocol transport. Version 1 uses a text header, and version 2 uses the binary
+format:
+
+```yaml
+transport_socket:
+  name: envoy.transport_sockets.upstream_proxy_protocol
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport
+    config:
+      version: V2
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: service.internal.example
+        common_tls_context:
+          validation_context:
+            trusted_ca:
+              filename: ./certs/upstream-ca.pem
+          alpn_protocols: [h2]
+```
+
+HTTP/1 and HTTP/2 requests carry the downstream connection's address tuple in
+the upstream header. HTTP/1 sockets and HTTP/2 sessions are pooled by that
+tuple, so a request keeps the address identity associated with its downstream
+connection. TCP proxy connections use the downstream socket tuple. Active
+HTTP/1, HTTP/2, and TCP health checks and out-of-band ORCA reporting use the
+same cluster transport. When a connection has no downstream address tuple,
+version 1 uses its upstream socket addresses and version 2 sends a LOCAL
+header. The PROXY header is written before the upstream TLS handshake.
+
 ## gRPC streams
 
 HTTP/2 gRPC requests are routed as ordinary HTTP streams. Their gRPC-framed
@@ -101,3 +135,4 @@ gRPC clients, use HTTP/2 on the downstream listener as well.
 - [HTTP upstream protocol options](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/extensions/upstreams/http/v3/http_protocol_options.proto)
 - [HTTP/2 protocol options](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/config/core/v3/protocol.proto)
 - [Upstream TLS context](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/extensions/transport_sockets/tls/v3/tls.proto)
+- [Upstream PROXY protocol transport](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/extensions/transport_sockets/proxy_protocol/v3/upstream_proxy_protocol.proto)

@@ -15,7 +15,7 @@ proxy data plane, following the v1.40.2 configuration and protocol contracts.
 - [x] Implement redirects, whole-path/prefix/regex rewrites, host rewrite modes, authority- and header-based virtual-host lookup, and inherited header mutations.
 - [x] Match URI-template route patterns with named path variables.
 - [x] Match paths, optional path parameters, headers, and query parameters with Envoy-style safe regular expressions.
-- [x] Apply forwarded-header, request-ID, `Via`, response `Server` header, forwarded-port, and `100 Continue` behavior from the HTTP connection manager.
+- [x] Apply forwarded-header behavior from the HTTP connection manager, including trusted client address selection, `x-envoy-external-address`, and `x-forwarded-port` trust semantics, plus request IDs, `Via`, response `Server` headers, and `100 Continue` handling.
 - [x] Normalize request paths before HTTP filtering and routing with RFC 3986 normalization, slash merging, and escaped-slash actions.
 - [x] Normalize HTTP Host and authority values before filtering and routing with HCM trailing-dot and host-port settings.
 - [x] Add router upstream service-time responses and configurable suppression of router-generated Envoy headers.
@@ -50,8 +50,9 @@ proxy data plane, following the v1.40.2 configuration and protocol contracts.
 - [x] Apply route upstream response deadlines, legacy gRPC caps and offsets, and HCM or route-level full-stream deadlines with modern gRPC header controls.
 - [x] Apply the HTTP connection manager's absolute `request_timeout` across HTTP/1.1, HTTP/2, upgrades, and CONNECT.
 - [x] Apply HTTP/1 `request_headers_timeout` from the first header byte with per-filter-chain durations and timeout counters.
-- [x] Apply HCM `add_user_agent` service identity before routing and HTTP filters, with internal-address CIDR handling for edge sanitation.
+- [x] Apply HCM service identity, original IP detection, internal/external request classification, and internal-only header sanitation before routing and HTTP filters.
 - [x] Apply HTTP connection manager scheme transformations to request routing, filters, forwarded-protocol headers, and HTTP/2 upstream requests.
+- [x] Add HTTP connection-manager request-completion access logs to local files with explicit text and JSON formats across HTTP/1 and HTTP/2.
 - [x] Apply HCM XFCC forwarding modes and text/JSON downstream certificate details across HTTP/1.1 and HTTP/2.
 - [x] Select HCM XFCC forwarding modes and certificate details per request with request-header matcher lists and exact/prefix matcher trees.
 - [x] Apply HTTP/1 absolute-target settings with Envoy defaults, URI authority routing, and scheme validation.
@@ -69,23 +70,30 @@ proxy data plane, following the v1.40.2 configuration and protocol contracts.
 - [x] Add HTTP CSRF origin checks for state-changing requests, Envoy host-and-port comparison, additional-origin matchers, runtime enforcement and shadow sampling, scoped policy overrides, and counters.
 - [x] Add the HTTP CDN Loop filter with typed identifiers, list and parameter validation, occurrence limits, header propagation, and HTTP/1 and HTTP/2 local responses.
 - [x] Add the gRPC HTTP/1 Bridge with optional protobuf framing, forwarded-path query removal, response trailer metadata, gRPC status mapping, buffer limits, and HTTP/1 and HTTP/2 coverage.
-- [x] Add the gRPC-Web HTTP filter with binary and base64-text proto bridging, streamed text request decoding, response trailer frames, and HTTP error metadata.
+- [x] Add the gRPC-Web HTTP filter with binary and base64-text proto bridging, streamed text request decoding, response trailer frames, HTTP error metadata, and LDS xDS decoding.
 - [x] Add the gRPC Stats HTTP filter with aggregate and selected method metrics, gRPC and Connect frame counts, status outcomes, optional upstream timing, and per-request filter state.
 - [x] Add the Header-to-Metadata HTTP filter with request and response rules, dynamic metadata route matching, value conversion, and header removal.
 - [x] Add the JSON-to-Metadata HTTP filter with request and response body extraction, content-type matching, value conversion, metadata preservation, route selection, and scoped overrides.
-- [x] Add the Set-Metadata HTTP filter with typed and untyped namespace values, overwrite behavior, and request dynamic metadata route matching.
+- [x] Add the Set-Metadata HTTP filter with typed and untyped namespace values, overwrite behavior, request dynamic metadata route matching, and LDS xDS decoding.
 - [x] Add HTTP Set-Filter-State with ordered text and JSON values, formatter operators, empty-value handling, route-cache refresh, and string filter-state route matching.
-- [x] Add the IP Tagging HTTP filter with static IPv4 and IPv6 CIDR lists, request-type selection, header actions, runtime enablement, and route matching.
-- [x] Add HTTP RBAC with rules-based and matcher-list/tree ALLOW, DENY, and LOG actions, `keep_matching` continuation, URI-template permissions, shadow policies, request and connection matchers, metadata matching, scoped overrides, and policy counters.
+- [x] Add the IP Tagging HTTP filter with static IPv4 and IPv6 CIDR lists, request-type selection, header actions, runtime enablement, route matching, and LDS xDS decoding.
+- [x] Add HTTP RBAC with rules-based and matcher-list/tree ALLOW, DENY, and LOG actions, `keep_matching` continuation, URI-template permissions, shadow policies, request and connection matchers, metadata matching, scoped overrides, xDS decoding, and policy counters.
 - [x] Apply layered runtime fractions to HTTP route matching, request mirroring, and CORS sampling.
 - [x] Add the HTTP compressor filter with streaming gzip requests and responses, content negotiation, ETag handling, scoped per-route settings, and layered runtime direction flags.
 - [x] Add the HTTP decompressor filter with streaming gzip requests and responses, runtime direction flags, request-side encoding advertisement, no-transform settings, inflate-ratio limits, byte-total trailers, and direction counters.
 - [x] Add the HTTP Buffer filter with request-size limits, scoped overrides, runtime-controlled content-length population, and buffered request replay.
 - [x] Add the Body Size Limit HTTP filter with UInt64 limits, streaming enforcement, content-length checks, ordered request transformations, and scoped route disablement.
-- [x] Add the HTTP fault filter with sampled request delays, HTTP and gRPC aborts, header controls, scoped overrides, runtime settings, response throughput limits, active-fault limits, metadata, and counters.
+- [x] Add the HTTP fault filter with sampled request delays, HTTP and gRPC aborts, header controls, scoped overrides, runtime settings, response throughput limits, active-fault limits, metadata, xDS decoding, and counters.
 - [x] Add the HTTP local rate-limit filter with process-wide and per-connection token buckets, runtime sampling, scoped overrides, static and dynamic descriptor buckets, dynamic, route-entry, and selected-cluster metadata actions, built-in HTTP matching-input descriptor extensions, trusted downstream CIDR matching, route and virtual-host descriptor policies, fixed and formatted hit addends with capped token refunds, shadow mode, native gRPC status selection, X-RateLimit headers, local replies, response headers, and counters.
+- [x] Add the global HTTP rate-limit filter with HTTP/2 gRPC service calls, staged route and virtual-host policies, per-route domain overrides, descriptor limit overrides and hit addends, request filter-state addends, descriptor-level X-RateLimit options, response headers and dynamic metadata, failure modes, sampled enforcement, gRPC status replies, retry-after headers, stream-completion checks, xDS decoding, and counters.
+- [x] Add HTTP external authorization over HTTP and Envoy gRPC with cluster-backed services, request-header selection and removal, gRPC query-parameter updates and removals, route-cache refresh with configurable header matching, body buffering, context extensions, route metadata, failure-mode handling, response-header policies, per-route controls, xDS decoding, and authorization statistics.
+- [x] Add the Envoy v1.40.2 API Key Auth filter with header, query, and cookie sources, credential lookup, client forwarding and allowlists, credential removal, route-scoped overrides, pathless CONNECT safety, xDS decoding, config-dump redaction, and counters.
+- [x] Add HTTP Basic Auth with inline, file, environment-backed, and xDS htpasswd user sources, custom authentication and forwarded-username headers, dynamic metadata, `allow_missing`, challenge realms, scoped user overrides, and counters.
+- [x] Add HTTP JWT AuthN with local JWKS data sources, RSA, RSA-PSS, ECDSA, EdDSA, and HMAC verification, issuer, audience, and subject checks, route requirements, token extraction and forwarding controls, verified-payload and JOSE-header metadata, normalized payload claims, claim headers, bounded per-provider JWT caching, per-route requirements, xDS decoding, config redaction, and counters.
+- [x] Add remote JWKS fetching through configured clusters, caching, retries, and asynchronous refresh for HTTP JWT AuthN.
+- [x] Add HTTP OAuth2 authorization-code flow with S256 PKCE, CSRF validation, cluster-backed token exchange, four client authentication modes, signed and encrypted token cookies, refresh grants, OpenID Connect logout, token forwarding, retries, redirect host allowlists, chunking, per-route replacements and disablement, xDS decoding, config-dump redaction, and statistics.
 - [x] Add the HTTP health-check filter with request-header matching, local replies, pass-through status caching, per-cluster healthy percentages, static endpoint health statuses, empty-cluster handling, and health-check counters.
-- [x] Add HTTP credential injection from inline, file, environment-backed, and ADS generic SDS secrets, with configurable request-header overwrite and missing-credential handling.
+- [x] Add HTTP credential injection from inline, file, environment-backed, and ADS generic SDS secrets, with configurable request-header overwrite, missing-credential handling, and LDS xDS decoding.
 - [x] Apply ordered request and response header, trailer, and query-parameter mutations through the HTTP filter chain, with request-context formatting for path, query, protocol, route, status, dynamic metadata, route, virtual-host, listener, filter-chain, cluster, and upstream-host metadata, and XFF-aware or direct downstream addresses.
 - [x] Apply HTTP header mutation filter settings across route-configuration, virtual-host, and route scopes with Envoy precedence.
 - [x] Apply named-variable URI-template rewrites to upstream request paths.
@@ -94,7 +102,19 @@ proxy data plane, following the v1.40.2 configuration and protocol contracts.
 - [x] Enforce upstream `max_requests_per_connection` across HTTP/1.1 sockets and HTTP/2 sessions from cluster and common HTTP protocol options.
 - [x] Bridge extended CONNECT and classic CONNECT across HTTP/1.1 and HTTP/2 downstream and upstream streams.
 - [x] Retry HTTP/2 requests on configured gRPC status codes.
-- [ ] Add additional HTTP filters, request/response normalization, and tracing hooks.
+- [x] Add HTTP server tracing with HCM and route sampling, runtime overrides,
+      W3C context propagation, OTLP gRPC export, route span operations, HCM and
+      route custom tags, metadata sources, formatter values, typed OTLP attributes,
+      and per-attempt upstream client spans with retry context propagation.
+- [x] Add Zipkin HTTP JSON and protobuf tracing export, B3 and dual B3/W3C
+      propagation, configurable trace IDs, collector service headers, and
+      per-attempt upstream client spans.
+- [x] Add Datadog v0.4 MessagePack tracing export, Datadog and W3C context
+      propagation, 128-bit trace IDs, and per-attempt upstream client spans.
+- [x] Add AWS X-Ray daemon export, local sampling manifests, segment fields,
+      `x-amzn-trace-id` propagation, and per-attempt upstream subsegments.
+- [ ] Add additional tracing exporter providers.
+- [ ] Add additional HTTP filters and request/response normalization.
 
 ## Upstream clusters
 
@@ -138,6 +158,9 @@ proxy data plane, following the v1.40.2 configuration and protocol contracts.
       ejection recovery, and degraded-host selection.
 - [x] Add concurrent connection-pool limits.
 - [x] Add upstream TLS and mutual TLS transport sockets for static HTTP and TCP clusters.
+- [x] Add upstream PROXY protocol v1 and v2 wrappers for raw and TLS HTTP/1, HTTP/2, TCP, active health-check, and out-of-band ORCA connections, with downstream address forwarding, address-aware HTTP pools, and dynamically formatted cluster TLVs.
+- [x] Parse inbound PROXY protocol v1 and v2 before listener TLS inspection, restore effective addresses for filter-chain matching, and pass selected v2 TLVs through upstream transport sockets.
+- [x] Merge static and dynamically formatted TCP proxy v2 TLVs with listener-provided TLVs using `ADD_IF_ABSENT`, `OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD`, and `APPEND_IF_EXISTS_OR_ADD` policies.
 - [x] Apply Envoy `VERIFY_TRUST_CHAIN` and `ACCEPT_UNTRUSTED` behavior to downstream and upstream TLS, including SDS validation contexts.
 - [x] Merge downstream and upstream default certificate validation contexts with SDS-delivered validation updates.
 - [x] Validate peer certificates with configured SHA-256 certificate and SPKI pin lists across downstream TLS, upstream HTTP/1, HTTP/2, TCP, and SDS updates.
@@ -171,7 +194,11 @@ proxy data plane, following the v1.40.2 configuration and protocol contracts.
 - [x] Add static, admin, and RTDS runtime layers, read-only `/runtime` inspection, and runtime-keyed request-mirror sampling.
 - [x] Add histogram statistics.
 - [x] Add UDP proxy listeners with static and matcher-tree cluster routing, session-pinned and per-packet load balancing, hash policies, idle expiry, and datagram size controls.
-- [ ] Add UDP transparent source binding, session filters, tunneling, and access logging.
+- [x] Add Linux UDP transparent source binding with `use_original_src_ip` and per-packet source IP selection.
+- [x] Add UDP file access logging with text and JSON formats, periodic and final session records, byte totals, local and remote addresses, upstream host values, and LDS decoding.
+- [x] Add reusable static UDP session-filter chains with HTTP capsule encoding/decoding and per-session HTTP/2 CONNECT-UDP or POST tunnels, pooled streams, retries, buffering, request headers, and tunnel-connected access-log flushing.
+- [ ] Add dynamic UDP session-filter discovery, Dynamic Forward Proxy and Ext AuthZ session filters, and custom UDP tunnel formatter extensions.
+- [x] Add a local Envoy v1.40.2 differential fixture runner for cluster-free HTTP direct responses, route matcher constraints, cleartext HTTP/2, gRPC RDS updates, CDS cluster delivery, replacement and removal, EDS endpoint delivery, replacement, and empty-cluster behavior, and TLS SNI filter-chain selection.
 - [ ] Add HTTP/3 and supported network filters.
 - [ ] Add Envoy conformance fixtures for configuration, routing, protocols, and xDS.
 - [x] Publish a verified feature matrix and operational guides for each supported area.

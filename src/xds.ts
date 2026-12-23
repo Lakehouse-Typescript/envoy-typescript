@@ -1,5 +1,5 @@
 import { isIP } from 'node:net';
-import { ConfigurationError, endpointHashKeyFromMetadata, type Endpoint, type EndpointHealthStatus, type EndpointLocality, type NetworkAddress, type XdsNodeIdentity } from './config.js';
+import { ConfigurationError, endpointHashKeyFromMetadata, endpointProxyProtocolAddedTlvsFromMetadata, type Endpoint, type EndpointHealthStatus, type EndpointLocality, type NetworkAddress, type XdsNodeIdentity } from './config.js';
 
 export const EDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment';
 export const RDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.route.v3.RouteConfiguration';
@@ -864,6 +864,27 @@ function decodeLbEndpoint(bytes: Buffer, path: string): Endpoint {
   const metadataBytes = bytesField(fields, 3, `${path}.metadata`);
   const metadata = metadataBytes === undefined ? undefined : decodeProtoObject(metadataBytes, 'metadata', `${path}.metadata`);
   const hashKey = endpointHashKeyFromMetadata(metadata, `${path}.metadata`);
+  let proxyProtocolMetadata = metadata;
+  const typedFilterMetadata = metadata?.typed_filter_metadata;
+  if (typeof typedFilterMetadata === 'object' && typedFilterMetadata !== null && !Array.isArray(typedFilterMetadata)) {
+    const proxyProtocolAny = (typedFilterMetadata as Record<string, unknown>)['envoy.transport_sockets.proxy_protocol'];
+    if (typeof proxyProtocolAny === 'object' && proxyProtocolAny !== null && !Array.isArray(proxyProtocolAny)) {
+      const anyValue = proxyProtocolAny as Record<string, unknown>;
+      const typeUrl = anyValue.type_url;
+      if (typeof typeUrl === 'string' && typeUrl.split('/').at(-1) === 'envoy.config.core.v3.PerHostConfig') {
+        const payload = typeof anyValue.value === 'string' ? Buffer.from(anyValue.value, 'base64') : Buffer.alloc(0);
+        const typedConfig = decodeProtoObject(payload, 'proxyProtocolPerHostConfig', `${path}.metadata.typed_filter_metadata.envoy.transport_sockets.proxy_protocol`);
+        proxyProtocolMetadata = {
+          ...metadata,
+          typed_filter_metadata: {
+            ...typedFilterMetadata,
+            'envoy.transport_sockets.proxy_protocol': { '@type': typeUrl, ...typedConfig },
+          },
+        };
+      }
+    }
+  }
+  const proxyProtocolAddedTlvs = endpointProxyProtocolAddedTlvsFromMetadata(proxyProtocolMetadata, `${path}.metadata`);
   const filterMetadata = metadata?.filter_metadata;
   const endpointMetadata = typeof filterMetadata === 'object' && filterMetadata !== null && !Array.isArray(filterMetadata)
     ? Object.fromEntries(Object.entries(filterMetadata as Record<string, unknown>).map(([namespace, value]) => [
@@ -894,6 +915,7 @@ function decodeLbEndpoint(bytes: Buffer, path: string): Endpoint {
     weight,
     healthStatus,
     ...(endpointMetadata === undefined ? {} : { metadata: endpointMetadata }),
+    ...(proxyProtocolAddedTlvs === undefined ? {} : { proxyProtocolAddedTlvs }),
     ...(hashKey === undefined ? {} : { hashKey }),
     ...(lbMetadata === undefined ? {} : { lbMetadata }),
   };
@@ -969,7 +991,7 @@ export function decodeClusterLoadAssignmentConfig(bytes: Buffer): Record<string,
 type RouteProtoScalar = 'string' | 'bool' | 'uint32' | 'uint64' | 'int32' | 'int64' | 'float' | 'double' | 'base64' | 'enum';
 interface RouteProtoField {
   name: string;
-  kind: RouteProtoScalar | 'message' | 'wrapper' | 'any' | 'map' | 'protobufValue';
+  kind: RouteProtoScalar | 'message' | 'wrapper' | 'any' | 'opaqueAny' | 'map' | 'protobufValue' | 'struct';
   repeated?: boolean;
   message?: string;
   wrappedKind?: RouteProtoScalar;
@@ -1054,6 +1076,195 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     4: routeProtoField('enable_upstream_stats', 'bool'),
     5: routeProtoField('replace_dots_in_grpc_service_name', 'bool'),
   },
+  credentialInjector: {
+    1: routeProtoField('overwrite', 'bool'),
+    2: routeProtoField('allow_request_without_credential', 'bool'),
+    3: routeProtoField('credential', 'message', { message: 'typedExtensionConfig' }),
+  },
+  httpFault: {
+    1: routeProtoField('delay', 'message', { message: 'faultDelay' }),
+    2: routeProtoField('abort', 'message', { message: 'faultAbort' }),
+    3: routeProtoField('upstream_cluster', 'string'),
+    4: routeProtoField('headers', 'message', { message: 'headerMatcher', repeated: true }),
+    5: routeProtoField('downstream_nodes', 'string', { repeated: true }),
+    6: routeProtoField('max_active_faults', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    7: routeProtoField('response_rate_limit', 'message', { message: 'faultRateLimit' }),
+    8: routeProtoField('delay_percent_runtime', 'string'),
+    9: routeProtoField('abort_percent_runtime', 'string'),
+    10: routeProtoField('delay_duration_runtime', 'string'),
+    11: routeProtoField('abort_http_status_runtime', 'string'),
+    12: routeProtoField('max_active_faults_runtime', 'string'),
+    13: routeProtoField('response_rate_limit_percent_runtime', 'string'),
+    14: routeProtoField('abort_grpc_status_runtime', 'string'),
+    15: routeProtoField('disable_downstream_cluster_stats', 'bool'),
+    16: routeProtoField('filter_metadata', 'struct'),
+  },
+  faultDelay: {
+    3: routeProtoField('fixed_delay', 'message', { message: 'duration' }),
+    4: routeProtoField('percentage', 'message', { message: 'fractionalPercent' }),
+    5: routeProtoField('header_delay', 'message', { message: 'empty' }),
+  },
+  faultAbort: {
+    2: routeProtoField('http_status', 'uint32'),
+    3: routeProtoField('percentage', 'message', { message: 'fractionalPercent' }),
+    4: routeProtoField('header_abort', 'message', { message: 'empty' }),
+    5: routeProtoField('grpc_status', 'uint32'),
+    6: routeProtoField('response_body', 'string'),
+  },
+  faultRateLimit: {
+    1: routeProtoField('fixed_limit', 'message', { message: 'faultRateLimitFixed' }),
+    2: routeProtoField('percentage', 'message', { message: 'fractionalPercent' }),
+    3: routeProtoField('header_limit', 'message', { message: 'empty' }),
+  },
+  faultRateLimitFixed: {
+    1: routeProtoField('limit_kbps', 'uint64'),
+  },
+  rbacFilter: {
+    1: routeProtoField('rules', 'message', { message: 'rbacRules' }),
+    2: routeProtoField('shadow_rules', 'message', { message: 'rbacRules' }),
+    3: routeProtoField('shadow_rules_stat_prefix', 'string'),
+    4: routeProtoField('matcher', 'message', { message: 'rbacMatcher' }),
+    5: routeProtoField('shadow_matcher', 'message', { message: 'rbacMatcher' }),
+    6: routeProtoField('rules_stat_prefix', 'string'),
+    7: routeProtoField('track_per_rule_stats', 'bool'),
+  },
+  rbacPerRoute: {
+    2: routeProtoField('rbac', 'message', { message: 'rbacFilter' }),
+  },
+  rbacRules: {
+    1: routeProtoField('action', 'enum', { enumValues: { 0: 'ALLOW', 1: 'DENY', 2: 'LOG' } }),
+    2: routeProtoField('policies', 'map', { message: 'rbacPolicyMapEntry' }),
+  },
+  rbacPolicyMapEntry: {
+    1: routeProtoField('key', 'string'),
+    2: routeProtoField('value', 'message', { message: 'rbacPolicy' }),
+  },
+  rbacPolicy: {
+    1: routeProtoField('permissions', 'message', { message: 'rbacPermission', repeated: true }),
+    2: routeProtoField('principals', 'message', { message: 'rbacPrincipal', repeated: true }),
+  },
+  rbacPermission: {
+    1: routeProtoField('and_rules', 'message', { message: 'rbacPermissionSet' }),
+    2: routeProtoField('or_rules', 'message', { message: 'rbacPermissionSet' }),
+    3: routeProtoField('any', 'bool'),
+    4: routeProtoField('header', 'message', { message: 'headerMatcher' }),
+    5: routeProtoField('destination_ip', 'message', { message: 'cidrRange' }),
+    6: routeProtoField('destination_port', 'uint32'),
+    7: routeProtoField('metadata', 'message', { message: 'metadataMatcher' }),
+    8: routeProtoField('not_rule', 'message', { message: 'rbacPermission' }),
+    9: routeProtoField('requested_server_name', 'message', { message: 'stringMatcher' }),
+    10: routeProtoField('url_path', 'message', { message: 'pathMatcher' }),
+    11: routeProtoField('destination_port_range', 'message', { message: 'int32Range' }),
+    13: routeProtoField('uri_template', 'message', { message: 'typedExtensionConfig' }),
+    14: routeProtoField('sourced_metadata', 'message', { message: 'rbacSourcedMetadata' }),
+  },
+  rbacPermissionSet: {
+    1: routeProtoField('rules', 'message', { message: 'rbacPermission', repeated: true }),
+  },
+  rbacPrincipal: {
+    1: routeProtoField('and_ids', 'message', { message: 'rbacPrincipalSet' }),
+    2: routeProtoField('or_ids', 'message', { message: 'rbacPrincipalSet' }),
+    3: routeProtoField('any', 'bool'),
+    4: routeProtoField('authenticated', 'message', { message: 'rbacAuthenticated' }),
+    5: routeProtoField('source_ip', 'message', { message: 'cidrRange' }),
+    6: routeProtoField('header', 'message', { message: 'headerMatcher' }),
+    7: routeProtoField('metadata', 'message', { message: 'metadataMatcher' }),
+    8: routeProtoField('not_id', 'message', { message: 'rbacPrincipal' }),
+    9: routeProtoField('url_path', 'message', { message: 'pathMatcher' }),
+    10: routeProtoField('direct_remote_ip', 'message', { message: 'cidrRange' }),
+    11: routeProtoField('remote_ip', 'message', { message: 'cidrRange' }),
+    13: routeProtoField('sourced_metadata', 'message', { message: 'rbacSourcedMetadata' }),
+  },
+  rbacPrincipalSet: {
+    1: routeProtoField('ids', 'message', { message: 'rbacPrincipal', repeated: true }),
+  },
+  rbacAuthenticated: {
+    2: routeProtoField('principal_name', 'message', { message: 'stringMatcher' }),
+  },
+  rbacSourcedMetadata: {
+    1: routeProtoField('metadata_matcher', 'message', { message: 'metadataMatcher' }),
+    2: routeProtoField('metadata_source', 'enum', { enumValues: { 0: 'DYNAMIC', 1: 'ROUTE' } }),
+  },
+  int32Range: {
+    1: routeProtoField('start', 'int32'),
+    2: routeProtoField('end', 'int32'),
+  },
+  rbacMatcher: {
+    1: routeProtoField('matcher_list', 'message', { message: 'rbacMatcherList' }),
+    2: routeProtoField('matcher_tree', 'message', { message: 'rbacMatcherTree' }),
+    3: routeProtoField('on_no_match', 'message', { message: 'rbacMatcherOnMatch' }),
+  },
+  rbacMatcherOnMatch: {
+    1: routeProtoField('matcher', 'message', { message: 'rbacMatcher' }),
+    2: routeProtoField('action', 'message', { message: 'typedExtensionConfig' }),
+    3: routeProtoField('keep_matching', 'bool'),
+  },
+  rbacMatcherList: {
+    1: routeProtoField('matchers', 'message', { message: 'rbacMatcherField', repeated: true }),
+  },
+  rbacMatcherField: {
+    1: routeProtoField('predicate', 'message', { message: 'rbacMatcherPredicate' }),
+    2: routeProtoField('on_match', 'message', { message: 'rbacMatcherOnMatch' }),
+  },
+  rbacMatcherPredicate: {
+    1: routeProtoField('single_predicate', 'message', { message: 'rbacMatcherSinglePredicate' }),
+    2: routeProtoField('or_matcher', 'message', { message: 'rbacMatcherPredicateList' }),
+    3: routeProtoField('and_matcher', 'message', { message: 'rbacMatcherPredicateList' }),
+    4: routeProtoField('not_matcher', 'message', { message: 'rbacMatcherPredicate' }),
+  },
+  rbacMatcherSinglePredicate: {
+    1: routeProtoField('input', 'message', { message: 'typedExtensionConfig' }),
+    2: routeProtoField('value_match', 'message', { message: 'stringMatcher' }),
+  },
+  rbacMatcherPredicateList: {
+    1: routeProtoField('predicate', 'message', { message: 'rbacMatcherPredicate', repeated: true }),
+  },
+  rbacMatcherTree: {
+    1: routeProtoField('input', 'message', { message: 'typedExtensionConfig' }),
+    2: routeProtoField('exact_match_map', 'message', { message: 'rbacMatcherMap' }),
+    3: routeProtoField('prefix_match_map', 'message', { message: 'rbacMatcherMap' }),
+  },
+  rbacMatcherMap: {
+    1: routeProtoField('map', 'map', { message: 'rbacMatcherMapEntry' }),
+  },
+  rbacMatcherMapEntry: {
+    1: routeProtoField('key', 'string'),
+    2: routeProtoField('value', 'message', { message: 'rbacMatcherOnMatch' }),
+  },
+  rbacAction: {
+    1: routeProtoField('name', 'string'),
+    2: routeProtoField('action', 'enum', { enumValues: { 0: 'ALLOW', 1: 'DENY', 2: 'LOG' } }),
+  },
+  genericInjectedCredential: {
+    1: routeProtoField('credential', 'message', { message: 'sdsSecretConfig' }),
+    2: routeProtoField('header', 'string'),
+    3: routeProtoField('header_value_prefix', 'string'),
+  },
+  ipTagging: {
+    1: routeProtoField('request_type', 'enum', { enumValues: { 0: 'BOTH', 1: 'INTERNAL', 2: 'EXTERNAL' } }),
+    4: routeProtoField('ip_tags', 'message', { message: 'ipTag', repeated: true }),
+    5: routeProtoField('ip_tag_header', 'message', { message: 'ipTagHeader' }),
+    6: routeProtoField('ip_tags_datasource', 'message', { message: 'dataSource' }),
+  },
+  ipTag: {
+    1: routeProtoField('ip_tag_name', 'string'),
+    2: routeProtoField('ip_list', 'message', { message: 'cidrRange', repeated: true }),
+  },
+  ipTagHeader: {
+    1: routeProtoField('header', 'string'),
+    2: routeProtoField('action', 'enum', { enumValues: { 0: 'SANITIZE', 1: 'APPEND_IF_EXISTS_OR_ADD' } }),
+  },
+  setMetadataFilter: {
+    1: routeProtoField('metadata_namespace', 'string'),
+    2: routeProtoField('value', 'struct'),
+    3: routeProtoField('metadata', 'message', { message: 'setMetadataEntry', repeated: true }),
+  },
+  setMetadataEntry: {
+    1: routeProtoField('metadata_namespace', 'string'),
+    2: routeProtoField('allow_overwrite', 'bool'),
+    3: routeProtoField('value', 'struct'),
+    4: routeProtoField('typed_value', 'opaqueAny'),
+  },
   grpcMethodList: {
     1: routeProtoField('services', 'message', { message: 'grpcMethodListService', repeated: true }),
   },
@@ -1070,8 +1281,26 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
   },
   proxyProtocolConfig: {
     1: routeProtoField('version', 'enum', { enumValues: { 0: 'V1', 1: 'V2' } }),
-    2: routeProtoField('pass_through_tlvs', 'message', { message: 'empty' }),
-    3: routeProtoField('added_tlvs', 'message', { message: 'empty' }),
+    2: routeProtoField('pass_through_tlvs', 'message', { message: 'proxyProtocolPassThroughTlvs' }),
+    3: routeProtoField('added_tlvs', 'message', { message: 'proxyProtocolTlvEntry', repeated: true }),
+  },
+  proxyProtocolPassThroughTlvs: {
+    1: routeProtoField('match_type', 'enum', { enumValues: { 0: 'INCLUDE_ALL', 1: 'INCLUDE' } }),
+    2: routeProtoField('tlv_type', 'uint32', { repeated: true }),
+  },
+  proxyProtocolTlvEntry: {
+    1: routeProtoField('type', 'uint32'),
+    2: routeProtoField('value', 'base64'),
+    3: routeProtoField('format_string', 'message', { message: 'substitutionFormatString' }),
+  },
+  proxyProtocolPerHostConfig: {
+    1: routeProtoField('added_tlvs', 'message', { message: 'proxyProtocolTlvEntry', repeated: true }),
+  },
+  upstreamProxyProtocol: {
+    1: routeProtoField('config', 'message', { message: 'proxyProtocolConfig' }),
+    2: routeProtoField('transport_socket', 'message', { message: 'transportSocket' }),
+  },
+  rawBuffer: {
   },
   refreshRate: {
     1: routeProtoField('base_interval', 'message', { message: 'duration' }),
@@ -1321,10 +1550,21 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     1: routeProtoField('stage', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
     2: routeProtoField('disable_key', 'string'),
     3: routeProtoField('actions', 'message', { message: 'rateLimitAction', repeated: true }),
-    4: routeProtoField('limit', 'message', { message: 'empty' }),
+    4: routeProtoField('limit', 'message', { message: 'rateLimitOverride' }),
     5: routeProtoField('hits_addend', 'message', { message: 'rateLimitHitsAddend' }),
     6: routeProtoField('apply_on_stream_done', 'bool'),
     7: routeProtoField('x_ratelimit_option', 'uint32'),
+  },
+  rateLimitOverride: {
+    1: routeProtoField('dynamic_metadata', 'message', { message: 'rateLimitOverrideDynamicMetadata' }),
+    2: routeProtoField('rate_limit', 'message', { message: 'rateLimitStaticOverride' }),
+  },
+  rateLimitOverrideDynamicMetadata: {
+    1: routeProtoField('metadata_key', 'message', { message: 'metadataKey' }),
+  },
+  rateLimitStaticOverride: {
+    1: routeProtoField('requests_per_unit', 'uint32'),
+    2: routeProtoField('unit', 'enum', { enumValues: { 0: 'UNKNOWN', 1: 'SECOND', 2: 'MINUTE', 3: 'HOUR', 4: 'DAY', 5: 'MONTH', 6: 'YEAR' } }),
   },
   httpStatus: {
     1: routeProtoField('code', 'uint32'),
@@ -1349,8 +1589,39 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     18: routeProtoField('max_dynamic_descriptors', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
     19: routeProtoField('enable_retry_after_header', 'bool'),
   },
+  rateLimitServiceConfig: {
+    2: routeProtoField('grpc_service', 'message', { message: 'grpcService' }),
+    4: routeProtoField('transport_api_version', 'enum', { enumValues: { 0: 'AUTO', 1: 'V2', 2: 'V3' } }),
+  },
+  rateLimitFilter: {
+    1: routeProtoField('domain', 'string'),
+    2: routeProtoField('stage', 'uint32'),
+    3: routeProtoField('request_type', 'string'),
+    4: routeProtoField('timeout', 'message', { message: 'duration' }),
+    5: routeProtoField('failure_mode_deny', 'bool'),
+    6: routeProtoField('rate_limited_as_resource_exhausted', 'bool'),
+    7: routeProtoField('rate_limit_service', 'message', { message: 'rateLimitServiceConfig' }),
+    8: routeProtoField('enable_x_ratelimit_headers', 'enum', { enumValues: { 0: 'OFF', 1: 'DRAFT_VERSION_03' } }),
+    9: routeProtoField('disable_x_envoy_ratelimited_header', 'bool'),
+    10: routeProtoField('rate_limited_status', 'message', { message: 'httpStatus' }),
+    11: routeProtoField('response_headers_to_add', 'message', { message: 'headerValueOption', repeated: true }),
+    12: routeProtoField('status_on_error', 'message', { message: 'httpStatus' }),
+    13: routeProtoField('stat_prefix', 'string'),
+    14: routeProtoField('filter_enabled', 'message', { message: 'runtimeFractionalPercent' }),
+    15: routeProtoField('filter_enforced', 'message', { message: 'runtimeFractionalPercent' }),
+    16: routeProtoField('failure_mode_deny_percent', 'message', { message: 'runtimeFractionalPercent' }),
+    17: routeProtoField('rate_limits', 'message', { message: 'rateLimit', repeated: true }),
+    18: routeProtoField('metadata_namespace', 'string'),
+    19: routeProtoField('enable_retry_after_header', 'bool'),
+  },
+  rateLimitPerRoute: {
+    1: routeProtoField('vh_rate_limits', 'enum', { enumValues: { 0: 'OVERRIDE', 1: 'INCLUDE', 2: 'IGNORE' } }),
+    2: routeProtoField('override_option', 'enum', { enumValues: { 0: 'DEFAULT', 1: 'OVERRIDE_POLICY', 2: 'INCLUDE_POLICY', 3: 'IGNORE_POLICY' } }),
+    3: routeProtoField('rate_limits', 'message', { message: 'rateLimit', repeated: true }),
+    4: routeProtoField('domain', 'string'),
+  },
   filterConfig: {
-    1: routeProtoField('config', 'base64'),
+    1: routeProtoField('config', 'any'),
     2: routeProtoField('is_optional', 'bool'),
     3: routeProtoField('disabled', 'bool'),
   },
@@ -1532,6 +1803,302 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     4: routeProtoField('type', 'enum', { enumValues: { 0: 'PROTOBUF_VALUE', 1: 'STRING', 2: 'NUMBER' } }),
     5: routeProtoField('preserve_existing_metadata_value', 'bool'),
   },
+  basicAuthFilterConfig: {
+    1: routeProtoField('users', 'message', { message: 'dataSource' }),
+    2: routeProtoField('forward_username_header', 'string'),
+    3: routeProtoField('authentication_header', 'string'),
+    4: routeProtoField('allow_missing', 'bool'),
+    5: routeProtoField('emit_dynamic_metadata', 'bool'),
+    6: routeProtoField('realm', 'string'),
+  },
+  basicAuthPerRoute: {
+    1: routeProtoField('users', 'message', { message: 'dataSource' }),
+    2: routeProtoField('realm', 'string'),
+  },
+  apiKeyAuthFilterConfig: {
+    1: routeProtoField('credentials', 'message', { message: 'apiKeyAuthCredential', repeated: true }),
+    2: routeProtoField('key_sources', 'message', { message: 'apiKeyAuthKeySource', repeated: true }),
+    3: routeProtoField('forwarding', 'message', { message: 'apiKeyAuthForwarding' }),
+  },
+  apiKeyAuthPerRoute: {
+    1: routeProtoField('credentials', 'message', { message: 'apiKeyAuthCredential', repeated: true }),
+    2: routeProtoField('key_sources', 'message', { message: 'apiKeyAuthKeySource', repeated: true }),
+    3: routeProtoField('allowed_clients', 'string', { repeated: true }),
+    4: routeProtoField('forwarding', 'message', { message: 'apiKeyAuthForwarding' }),
+  },
+  apiKeyAuthCredential: {
+    1: routeProtoField('key', 'string'),
+    2: routeProtoField('client', 'string'),
+  },
+  apiKeyAuthKeySource: {
+    1: routeProtoField('header', 'string'),
+    2: routeProtoField('query', 'string'),
+    3: routeProtoField('cookie', 'string'),
+  },
+  apiKeyAuthForwarding: {
+    1: routeProtoField('header', 'string'),
+    2: routeProtoField('hide_credentials', 'bool'),
+  },
+  jwtAuthnFilterConfig: {
+    1: routeProtoField('providers', 'map', { message: 'jwtProviderMapEntry' }),
+    2: routeProtoField('rules', 'message', { message: 'jwtRequirementRule', repeated: true }),
+    3: routeProtoField('filter_state_rules', 'message', { message: 'jwtFilterStateRule' }),
+    4: routeProtoField('bypass_cors_preflight', 'bool'),
+    5: routeProtoField('requirement_map', 'map', { message: 'jwtRequirementMapEntry' }),
+    6: routeProtoField('strip_failure_response', 'bool'),
+    7: routeProtoField('stat_prefix', 'string'),
+  },
+  jwtProviderMapEntry: {
+    1: routeProtoField('key', 'string'),
+    2: routeProtoField('value', 'message', { message: 'jwtProvider' }),
+  },
+  jwtRequirementMapEntry: {
+    1: routeProtoField('key', 'string'),
+    2: routeProtoField('value', 'message', { message: 'jwtRequirement' }),
+  },
+  jwtProvider: {
+    1: routeProtoField('issuer', 'string'),
+    2: routeProtoField('audiences', 'string', { repeated: true }),
+    3: routeProtoField('remote_jwks', 'message', { message: 'jwtRemoteJwks' }),
+    4: routeProtoField('local_jwks', 'message', { message: 'dataSource' }),
+    5: routeProtoField('forward', 'bool'),
+    6: routeProtoField('from_headers', 'message', { message: 'jwtHeader', repeated: true }),
+    7: routeProtoField('from_params', 'string', { repeated: true }),
+    8: routeProtoField('forward_payload_header', 'string'),
+    9: routeProtoField('payload_in_metadata', 'string'),
+    10: routeProtoField('clock_skew_seconds', 'uint32'),
+    11: routeProtoField('pad_forward_payload_header', 'bool'),
+    12: routeProtoField('jwt_cache_config', 'message', { message: 'jwtCacheConfig' }),
+    13: routeProtoField('from_cookies', 'string', { repeated: true }),
+    14: routeProtoField('header_in_metadata', 'string'),
+    15: routeProtoField('claim_to_headers', 'message', { message: 'jwtClaimToHeader', repeated: true }),
+    16: routeProtoField('failed_status_in_metadata', 'string'),
+    17: routeProtoField('clear_route_cache', 'bool'),
+    18: routeProtoField('normalize_payload_in_metadata', 'message', { message: 'jwtNormalizePayload' }),
+    19: routeProtoField('subjects', 'message', { message: 'stringMatcher' }),
+    20: routeProtoField('require_expiration', 'bool'),
+    21: routeProtoField('max_lifetime', 'message', { message: 'duration' }),
+  },
+  jwtRemoteJwks: {
+    1: routeProtoField('http_uri', 'message', { message: 'httpUri' }),
+    2: routeProtoField('cache_duration', 'message', { message: 'duration' }),
+    3: routeProtoField('async_fetch', 'message', { message: 'jwtAsyncFetch' }),
+    4: routeProtoField('retry_policy', 'message', { message: 'retryPolicy' }),
+  },
+  httpUri: {
+    1: routeProtoField('uri', 'string'),
+    2: routeProtoField('cluster', 'string'),
+    3: routeProtoField('timeout', 'message', { message: 'duration' }),
+  },
+  httpService: {
+    1: routeProtoField('http_uri', 'message', { message: 'httpUri' }),
+    2: routeProtoField('request_headers_to_add', 'message', { message: 'headerValueOption', repeated: true }),
+    3: routeProtoField('formatters', 'message', { message: 'typedExtensionConfig', repeated: true }),
+  },
+  grpcService: {
+    1: routeProtoField('envoy_grpc', 'message', { message: 'envoyGrpc' }),
+    2: routeProtoField('google_grpc', 'message', { message: 'empty' }),
+    3: routeProtoField('timeout', 'message', { message: 'duration' }),
+    5: routeProtoField('initial_metadata', 'message', { message: 'headerValue', repeated: true }),
+    6: routeProtoField('retry_policy', 'message', { message: 'retryPolicy' }),
+  },
+  envoyGrpc: {
+    1: routeProtoField('cluster_name', 'string'),
+    2: routeProtoField('authority', 'string'),
+    3: routeProtoField('retry_policy', 'message', { message: 'retryPolicy' }),
+    4: routeProtoField('max_receive_message_length', 'message', { message: 'uint32Wrapper' }),
+    5: routeProtoField('skip_envoy_headers', 'bool'),
+  },
+  extAuthzFilterConfig: {
+    1: routeProtoField('grpc_service', 'message', { message: 'grpcService' }),
+    2: routeProtoField('failure_mode_allow', 'bool'),
+    3: routeProtoField('http_service', 'message', { message: 'extAuthzHttpService' }),
+    5: routeProtoField('with_request_body', 'message', { message: 'extAuthzBufferSettings' }),
+    6: routeProtoField('clear_route_cache', 'bool'),
+    7: routeProtoField('status_on_error', 'message', { message: 'httpStatus' }),
+    8: routeProtoField('metadata_context_namespaces', 'string', { repeated: true }),
+    21: routeProtoField('route_metadata_context_namespaces', 'string', { repeated: true }),
+    13: routeProtoField('stat_prefix', 'string'),
+    17: routeProtoField('allowed_headers', 'message', { message: 'listStringMatcher' }),
+    19: routeProtoField('failure_mode_allow_header_add', 'bool'),
+    25: routeProtoField('disallowed_headers', 'message', { message: 'listStringMatcher' }),
+    34: routeProtoField('clear_route_cache_headers', 'string', { repeated: true }),
+  },
+  extAuthzBufferSettings: {
+    1: routeProtoField('max_request_bytes', 'uint32'),
+    2: routeProtoField('allow_partial_message', 'bool'),
+    3: routeProtoField('pack_as_bytes', 'bool'),
+  },
+  extAuthzHttpService: {
+    1: routeProtoField('server_uri', 'message', { message: 'httpUri' }),
+    2: routeProtoField('path_prefix', 'string'),
+    7: routeProtoField('authorization_request', 'message', { message: 'extAuthzAuthorizationRequest' }),
+    8: routeProtoField('authorization_response', 'message', { message: 'extAuthzAuthorizationResponse' }),
+    9: routeProtoField('retry_policy', 'message', { message: 'retryPolicy' }),
+    10: routeProtoField('path_override', 'string'),
+  },
+  extAuthzAuthorizationRequest: {
+    1: routeProtoField('allowed_headers', 'message', { message: 'listStringMatcher' }),
+    2: routeProtoField('headers_to_add', 'message', { message: 'headerValue', repeated: true }),
+  },
+  extAuthzAuthorizationResponse: {
+    1: routeProtoField('allowed_upstream_headers', 'message', { message: 'listStringMatcher' }),
+    2: routeProtoField('allowed_client_headers', 'message', { message: 'listStringMatcher' }),
+    3: routeProtoField('allowed_upstream_headers_to_append', 'message', { message: 'listStringMatcher' }),
+    4: routeProtoField('allowed_client_headers_on_success', 'message', { message: 'listStringMatcher' }),
+    5: routeProtoField('dynamic_metadata_from_headers', 'message', { message: 'listStringMatcher' }),
+  },
+  listStringMatcher: { 1: routeProtoField('patterns', 'message', { message: 'stringMatcher', repeated: true }) },
+  extAuthzPerRoute: {
+    1: routeProtoField('disabled', 'bool'),
+    2: routeProtoField('check_settings', 'message', { message: 'extAuthzCheckSettings' }),
+  },
+  extAuthzCheckSettings: {
+    1: routeProtoField('context_extensions', 'map', { message: 'stringStringMapEntry' }),
+    2: routeProtoField('disable_request_body_buffering', 'bool'),
+    3: routeProtoField('with_request_body', 'message', { message: 'extAuthzBufferSettings' }),
+    4: routeProtoField('grpc_service', 'message', { message: 'grpcService' }),
+    5: routeProtoField('http_service', 'message', { message: 'extAuthzHttpService' }),
+    6: routeProtoField('emit_client_span', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
+  },
+  stringStringMapEntry: {
+    1: routeProtoField('key', 'string'),
+    2: routeProtoField('value', 'string'),
+  },
+  jwtAsyncFetch: {
+    1: routeProtoField('fast_listener', 'bool'),
+    2: routeProtoField('failed_refetch_duration', 'message', { message: 'duration' }),
+  },
+  jwtCacheConfig: {
+    1: routeProtoField('jwt_cache_size', 'uint32'),
+    2: routeProtoField('jwt_max_token_size', 'uint32'),
+  },
+  jwtNormalizePayload: { 1: routeProtoField('space_delimited_claims', 'string', { repeated: true }) },
+  jwtClaimToHeader: {
+    1: routeProtoField('header_name', 'string'),
+    2: routeProtoField('claim_name', 'string'),
+    3: routeProtoField('claim_path', 'message', { message: 'jwtClaimPathSegment', repeated: true }),
+  },
+  jwtClaimPathSegment: { 1: routeProtoField('key', 'string') },
+  jwtHeader: {
+    1: routeProtoField('name', 'string'),
+    2: routeProtoField('value_prefix', 'string'),
+  },
+  jwtProviderWithAudiences: {
+    1: routeProtoField('provider_name', 'string'),
+    2: routeProtoField('audiences', 'string', { repeated: true }),
+  },
+  jwtRequirement: {
+    1: routeProtoField('provider_name', 'string'),
+    2: routeProtoField('provider_and_audiences', 'message', { message: 'jwtProviderWithAudiences' }),
+    3: routeProtoField('requires_any', 'message', { message: 'jwtRequirementList' }),
+    4: routeProtoField('requires_all', 'message', { message: 'jwtRequirementList' }),
+    5: routeProtoField('allow_missing_or_failed', 'message', { message: 'empty' }),
+    6: routeProtoField('allow_missing', 'message', { message: 'empty' }),
+    7: routeProtoField('extract_only_without_validation', 'message', { message: 'jwtExtractOnly' }),
+  },
+  jwtExtractOnly: { 1: routeProtoField('verification_status_header', 'string') },
+  jwtRequirementList: { 1: routeProtoField('requirements', 'message', { message: 'jwtRequirement', repeated: true }) },
+  jwtRequirementRule: {
+    1: routeProtoField('match', 'message', { message: 'routeMatch' }),
+    2: routeProtoField('requires', 'message', { message: 'jwtRequirement' }),
+    3: routeProtoField('requirement_name', 'string'),
+  },
+  jwtFilterStateRule: {
+    1: routeProtoField('name', 'string'),
+    3: routeProtoField('requires', 'map', { message: 'jwtRequirementMapEntry' }),
+  },
+  jwtPerRouteConfig: {
+    1: routeProtoField('disabled', 'bool'),
+    2: routeProtoField('requirement_name', 'string'),
+  },
+  oauth2Filter: {
+    1: routeProtoField('config', 'message', { message: 'oauth2Config' }),
+  },
+  oauth2PerRoute: {
+    1: routeProtoField('config', 'message', { message: 'oauth2Config' }),
+  },
+  oauth2Config: {
+    1: routeProtoField('token_endpoint', 'message', { message: 'httpUri' }),
+    18: routeProtoField('retry_policy', 'message', { message: 'retryPolicy' }),
+    2: routeProtoField('authorization_endpoint', 'string'),
+    23: routeProtoField('end_session_endpoint', 'string'),
+    33: routeProtoField('post_logout_redirect_uri', 'message', { message: 'oauth2PostLogoutRedirectUri' }),
+    3: routeProtoField('credentials', 'message', { message: 'oauth2Credentials' }),
+    4: routeProtoField('redirect_uri', 'string'),
+    5: routeProtoField('redirect_path_matcher', 'message', { message: 'pathMatcher' }),
+    6: routeProtoField('signout_path', 'message', { message: 'pathMatcher' }),
+    7: routeProtoField('forward_bearer_token', 'bool'),
+    31: routeProtoField('forward_id_token', 'message', { message: 'oauth2TokenForwarding' }),
+    16: routeProtoField('preserve_authorization_header', 'bool'),
+    8: routeProtoField('pass_through_matcher', 'message', { message: 'headerMatcher', repeated: true }),
+    9: routeProtoField('auth_scopes', 'string', { repeated: true }),
+    10: routeProtoField('resources', 'string', { repeated: true }),
+    11: routeProtoField('auth_type', 'enum', { enumValues: { 0: 'URL_ENCODED_BODY', 1: 'BASIC_AUTH', 2: 'TLS_CLIENT_AUTH', 3: 'PRIVATE_KEY_JWT' } }),
+    12: routeProtoField('use_refresh_token', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
+    13: routeProtoField('default_expires_in', 'message', { message: 'duration' }),
+    14: routeProtoField('deny_redirect_matcher', 'message', { message: 'headerMatcher', repeated: true }),
+    15: routeProtoField('default_refresh_token_expires_in', 'message', { message: 'duration' }),
+    17: routeProtoField('disable_id_token_set_cookie', 'bool'),
+    19: routeProtoField('disable_access_token_set_cookie', 'bool'),
+    20: routeProtoField('disable_refresh_token_set_cookie', 'bool'),
+    21: routeProtoField('cookie_configs', 'message', { message: 'oauth2CookieConfigs' }),
+    22: routeProtoField('stat_prefix', 'string'),
+    24: routeProtoField('csrf_token_expires_in', 'message', { message: 'duration' }),
+    25: routeProtoField('code_verifier_token_expires_in', 'message', { message: 'duration' }),
+    26: routeProtoField('disable_token_encryption', 'bool'),
+    27: routeProtoField('allow_failed_matcher', 'message', { message: 'headerMatcher', repeated: true }),
+    28: routeProtoField('original_request_uri', 'string'),
+    29: routeProtoField('allowed_redirect_domains', 'string', { repeated: true }),
+    30: routeProtoField('use_access_token_expiry_for_id_token_cookie', 'bool'),
+    32: routeProtoField('private_key_jwt_config', 'message', { message: 'oauth2PrivateKeyJwtConfig' }),
+    34: routeProtoField('token_cookie_chunking', 'message', { message: 'oauth2TokenCookieChunking' }),
+  },
+  oauth2Credentials: {
+    1: routeProtoField('client_id', 'string'),
+    2: routeProtoField('token_secret', 'message', { message: 'sdsSecretConfig' }),
+    3: routeProtoField('hmac_secret', 'message', { message: 'sdsSecretConfig' }),
+    4: routeProtoField('cookie_names', 'message', { message: 'oauth2CookieNames' }),
+    5: routeProtoField('cookie_domain', 'string'),
+  },
+  oauth2CookieNames: {
+    1: routeProtoField('bearer_token', 'string'),
+    2: routeProtoField('oauth_hmac', 'string'),
+    3: routeProtoField('oauth_expires', 'string'),
+    4: routeProtoField('id_token', 'string'),
+    5: routeProtoField('refresh_token', 'string'),
+    6: routeProtoField('oauth_nonce', 'string'),
+    7: routeProtoField('code_verifier', 'string'),
+  },
+  oauth2CookieConfigs: {
+    1: routeProtoField('bearer_token_cookie_config', 'message', { message: 'oauth2CookieConfig' }),
+    2: routeProtoField('oauth_hmac_cookie_config', 'message', { message: 'oauth2CookieConfig' }),
+    3: routeProtoField('oauth_expires_cookie_config', 'message', { message: 'oauth2CookieConfig' }),
+    4: routeProtoField('id_token_cookie_config', 'message', { message: 'oauth2CookieConfig' }),
+    5: routeProtoField('refresh_token_cookie_config', 'message', { message: 'oauth2CookieConfig' }),
+    6: routeProtoField('oauth_nonce_cookie_config', 'message', { message: 'oauth2CookieConfig' }),
+    7: routeProtoField('code_verifier_cookie_config', 'message', { message: 'oauth2CookieConfig' }),
+  },
+  oauth2CookieConfig: {
+    1: routeProtoField('same_site', 'enum', { enumValues: { 0: 'DISABLED', 1: 'STRICT', 2: 'LAX', 3: 'NONE' } }),
+    2: routeProtoField('path', 'string'),
+    3: routeProtoField('partitioned', 'bool'),
+  },
+  oauth2TokenForwarding: { 1: routeProtoField('header', 'string') },
+  oauth2PostLogoutRedirectUri: {
+    1: routeProtoField('disabled', 'bool'),
+    2: routeProtoField('uri', 'string'),
+  },
+  oauth2PrivateKeyJwtConfig: {
+    1: routeProtoField('signing_algorithm', 'enum', { enumValues: { 0: 'RS256', 1: 'RS384', 2: 'RS512', 3: 'ES256', 4: 'ES384', 5: 'ES512' } }),
+    2: routeProtoField('assertion_lifetime', 'message', { message: 'duration' }),
+    3: routeProtoField('assertion_audience', 'string'),
+  },
+  oauth2TokenCookieChunking: {
+    1: routeProtoField('max_cookie_size', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    2: routeProtoField('max_chunks', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+  },
+  pathMatcher: { 1: routeProtoField('path', 'message', { message: 'stringMatcher' }) },
   compressorResponseDirectionOverrides: {
     1: routeProtoField('remove_accept_encoding_header', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
   },
@@ -1542,6 +2109,19 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
   typedExtensionConfig: {
     1: routeProtoField('name', 'string'),
     2: routeProtoField('typed_config', 'any'),
+  },
+  originalIpDetectionXffConfig: {
+    1: routeProtoField('xff_num_trusted_hops', 'uint32'),
+    2: routeProtoField('xff_trusted_cidrs', 'message', { message: 'xffTrustedCidrs' }),
+    3: routeProtoField('skip_xff_append', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
+  },
+  xffTrustedCidrs: {
+    1: routeProtoField('cidrs', 'message', { message: 'cidrRange', repeated: true }),
+  },
+  originalIpDetectionCustomHeaderConfig: {
+    1: routeProtoField('header_name', 'string'),
+    2: routeProtoField('allow_extension_to_set_address_as_trusted', 'bool'),
+    3: routeProtoField('reject_with_status', 'message', { message: 'httpStatus' }),
   },
   gzipCompressor: {
     1: routeProtoField('memory_level', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
@@ -1587,6 +2167,38 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
   udpProxyHashPolicy: {
     1: routeProtoField('source_ip', 'bool'),
     2: routeProtoField('key', 'string'),
+  },
+  udpSessionFilter: {
+    1: routeProtoField('name', 'string'),
+    2: routeProtoField('typed_config', 'any'),
+    3: routeProtoField('config_discovery', 'message', { message: 'empty' }),
+  },
+  udpHttpCapsuleFilterConfig: {},
+  udpTunnelingConfig: {
+    1: routeProtoField('proxy_host', 'string'),
+    2: routeProtoField('proxy_port', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    3: routeProtoField('target_host', 'string'),
+    4: routeProtoField('default_target_port', 'uint32'),
+    5: routeProtoField('use_post', 'bool'),
+    6: routeProtoField('post_path', 'string'),
+    7: routeProtoField('retry_options', 'message', { message: 'udpTunnelingRetryOptions' }),
+    8: routeProtoField('headers_to_add', 'message', { message: 'headerValueOption', repeated: true }),
+    9: routeProtoField('buffer_options', 'message', { message: 'udpTunnelingBufferOptions' }),
+    10: routeProtoField('propagate_response_headers', 'bool'),
+    11: routeProtoField('propagate_response_trailers', 'bool'),
+    12: routeProtoField('formatters', 'message', { message: 'typedExtensionConfig', repeated: true }),
+  },
+  udpTunnelingRetryOptions: {
+    1: routeProtoField('max_connect_attempts', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    2: routeProtoField('backoff_options', 'message', { message: 'backoffStrategy' }),
+  },
+  udpTunnelingBufferOptions: {
+    1: routeProtoField('max_buffered_datagrams', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    2: routeProtoField('max_buffered_bytes', 'wrapper', { message: 'uint64Wrapper', wrappedKind: 'uint64' }),
+  },
+  backoffStrategy: {
+    1: routeProtoField('base_interval', 'message', { message: 'duration' }),
+    2: routeProtoField('max_interval', 'message', { message: 'duration' }),
   },
   forwardClientCertMatcher: {
     1: routeProtoField('matcher_list', 'message', { message: 'forwardClientCertMatcherList' }),
@@ -1705,12 +2317,12 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     5: routeProtoField('hash_policies', 'message', { message: 'udpProxyHashPolicy', repeated: true }),
     6: routeProtoField('upstream_socket_config', 'message', { message: 'udpSocketConfig' }),
     7: routeProtoField('use_per_packet_load_balancing', 'bool'),
-    8: routeProtoField('access_log', 'message', { message: 'empty', repeated: true }),
+    8: routeProtoField('access_log', 'message', { message: 'accessLog', repeated: true }),
     9: routeProtoField('matcher', 'message', { message: 'udpMatcher' }),
     10: routeProtoField('proxy_access_log', 'message', { message: 'empty', repeated: true }),
-    11: routeProtoField('session_filters', 'message', { message: 'empty', repeated: true }),
-    12: routeProtoField('tunneling_config', 'message', { message: 'empty' }),
-    13: routeProtoField('access_log_options', 'message', { message: 'empty' }),
+    11: routeProtoField('session_filters', 'message', { message: 'udpSessionFilter', repeated: true }),
+    12: routeProtoField('tunneling_config', 'message', { message: 'udpTunnelingConfig' }),
+    13: routeProtoField('access_log_options', 'message', { message: 'udpAccessLogOptions' }),
   },
   cidrRange: {
     1: routeProtoField('address_prefix', 'string'),
@@ -1740,8 +2352,26 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
   },
   listenerFilter: {
     1: routeProtoField('name', 'string'),
+    2: routeProtoField('config', 'any'),
     3: routeProtoField('typed_config', 'any'),
     5: routeProtoField('config_discovery', 'message', { message: 'empty' }),
+  },
+  listenerProxyProtocol: {
+    1: routeProtoField('rules', 'message', { message: 'listenerProxyProtocolRule', repeated: true }),
+    2: routeProtoField('allow_requests_without_proxy_protocol', 'bool'),
+    3: routeProtoField('pass_through_tlvs', 'message', { message: 'proxyProtocolPassThroughTlvs' }),
+    4: routeProtoField('disallowed_versions', 'enum', { repeated: true, enumValues: { 0: 'V1', 1: 'V2' } }),
+    5: routeProtoField('stat_prefix', 'string'),
+    6: routeProtoField('tlv_location', 'enum', { enumValues: { 0: 'DYNAMIC_METADATA', 1: 'FILTER_STATE' } }),
+  },
+  listenerProxyProtocolRule: {
+    1: routeProtoField('tlv_type', 'uint32'),
+    2: routeProtoField('on_tlv_present', 'message', { message: 'listenerProxyProtocolKeyValuePair' }),
+  },
+  listenerProxyProtocolKeyValuePair: {
+    1: routeProtoField('metadata_namespace', 'string'),
+    2: routeProtoField('key', 'string'),
+    3: routeProtoField('value_string_encoding', 'enum', { enumValues: { 0: 'UNSPECIFIED', 1: 'SANITIZED_UTF8', 2: 'BASE64' } }),
   },
   filterChain: {
     1: routeProtoField('filter_chain_match', 'message', { message: 'filterChainMatch' }),
@@ -1796,6 +2426,22 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     4: routeProtoField('content_type', 'string'),
     5: routeProtoField('text_format_source', 'message', { message: 'dataSource' }),
   },
+  accessLog: {
+    1: routeProtoField('name', 'string'),
+    2: routeProtoField('filter', 'message', { message: 'empty' }),
+    4: routeProtoField('typed_config', 'any'),
+  },
+  fileAccessLog: {
+    1: routeProtoField('path', 'string'),
+    2: routeProtoField('format', 'string'),
+    3: routeProtoField('json_format', 'message', { message: 'struct' }),
+    4: routeProtoField('typed_json_format', 'message', { message: 'struct' }),
+    5: routeProtoField('log_format', 'message', { message: 'substitutionFormatString' }),
+  },
+  udpAccessLogOptions: {
+    1: routeProtoField('access_log_flush_interval', 'message', { message: 'duration' }),
+    2: routeProtoField('flush_access_log_on_tunnel_connected', 'bool'),
+  },
   filterStateMatcher: {
     1: routeProtoField('key', 'string'),
     2: routeProtoField('string_match', 'message', { message: 'stringMatcher' }),
@@ -1848,6 +2494,8 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     4: routeProtoField('route_config', 'message', { message: 'routeConfiguration' }),
     31: routeProtoField('scoped_routes', 'message', { message: 'scopedRoutes' }),
     5: routeProtoField('http_filters', 'message', { message: 'httpFilter', repeated: true }),
+    7: routeProtoField('tracing', 'message', { message: 'hcmTracing' }),
+    13: routeProtoField('access_log', 'message', { message: 'accessLog', repeated: true }),
     9: routeProtoField('http2_protocol_options', 'message', { message: 'http2ProtocolOptions' }),
     12: routeProtoField('drain_timeout', 'message', { message: 'duration' }),
     10: routeProtoField('server_name', 'string'),
@@ -1857,6 +2505,7 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     17: routeProtoField('set_current_client_cert_details', 'message', { message: 'setCurrentClientCertDetails' }),
     18: routeProtoField('proxy_100_continue', 'bool'),
     19: routeProtoField('xff_num_trusted_hops', 'uint32'),
+    20: routeProtoField('represent_ipv4_remote_address_as_ipv4_mapped_ipv6', 'bool'),
     21: routeProtoField('skip_xff_append', 'bool'),
     22: routeProtoField('via', 'string'),
     23: routeProtoField('upgrade_configs', 'message', { message: 'hcmUpgradeConfig', repeated: true }),
@@ -1874,12 +2523,112 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     41: routeProtoField('request_headers_timeout', 'message', { message: 'duration' }),
     42: routeProtoField('strip_any_host_port', 'bool'),
     45: routeProtoField('path_with_escaped_slashes_action', 'enum', { enumValues: { 0: 'IMPLEMENTATION_SPECIFIC_DEFAULT', 1: 'KEEP_UNCHANGED', 2: 'REJECT_REQUEST', 3: 'UNESCAPE_AND_REDIRECT', 4: 'UNESCAPE_AND_FORWARD' } }),
+    46: routeProtoField('original_ip_detection_extensions', 'message', { message: 'typedExtensionConfig', repeated: true }),
     47: routeProtoField('strip_trailing_host_dot', 'bool'),
     48: routeProtoField('scheme_header_transformation', 'message', { message: 'schemeHeaderTransformation' }),
     51: routeProtoField('append_x_forwarded_port', 'bool'),
     58: routeProtoField('http1_safe_max_connection_duration', 'bool'),
     62: routeProtoField('drain_timeout_jitter', 'message', { message: 'percent' }),
     60: routeProtoField('forward_client_cert_matcher', 'message', { message: 'forwardClientCertMatcher' }),
+  },
+  hcmTracing: {
+    3: routeProtoField('client_sampling', 'message', { message: 'percent' }),
+    4: routeProtoField('random_sampling', 'message', { message: 'percent' }),
+    5: routeProtoField('overall_sampling', 'message', { message: 'percent' }),
+    6: routeProtoField('verbose', 'bool'),
+    7: routeProtoField('max_path_tag_length', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    8: routeProtoField('custom_tags', 'message', { message: 'customTag', repeated: true }),
+    9: routeProtoField('provider', 'message', { message: 'tracingHttp' }),
+    10: routeProtoField('spawn_upstream_span', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
+    11: routeProtoField('operation', 'string'),
+    12: routeProtoField('upstream_operation', 'string'),
+    13: routeProtoField('no_context_propagation', 'bool'),
+  },
+  routeTracing: {
+    1: routeProtoField('client_sampling', 'message', { message: 'fractionalPercent' }),
+    2: routeProtoField('random_sampling', 'message', { message: 'fractionalPercent' }),
+    3: routeProtoField('overall_sampling', 'message', { message: 'fractionalPercent' }),
+    4: routeProtoField('custom_tags', 'message', { message: 'customTag', repeated: true }),
+    5: routeProtoField('operation', 'string'),
+    6: routeProtoField('upstream_operation', 'string'),
+  },
+  customTag: {
+    1: routeProtoField('tag', 'string'),
+    2: routeProtoField('literal', 'message', { message: 'customTagLiteral' }),
+    3: routeProtoField('environment', 'message', { message: 'customTagEnvironment' }),
+    4: routeProtoField('request_header', 'message', { message: 'customTagHeader' }),
+    5: routeProtoField('metadata', 'message', { message: 'customTagMetadata' }),
+    6: routeProtoField('value', 'string'),
+    7: routeProtoField('value_type', 'enum', { enumValues: { 0: 'UNSPECIFIED', 1: 'STRING', 2: 'INT', 3: 'DOUBLE', 4: 'BOOL' } }),
+  },
+  customTagLiteral: {
+    1: routeProtoField('value', 'string'),
+  },
+  customTagEnvironment: {
+    1: routeProtoField('name', 'string'),
+    2: routeProtoField('default_value', 'string'),
+  },
+  customTagHeader: {
+    1: routeProtoField('name', 'string'),
+    2: routeProtoField('default_value', 'string'),
+  },
+  customTagMetadata: {
+    1: routeProtoField('kind', 'message', { message: 'metadataKind' }),
+    2: routeProtoField('metadata_key', 'message', { message: 'metadataKey' }),
+    3: routeProtoField('default_value', 'string'),
+  },
+  metadataKind: {
+    1: routeProtoField('request', 'message', { message: 'empty' }),
+    2: routeProtoField('route', 'message', { message: 'empty' }),
+    3: routeProtoField('cluster', 'message', { message: 'empty' }),
+    4: routeProtoField('host', 'message', { message: 'empty' }),
+  },
+  tracingHttp: {
+    1: routeProtoField('name', 'string'),
+    3: routeProtoField('typed_config', 'any'),
+  },
+  openTelemetryConfig: {
+    1: routeProtoField('grpc_service', 'message', { message: 'grpcService' }),
+    2: routeProtoField('service_name', 'string'),
+    3: routeProtoField('http_service', 'message', { message: 'empty' }),
+    4: routeProtoField('resource_detectors', 'message', { message: 'typedExtensionConfig', repeated: true }),
+    5: routeProtoField('sampler', 'message', { message: 'typedExtensionConfig' }),
+    6: routeProtoField('max_cache_size', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    7: routeProtoField('set_telemetry_sdk_resource_attributes', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
+    8: routeProtoField('set_service_name_resource_attribute', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
+    9: routeProtoField('set_instrumentation_scope', 'bool'),
+    10: routeProtoField('exporter', 'message', { message: 'typedExtensionConfig' }),
+  },
+  zipkinConfig: {
+    1: routeProtoField('collector_cluster', 'string'),
+    2: routeProtoField('collector_endpoint', 'string'),
+    3: routeProtoField('trace_id_128bit', 'bool'),
+    4: routeProtoField('shared_span_context', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
+    5: routeProtoField('collector_endpoint_version', 'enum', { enumValues: { 0: 'DEPRECATED_AND_UNAVAILABLE_DO_NOT_USE', 1: 'HTTP_JSON', 2: 'HTTP_PROTO', 3: 'GRPC' } }),
+    6: routeProtoField('collector_hostname', 'string'),
+    7: routeProtoField('split_spans_for_request', 'bool'),
+    8: routeProtoField('trace_context_option', 'enum', { enumValues: { 0: 'USE_B3', 1: 'USE_B3_WITH_W3C_PROPAGATION' } }),
+    9: routeProtoField('collector_service', 'message', { message: 'httpService' }),
+    10: routeProtoField('timestamp_trace_ids', 'bool'),
+  },
+  datadogConfig: {
+    1: routeProtoField('collector_cluster', 'string'),
+    2: routeProtoField('service_name', 'string'),
+    3: routeProtoField('collector_hostname', 'string'),
+    4: routeProtoField('remote_config', 'message', { message: 'datadogRemoteConfig' }),
+  },
+  datadogRemoteConfig: {
+    1: routeProtoField('polling_interval', 'message', { message: 'duration' }),
+  },
+  xrayConfig: {
+    1: routeProtoField('daemon_endpoint', 'message', { message: 'address' }),
+    2: routeProtoField('segment_name', 'string'),
+    3: routeProtoField('sampling_rule_manifest', 'message', { message: 'dataSource' }),
+    4: routeProtoField('segment_fields', 'message', { message: 'xraySegmentFields' }),
+  },
+  xraySegmentFields: {
+    1: routeProtoField('origin', 'string'),
+    2: routeProtoField('aws', 'struct'),
   },
   setCurrentClientCertDetails: {
     1: routeProtoField('subject', 'wrapper', { message: 'boolWrapper', wrappedKind: 'bool' }),
@@ -1902,6 +2651,14 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     2: routeProtoField('cluster', 'string'),
     9: routeProtoField('metadata_match', 'message', { message: 'metadata' }),
     11: routeProtoField('hash_policy', 'message', { message: 'tcpProxyHashPolicy', repeated: true }),
+    19: routeProtoField('proxy_protocol_tlvs', 'message', { message: 'proxyProtocolTlvEntry', repeated: true }),
+    23: routeProtoField('proxy_protocol_tlv_merge_policy', 'enum', {
+      enumValues: {
+        0: 'ADD_IF_ABSENT',
+        1: 'OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD',
+        2: 'APPEND_IF_EXISTS_OR_ADD',
+      },
+    }),
   },
   listener: {
     1: routeProtoField('name', 'string'),
@@ -2493,6 +3250,7 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     12: routeProtoField('request_headers_to_remove', 'string', { repeated: true }),
     13: routeProtoField('typed_per_filter_config', 'map', { message: 'typedFilterConfigMapEntry' }),
     14: routeProtoField('name', 'string'),
+    15: routeProtoField('tracing', 'message', { message: 'routeTracing' }),
     16: routeProtoField('per_request_buffer_limit_bytes', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
     20: routeProtoField('request_body_buffer_limit', 'wrapper', { message: 'uint64Wrapper', wrappedKind: 'uint64' }),
     24: routeProtoField('metadata', 'message', { message: 'metadata' }),
@@ -2599,6 +3357,12 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
 };
 
 function decodeProtoScalar(field: WireField, descriptor: RouteProtoField, path: string): unknown {
+  if (descriptor.kind === 'struct') {
+    if (field.wireType !== 2 || field.bytes === undefined) {
+      throw new ConfigurationError(`${path} must be a length-delimited protobuf Struct`);
+    }
+    return decodeRuntimeStruct(decodeProtoObject(field.bytes, 'struct', path), path);
+  }
   if (descriptor.kind === 'protobufValue') {
     if (field.wireType !== 2 || field.bytes === undefined) {
       throw new ConfigurationError(`${path} must be a length-delimited protobuf Value`);
@@ -2610,6 +3374,19 @@ function decodeProtoScalar(field: WireField, descriptor: RouteProtoField, path: 
       throw new ConfigurationError(`${path} must be a length-delimited protobuf Any`);
     }
     return decodeAny(field.bytes, path);
+  }
+  if (descriptor.kind === 'opaqueAny') {
+    if (field.wireType !== 2 || field.bytes === undefined) {
+      throw new ConfigurationError(`${path} must be a length-delimited protobuf Any`);
+    }
+    const value = decodeProtoObject(field.bytes, 'any', path);
+    if (typeof value.type_url !== 'string' || value.type_url.length === 0) {
+      throw new ConfigurationError(`${path}.type_url is required`);
+    }
+    return {
+      '@type': value.type_url,
+      ...(value.value === undefined ? {} : { value: value.value }),
+    };
   }
   if (descriptor.kind === 'map') {
     if (field.wireType !== 2 || field.bytes === undefined) {
@@ -2691,17 +3468,38 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
     'envoy.extensions.filters.http.cdn_loop.v3.CdnLoopConfig': 'cdnLoopConfig',
     'envoy.extensions.filters.http.grpc_http1_bridge.v3.Config': 'grpcHttp1BridgeConfig',
     'envoy.extensions.filters.http.grpc_stats.v3.FilterConfig': 'grpcStatsFilterConfig',
+    'envoy.extensions.filters.http.fault.v3.HTTPFault': 'httpFault',
+    'envoy.extensions.filters.http.rbac.v3.RBAC': 'rbacFilter',
+    'envoy.extensions.filters.http.rbac.v3.RBACPerRoute': 'rbacPerRoute',
+    'envoy.config.rbac.v3.Action': 'rbacAction',
+    'envoy.extensions.filters.http.credential_injector.v3.CredentialInjector': 'credentialInjector',
+    'envoy.extensions.http.injected_credentials.generic.v3.Generic': 'genericInjectedCredential',
+    'envoy.extensions.filters.http.grpc_web.v3.GrpcWeb': 'empty',
+    'envoy.extensions.filters.http.ip_tagging.v3.IPTagging': 'ipTagging',
+    'envoy.extensions.filters.http.set_metadata.v3.Config': 'setMetadataFilter',
     'envoy.extensions.filters.http.set_filter_state.v3.Config': 'setFilterStateHttp',
     'envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute': 'headerMutationPerRoute',
     'envoy.extensions.filters.http.header_mutation.v3.HeaderMutation': 'headerMutationFilter',
     'envoy.extensions.filters.http.header_to_metadata.v3.Config': 'headerToMetadataFilter',
     'envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata': 'jsonToMetadataFilter',
+    'envoy.extensions.filters.http.basic_auth.v3.BasicAuth': 'basicAuthFilterConfig',
+    'envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute': 'basicAuthPerRoute',
+    'envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth': 'apiKeyAuthFilterConfig',
+    'envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute': 'apiKeyAuthPerRoute',
+    'envoy.extensions.filters.http.ext_authz.v3.ExtAuthz': 'extAuthzFilterConfig',
+    'envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute': 'extAuthzPerRoute',
+    'envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication': 'jwtAuthnFilterConfig',
+    'envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig': 'jwtPerRouteConfig',
+    'envoy.extensions.filters.http.oauth2.v3.OAuth2': 'oauth2Filter',
+    'envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute': 'oauth2PerRoute',
     'envoy.extensions.filters.http.compressor.v3.CompressorPerRoute': 'compressorPerRoute',
     'envoy.extensions.filters.http.compressor.v3.Compressor': 'compressorFilter',
     'envoy.extensions.filters.http.buffer.v3.BufferPerRoute': 'bufferPerRoute',
     'envoy.extensions.filters.http.buffer.v3.Buffer': 'bufferFilter',
     'envoy.extensions.filters.http.body_size_limit.v3.BodySizeLimit': 'bodySizeLimitFilter',
     'envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit': 'localRateLimit',
+    'envoy.extensions.filters.http.ratelimit.v3.RateLimit': 'rateLimitFilter',
+    'envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute': 'rateLimitPerRoute',
     'envoy.extensions.filters.http.decompressor.v3.Decompressor': 'decompressorFilter',
     'envoy.extensions.filters.http.health_check.v3.HealthCheck': 'healthCheckFilter',
     'envoy.extensions.compression.gzip.compressor.v3.Gzip': 'gzipCompressor',
@@ -2710,9 +3508,17 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
     'envoy.extensions.path.rewrite.uri_template.v3.UriTemplateRewriteConfig': 'uriTemplateRewrite',
     'envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager': 'httpConnectionManager',
     'envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig': 'forwardClientCertConfig',
+    'envoy.config.trace.v3.OpenTelemetryConfig': 'openTelemetryConfig',
+    'envoy.config.trace.v3.ZipkinConfig': 'zipkinConfig',
+    'envoy.config.trace.v3.DatadogConfig': 'datadogConfig',
+    'envoy.config.trace.v3.XRayConfig': 'xrayConfig',
+    'envoy.extensions.http.original_ip_detection.xff.v3.XffConfig': 'originalIpDetectionXffConfig',
+    'envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig': 'originalIpDetectionCustomHeaderConfig',
     'envoy.type.matcher.v3.HttpRequestHeaderMatchInput': 'httpRequestHeaderMatchInput',
     'envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy': 'tcpProxy',
     'envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig': 'udpProxyConfig',
+    'envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig': 'udpHttpCapsuleFilterConfig',
+    'envoy.extensions.access_loggers.file.v3.FileAccessLog': 'fileAccessLog',
     'envoy.extensions.filters.udp.udp_proxy.v3.Route': 'udpMatcherRoute',
     'envoy.extensions.matching.common_inputs.network.v3.SourceIPInput': 'empty',
     'envoy.extensions.matching.common_inputs.network.v3.SourcePortInput': 'empty',
@@ -2730,6 +3536,8 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
     'envoy.extensions.matching.common_inputs.ssl.v3.DnsSanInput': 'empty',
     'envoy.extensions.matching.common_inputs.ssl.v3.SubjectInput': 'empty',
     'envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext': 'upstreamTlsContext',
+    'envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport': 'upstreamProxyProtocol',
+    'envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer': 'rawBuffer',
     'envoy.extensions.upstreams.http.v3.HttpProtocolOptions': 'upstreamHttpProtocolOptions',
     'envoy.extensions.load_balancing_policies.least_request.v3.LeastRequest': 'leastRequestExtension',
     'envoy.extensions.load_balancing_policies.cluster_provided.v3.ClusterProvided': 'clusterProvidedExtension',
@@ -2750,6 +3558,8 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
     'envoy.extensions.filters.http.cors.v3.Cors': 'empty',
     'envoy.extensions.filters.http.csrf.v3.CsrfPolicy': 'csrfPolicy',
     'envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector': 'tlsInspector',
+    'envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol': 'listenerProxyProtocol',
+    'envoy.config.core.v3.PerHostConfig': 'proxyProtocolPerHostConfig',
     'envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext': 'downstreamTlsContext',
   };
   const schemaName = typeName === undefined ? undefined : payloadSchemas[typeName];

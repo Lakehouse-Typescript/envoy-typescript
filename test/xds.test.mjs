@@ -84,6 +84,332 @@ test('decodes and parses scoped route discovery resources', () => {
   });
 });
 
+test('decodes xDS HTTP filter configs and preserves opaque typed metadata', () => {
+  const genericCredential = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, 'credential-secret')),
+    encodeStringField(2, 'authorization'),
+    encodeStringField(3, 'Bearer '),
+  ]);
+  const credentialInjectorConfig = Buffer.concat([
+    encodeVarintField(1, 1),
+    encodeVarintField(2, 1),
+    encodeBytesField(3, Buffer.concat([
+      encodeStringField(1, 'generic'),
+      encodeBytesField(2, encodeAny(
+        'type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic',
+        genericCredential,
+      )),
+    ])),
+  ]);
+  const filter = (name, typeUrl, config) => Buffer.concat([
+    encodeStringField(1, name),
+    encodeBytesField(4, encodeAny(typeUrl, config)),
+  ]);
+  const credentialInjectorFilter = filter(
+    'envoy.filters.http.credential_injector',
+    'type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector',
+    credentialInjectorConfig,
+  );
+  const grpcWebFilter = filter(
+    'envoy.filters.http.grpc_web',
+    'type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb',
+    Buffer.alloc(0),
+  );
+  const ipTagFilter = Buffer.concat([
+    encodeStringField(1, 'customer'),
+    encodeBytesField(2, Buffer.concat([
+      encodeStringField(1, '192.0.2.0'),
+      encodeBytesField(2, encodeVarintField(1, 24)),
+    ])),
+  ]);
+  const ipTaggingConfig = Buffer.concat([
+    encodeVarintField(1, 2),
+    encodeBytesField(4, ipTagFilter),
+    encodeBytesField(5, Buffer.concat([
+      encodeStringField(1, 'x-envoy-ip-tags'),
+      encodeVarintField(2, 0),
+    ])),
+  ]);
+  const ipTaggingFilter = filter(
+    'envoy.filters.http.ip_tagging',
+    'type.googleapis.com/envoy.extensions.filters.http.ip_tagging.v3.IPTagging',
+    ipTaggingConfig,
+  );
+  const metadataStruct = encodeBytesField(1, Buffer.concat([
+    encodeStringField(1, 'tenant'),
+    encodeBytesField(2, encodeStringField(3, 'gold')),
+  ]));
+  const typedMetadataBytes = encodeStringField(1, 'tier-1');
+  const setMetadataConfig = Buffer.concat([
+    encodeBytesField(3, Buffer.concat([
+      encodeStringField(1, 'envoy.lb'),
+      encodeVarintField(2, 1),
+      encodeBytesField(3, metadataStruct),
+    ])),
+    encodeBytesField(3, Buffer.concat([
+      encodeStringField(1, 'envoy.custom'),
+      encodeBytesField(4, encodeAny('type.googleapis.com/google.protobuf.StringValue', typedMetadataBytes)),
+    ])),
+  ]);
+  const setMetadataFilter = filter(
+    'envoy.filters.http.set_metadata',
+    'type.googleapis.com/envoy.extensions.filters.http.set_metadata.v3.Config',
+    setMetadataConfig,
+  );
+  const faultDelay = Buffer.concat([
+    encodeBytesField(3, Buffer.concat([
+      encodeVarintField(1, 0),
+      encodeVarintField(2, 25_000_000),
+    ])),
+    encodeBytesField(4, encodeVarintField(1, 50)),
+  ]);
+  const faultAbort = Buffer.concat([
+    encodeVarintField(2, 503),
+    encodeBytesField(3, encodeVarintField(1, 25)),
+    encodeStringField(6, 'fault injected'),
+  ]);
+  const faultConfig = Buffer.concat([
+    encodeBytesField(1, faultDelay),
+    encodeBytesField(2, faultAbort),
+    encodeStringField(3, 'backend'),
+    encodeStringField(5, 'edge-a'),
+    encodeBytesField(16, metadataStruct),
+  ]);
+  const faultFilter = filter(
+    'envoy.filters.http.fault',
+    'type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault',
+    faultConfig,
+  );
+  const rbacPolicy = Buffer.concat([
+    encodeBytesField(1, encodeVarintField(3, 1)),
+    encodeBytesField(2, encodeVarintField(3, 1)),
+  ]);
+  const rbacRules = Buffer.concat([
+    encodeVarintField(1, 0),
+    encodeBytesField(2, Buffer.concat([
+      encodeStringField(1, 'readers'),
+      encodeBytesField(2, rbacPolicy),
+    ])),
+  ]);
+  const rbacInput = Buffer.concat([
+    encodeStringField(1, 'envoy.matching.inputs.request_headers'),
+    encodeBytesField(2, encodeAny(
+      'type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput',
+      encodeStringField(1, 'x-role'),
+    )),
+  ]);
+  const rbacPredicate = encodeBytesField(1, Buffer.concat([
+    encodeBytesField(1, rbacInput),
+    encodeBytesField(2, encodeStringField(1, 'admin')),
+  ]));
+  const rbacAction = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.rbac.action'),
+    encodeBytesField(2, encodeAny(
+      'type.googleapis.com/envoy.config.rbac.v3.Action',
+      Buffer.concat([encodeStringField(1, 'admin'), encodeVarintField(2, 2)]),
+    )),
+  ]);
+  const rbacMatcher = Buffer.concat([
+    encodeBytesField(1, encodeBytesField(1, Buffer.concat([
+      encodeBytesField(1, rbacPredicate),
+      encodeBytesField(2, Buffer.concat([
+        encodeBytesField(2, rbacAction),
+        encodeVarintField(3, 1),
+      ])),
+    ]))),
+  ]);
+  const rbacConfig = Buffer.concat([
+    encodeBytesField(1, rbacRules),
+    encodeBytesField(5, rbacMatcher),
+    encodeStringField(6, 'http-rbac'),
+    encodeVarintField(7, 1),
+  ]);
+  const rbacFilter = filter(
+    'envoy.filters.http.rbac',
+    'type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC',
+    rbacConfig,
+  );
+  const rbacPerRouteConfig = Buffer.concat([
+    encodeBytesField(2, Buffer.concat([encodeBytesField(1, rbacRules)])),
+  ]);
+  const routerFilter = filter(
+    'envoy.filters.http.router',
+    'type.googleapis.com/envoy.extensions.filters.http.router.v3.Router',
+    Buffer.alloc(0),
+  );
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'xds-http-filter-routes'),
+    encodeBytesField(2, Buffer.concat([
+      encodeStringField(1, 'local'),
+      encodeStringField(2, '*'),
+      encodeBytesField(3, Buffer.concat([
+        encodeBytesField(1, encodeStringField(2, '/')),
+        encodeBytesField(7, encodeVarintField(1, 200)),
+        encodeBytesField(13, Buffer.concat([
+          encodeStringField(1, 'envoy.filters.http.rbac'),
+          encodeBytesField(2, encodeAny(
+            'type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute',
+            rbacPerRouteConfig,
+          )),
+        ])),
+      ])),
+    ])),
+  ]);
+  const hcm = Buffer.concat([
+    encodeStringField(2, 'xds-http-filters'),
+    encodeBytesField(4, routeConfiguration),
+    ...[credentialInjectorFilter, grpcWebFilter, ipTaggingFilter, setMetadataFilter, faultFilter, rbacFilter, routerFilter]
+      .map((entry) => encodeBytesField(5, entry)),
+  ]);
+  const networkFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.network.http_connection_manager'),
+    encodeBytesField(4, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
+      hcm,
+    )),
+  ]);
+  const socketAddress = Buffer.concat([
+    encodeStringField(2, '127.0.0.1'),
+    encodeVarintField(3, 8080),
+  ]);
+  const listenerResource = Buffer.concat([
+    encodeStringField(1, 'typed-http-filters'),
+    encodeBytesField(2, encodeBytesField(1, socketAddress)),
+    encodeBytesField(3, encodeBytesField(3, networkFilter)),
+  ]);
+
+  const decoded = decodeListener(listenerResource);
+  const decodedFilters = decoded.filter_chains[0].filters[0].typed_config.http_filters;
+  assert.deepEqual(decodedFilters, [
+    {
+      name: 'envoy.filters.http.credential_injector',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector',
+        overwrite: true,
+        allow_request_without_credential: true,
+        credential: {
+          name: 'generic',
+          typed_config: {
+            '@type': 'type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic',
+            credential: { name: 'credential-secret' },
+            header: 'authorization',
+            header_value_prefix: 'Bearer ',
+          },
+        },
+      },
+    },
+    {
+      name: 'envoy.filters.http.grpc_web',
+      typed_config: { '@type': 'type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb' },
+    },
+    {
+      name: 'envoy.filters.http.ip_tagging',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.http.ip_tagging.v3.IPTagging',
+        request_type: 'EXTERNAL',
+        ip_tags: [{
+          ip_tag_name: 'customer',
+          ip_list: [{ address_prefix: '192.0.2.0', prefix_len: 24 }],
+        }],
+        ip_tag_header: { header: 'x-envoy-ip-tags', action: 'SANITIZE' },
+      },
+    },
+    {
+      name: 'envoy.filters.http.set_metadata',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.http.set_metadata.v3.Config',
+        metadata: [
+          { metadata_namespace: 'envoy.lb', allow_overwrite: true, value: { tenant: 'gold' } },
+          {
+            metadata_namespace: 'envoy.custom',
+            typed_value: {
+              '@type': 'type.googleapis.com/google.protobuf.StringValue',
+              value: typedMetadataBytes.toString('base64'),
+            },
+          },
+        ],
+      },
+    },
+    {
+      name: 'envoy.filters.http.fault',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault',
+        delay: {
+          fixed_delay: { seconds: 0, nanos: 25_000_000 },
+          percentage: { numerator: 50 },
+        },
+        abort: { http_status: 503, percentage: { numerator: 25 }, response_body: 'fault injected' },
+        upstream_cluster: 'backend',
+        downstream_nodes: ['edge-a'],
+        filter_metadata: { tenant: 'gold' },
+      },
+    },
+    {
+      name: 'envoy.filters.http.rbac',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC',
+        rules: {
+          action: 'ALLOW',
+          policies: {
+            readers: {
+              permissions: [{ any: true }],
+              principals: [{ any: true }],
+            },
+          },
+        },
+        shadow_matcher: {
+          matcher_list: {
+            matchers: [{
+              predicate: {
+                single_predicate: {
+                  input: {
+                    name: 'envoy.matching.inputs.request_headers',
+                    typed_config: {
+                      '@type': 'type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput',
+                      header_name: 'x-role',
+                    },
+                  },
+                  value_match: { exact: 'admin' },
+                },
+              },
+              on_match: {
+                action: {
+                  name: 'envoy.filters.rbac.action',
+                  typed_config: {
+                    '@type': 'type.googleapis.com/envoy.config.rbac.v3.Action',
+                    name: 'admin',
+                    action: 'LOG',
+                  },
+                },
+                keep_matching: true,
+              },
+            }],
+          },
+        },
+        rules_stat_prefix: 'http-rbac',
+        track_per_rule_stats: true,
+      },
+    },
+    {
+      name: 'envoy.filters.http.router',
+      typed_config: { '@type': 'type.googleapis.com/envoy.extensions.filters.http.router.v3.Router' },
+    },
+  ]);
+  const parsed = parseXdsListener(decoded);
+  assert.deepEqual(parsed.httpFilters.map((entry) => entry.kind), [
+    'credential_injector', 'grpc_web', 'ip_tagging', 'set_metadata', 'fault', 'rbac', 'router',
+  ]);
+  assert.equal(parsed.httpFilters[0].config.credential.headerValuePrefix, 'Bearer ');
+  assert.equal(parsed.httpFilters[2].config.tags[0].ipList[0].prefixLength, 24);
+  assert.equal(parsed.httpFilters[3].config.entries[1].typedValue['@type'], 'type.googleapis.com/google.protobuf.StringValue');
+  assert.equal(parsed.httpFilters[4].config.delay.durationMs, 25);
+  assert.equal(parsed.httpFilters[4].config.abort.status, 503);
+  assert.equal(parsed.httpFilters[5].config.rules.policies[0].name, 'readers');
+  assert.equal(parsed.httpFilters[5].config.shadowMatcher.matchers[0].onMatch.kind, 'action');
+  assert.equal(parsed.httpFilters[5].config.shadowMatcher.matchers[0].onMatch.keepMatching, true);
+  assert.equal(parsed.virtualHosts[0].routes[0].rbacPerRouteConfig.disabled, false);
+});
+
 test('encodes DeltaDiscoveryRequest subscriptions, versions, ACKs, and NACK details', () => {
   const typeUrl = 'type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment';
   const request = encodeDeltaDiscoveryRequest({
@@ -478,6 +804,109 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
       jsonToMetadataConfig,
     )),
   ]);
+  const basicAuthDataSource = encodeStringField(3, 'alice:{SHA}2jmj7l5rSw0yVb/vlwaykK/YBwk=');
+  const basicAuthConfig = Buffer.concat([
+    encodeBytesField(1, basicAuthDataSource),
+    encodeStringField(2, 'x-authenticated-user'),
+    encodeStringField(3, 'x-basic-authorization'),
+    encodeVarintField(4, 1),
+    encodeVarintField(5, 1),
+    encodeStringField(6, 'gateway'),
+  ]);
+  const basicAuthFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.basic_auth'),
+    encodeBytesField(4, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth',
+      basicAuthConfig,
+    )),
+  ]);
+  const apiKeyCredential = Buffer.concat([
+    encodeStringField(1, 'api-key-secret'),
+    encodeStringField(2, 'service-client'),
+  ]);
+  const apiKeySource = Buffer.concat([
+    encodeStringField(1, 'x-api-key'),
+    encodeStringField(2, 'key'),
+  ]);
+  const apiKeyForwarding = Buffer.concat([
+    encodeStringField(1, 'x-client-id'),
+    encodeVarintField(2, 1),
+  ]);
+  const apiKeyAuthConfig = Buffer.concat([
+    encodeBytesField(1, apiKeyCredential),
+    encodeBytesField(2, apiKeySource),
+    encodeBytesField(3, apiKeyForwarding),
+  ]);
+  const apiKeyAuthFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.api_key_auth'),
+    encodeBytesField(4, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth',
+      apiKeyAuthConfig,
+    )),
+  ]);
+  const extAuthzMatcher = encodeStringField(1, 'x-tenant');
+  const extAuthzListMatcher = encodeBytesField(1, extAuthzMatcher);
+  const extAuthzServerUri = Buffer.concat([
+    encodeStringField(1, 'https://auth.example.test/check'),
+    encodeStringField(2, 'backend'),
+    encodeBytesField(3, Buffer.concat([encodeVarintField(1, 0), encodeVarintField(2, 200_000_000)])),
+  ]);
+  const extAuthzHttpService = Buffer.concat([
+    encodeBytesField(1, extAuthzServerUri),
+    encodeStringField(2, '/authorize'),
+    encodeBytesField(7, Buffer.concat([
+      encodeBytesField(1, extAuthzListMatcher),
+      encodeBytesField(2, Buffer.concat([encodeStringField(1, 'x-auth-source'), encodeStringField(2, 'edge')])),
+    ])),
+    encodeBytesField(8, Buffer.concat([
+      encodeBytesField(1, extAuthzListMatcher),
+      encodeBytesField(5, extAuthzListMatcher),
+    ])),
+  ]);
+  const extAuthzFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.ext_authz'),
+    encodeBytesField(4, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz',
+      Buffer.concat([
+        encodeBytesField(3, extAuthzHttpService),
+        encodeVarintField(2, 1),
+        encodeBytesField(5, Buffer.concat([encodeVarintField(1, 8192), encodeVarintField(2, 1)])),
+        encodeVarintField(6, 1),
+        encodeBytesField(7, encodeVarintField(1, 503)),
+        encodeStringField(13, 'policy'),
+        encodeStringField(34, 'x-route'),
+        encodeStringField(34, 'x-tenant'),
+      ]),
+    )),
+  ]);
+  const oauthTokenSecret = encodeStringField(1, 'oauth-token');
+  const oauthHmacSecret = encodeStringField(1, 'oauth-hmac');
+  const oauthTokenEndpoint = Buffer.concat([
+    encodeStringField(1, 'https://identity.example.test/token'),
+    encodeStringField(2, 'backend'),
+    encodeBytesField(3, encodeVarintField(1, 1)),
+  ]);
+  const oauthPathMatcher = encodeBytesField(1, encodeStringField(1, '/oauth/callback'));
+  const oauthCredentials = Buffer.concat([
+    encodeStringField(1, 'xds-client'),
+    encodeBytesField(2, oauthTokenSecret),
+    encodeBytesField(3, oauthHmacSecret),
+  ]);
+  const oauth2Config = Buffer.concat([
+    encodeBytesField(1, oauthTokenEndpoint),
+    encodeStringField(2, 'https://identity.example.test/authorize'),
+    encodeBytesField(3, oauthCredentials),
+    encodeStringField(4, 'https://api.example.test/oauth/callback'),
+    encodeBytesField(5, oauthPathMatcher),
+    encodeBytesField(6, encodeBytesField(1, encodeStringField(1, '/logout'))),
+  ]);
+  const oauth2Filter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.oauth2'),
+    encodeBytesField(4, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2',
+      encodeBytesField(1, oauth2Config),
+    )),
+  ]);
   const cdnLoopFilter = Buffer.concat([
     encodeStringField(1, 'envoy.filters.http.cdn_loop'),
     encodeBytesField(4, encodeAny(
@@ -588,6 +1017,28 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
       encodeBytesField(2, encodeVarintField(1, 32)),
     ])),
   ]);
+  const xffTrustedCidrs = encodeBytesField(1, Buffer.concat([
+    encodeStringField(1, '127.0.0.0'),
+    encodeBytesField(2, encodeVarintField(1, 8)),
+  ]));
+  const xffOriginalIpExtension = Buffer.concat([
+    encodeStringField(1, 'envoy.http.original_ip_detection.xff'),
+    encodeBytesField(2, encodeAny(
+      'type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.XffConfig',
+      encodeBytesField(2, xffTrustedCidrs),
+    )),
+  ]);
+  const customHeaderOriginalIpExtension = Buffer.concat([
+    encodeStringField(1, 'envoy.http.original_ip_detection.custom_header'),
+    encodeBytesField(2, encodeAny(
+      'type.googleapis.com/envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig',
+      Buffer.concat([
+        encodeStringField(1, 'x-original-client-ip'),
+        encodeVarintField(2, 1),
+        encodeBytesField(3, encodeVarintField(1, 403)),
+      ]),
+    )),
+  ]);
   const setCurrentClientCertDetails = Buffer.concat([
     encodeBytesField(1, encodeVarintField(1, 1)),
     encodeVarintField(3, 1),
@@ -624,6 +1075,36 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
     ]))),
     encodeBytesField(2, encodeBytesField(2, forwardClientCertAction)),
   ])));
+  const tracingProvider = Buffer.concat([
+    encodeStringField(1, 'envoy.tracers.opentelemetry'),
+    encodeBytesField(3, encodeAny(
+      'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+      Buffer.concat([
+        encodeStringField(2, 'dynamic-trace-service'),
+        encodeBytesField(1, encodeBytesField(1, encodeStringField(1, 'trace-service'))),
+      ]),
+    )),
+  ]);
+  const tracingCustomTag = Buffer.concat([
+    encodeStringField(1, 'hcm.source'),
+    encodeBytesField(2, encodeStringField(1, 'listener')),
+  ]);
+  const tracing = Buffer.concat([
+    encodeBytesField(4, encodeDoubleField(1, 25.5)),
+    encodeBytesField(8, tracingCustomTag),
+    encodeBytesField(9, tracingProvider),
+    encodeBytesField(10, encodeVarintField(1, 1)),
+    encodeStringField(12, 'custom upstream operation'),
+    encodeVarintField(13, 1),
+  ]);
+  const httpFileAccessLog = Buffer.concat([
+    encodeStringField(1, '/tmp/envoy-http-xds-access.log'),
+    encodeBytesField(5, encodeBytesField(5, encodeStringField(3, '%REQ(:METHOD)% %RESPONSE_CODE%\n'))),
+  ]);
+  const httpAccessLog = Buffer.concat([
+    encodeStringField(1, 'envoy.access_loggers.file'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog', httpFileAccessLog)),
+  ]);
   const httpConnectionManager = Buffer.concat([
     encodeVarintField(1, 1),
     encodeStringField(2, 'dynamic-http'),
@@ -632,9 +1113,14 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
     encodeVarintField(16, 2),
     encodeBytesField(17, setCurrentClientCertDetails),
     encodeBytesField(60, forwardClientCertMatcher),
+    encodeBytesField(7, tracing),
+    encodeBytesField(13, httpAccessLog),
     encodeBytesField(29, encodeVarintField(1, 256)),
     encodeBytesField(48, schemeHeaderTransformation),
     encodeBytesField(25, internalAddressConfig),
+    encodeBytesField(46, xffOriginalIpExtension),
+    encodeBytesField(46, customHeaderOriginalIpExtension),
+    encodeVarintField(20, 1),
     encodeBytesField(5, localRateLimitFilter),
     encodeBytesField(35, Buffer.concat([
       encodeBytesField(2, encodeVarintField(1, 64)),
@@ -652,6 +1138,10 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
     encodeBytesField(5, healthCheckFilter),
     encodeBytesField(5, headerToMetadataFilter),
     encodeBytesField(5, jsonToMetadataFilter),
+    encodeBytesField(5, basicAuthFilter),
+    encodeBytesField(5, apiKeyAuthFilter),
+    encodeBytesField(5, extAuthzFilter),
+    encodeBytesField(5, oauth2Filter),
     encodeBytesField(5, grpcStatsFilter),
     encodeBytesField(5, setFilterStateFilter),
     encodeBytesField(5, grpcHttp1BridgeFilter),
@@ -691,7 +1181,30 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
   assert.equal(listener.mode, 'http');
   assert.equal(listener.address.host, '127.0.0.1');
   assert.equal(listener.address.port, 0);
+  assert.equal(listener.representIpv4RemoteAddressAsIpv4MappedIpv6, true);
   assert.equal(listener.statPrefix, 'dynamic-http');
+  assert.deepEqual(listener.accessLogs, [{
+    path: '/tmp/envoy-http-xds-access.log',
+    formatString: '%REQ(:METHOD)% %RESPONSE_CODE%\n',
+    omitEmptyValues: false,
+  }]);
+  assert.deepEqual(listener.tracing, {
+    clientSamplingFraction: 1_000_000,
+    randomSamplingFraction: 255_000,
+    overallSamplingFraction: 1_000_000,
+    noContextPropagation: true,
+    spawnUpstreamSpan: true,
+    upstreamOperation: 'custom upstream operation',
+    customTags: [{ tag: 'hcm.source', kind: 'literal', value: 'listener', valueType: 'string' }],
+    maxPathTagLength: 256,
+    provider: {
+      kind: 'opentelemetry',
+      serviceName: 'dynamic-trace-service',
+      serviceCluster: 'trace-service',
+      serviceTimeoutMs: 200,
+      serviceInitialMetadata: [],
+    },
+  });
   assert.deepEqual(listener.httpFilters.find((filter) => filter.kind === 'cdn_loop'), {
     kind: 'cdn_loop',
     enabled: true,
@@ -743,6 +1256,64 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
       },
     },
   });
+  assert.deepEqual(listener.httpFilters.find((filter) => filter.kind === 'basic_auth'), {
+    kind: 'basic_auth',
+    enabled: true,
+    config: {
+      users: { kind: 'inline', value: Buffer.from('alice:{SHA}2jmj7l5rSw0yVb/vlwaykK/YBwk=') },
+      forwardUsernameHeader: 'x-authenticated-user',
+      authenticationHeader: 'x-basic-authorization',
+      allowMissing: true,
+      emitDynamicMetadata: true,
+      realm: 'gateway',
+      metadataNamespace: 'envoy.filters.http.basic_auth',
+    },
+  });
+  assert.deepEqual(listener.httpFilters.find((filter) => filter.kind === 'api_key_auth'), {
+    kind: 'api_key_auth',
+    enabled: true,
+    config: {
+      credentials: [{ key: 'api-key-secret', client: 'service-client' }],
+      keySources: [{ header: 'x-api-key', query: 'key', cookie: '' }],
+      forwarding: { header: 'x-client-id', hideCredentials: true },
+    },
+  });
+  assert.deepEqual(listener.httpFilters.find((filter) => filter.kind === 'ext_authz'), {
+    kind: 'ext_authz',
+    enabled: true,
+    config: {
+      service: {
+        kind: 'http',
+        cluster: 'backend',
+        scheme: 'https',
+        authority: 'auth.example.test',
+        timeoutMs: 200,
+        pathPrefix: '/authorize',
+        allowedHeaders: [{ kind: 'exact', value: 'x-tenant', ignoreCase: false }],
+        headersToAdd: [{ name: 'x-auth-source', value: 'edge', appendAction: 'OVERWRITE_IF_EXISTS_OR_ADD', keepEmptyValue: true }],
+        responseHeaders: {
+          allowedUpstreamHeaders: [{ kind: 'exact', value: 'x-tenant', ignoreCase: false }],
+          dynamicMetadataFromHeaders: [{ kind: 'exact', value: 'x-tenant', ignoreCase: false }],
+        },
+      },
+      failureModeAllow: true,
+      failureModeAllowHeaderAdd: false,
+      withRequestBody: { maxRequestBytes: 8192, allowPartialMessage: true, packAsBytes: false },
+      clearRouteCache: true,
+      clearRouteCacheHeaders: ['x-route', 'x-tenant'],
+      statusOnError: 503,
+      statPrefix: 'policy',
+      metadataContextNamespaces: [],
+      routeMetadataContextNamespaces: [],
+      disallowedHeaders: [],
+    },
+  });
+  const parsedOAuth2 = listener.httpFilters.find((filter) => filter.kind === 'oauth2');
+  assert.equal(parsedOAuth2.config.clientId, 'xds-client');
+  assert.equal(parsedOAuth2.config.tokenEndpoint.cluster, 'backend');
+  assert.equal(parsedOAuth2.config.tokenEndpoint.timeoutMs, 1000);
+  assert.equal(parsedOAuth2.config.hmacSecret.name, 'oauth-hmac');
+  assert.deepEqual(parsedOAuth2.config.redirectPathMatcher, { kind: 'exact', value: '/oauth/callback', ignoreCase: false });
   assert.deepEqual(listener.httpFilters.find((filter) => filter.kind === 'set_filter_state'), {
     kind: 'set_filter_state',
     enabled: true,
@@ -768,6 +1339,20 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
     unixSockets: true,
     cidrRanges: [{ addressPrefix: '127.0.0.1', prefixLength: 32 }],
   });
+  assert.deepEqual(listener.originalIpDetectionExtensions, [
+    {
+      kind: 'xff',
+      xffNumTrustedHops: 0,
+      xffTrustedCidrs: [{ addressPrefix: '127.0.0.0', prefixLength: 8 }],
+      skipXffAppend: true,
+    },
+    {
+      kind: 'custom_header',
+      headerName: 'x-original-client-ip',
+      allowExtensionToSetAddressAsTrusted: true,
+      rejectWithStatus: 403,
+    },
+  ]);
   assert.equal(listener.maxRequestHeadersKb, 256);
   assert.equal(listener.streamIdleTimeoutMs, 1_250);
   assert.equal(listener.requestHeadersTimeoutMs, 1_750);
@@ -828,7 +1413,7 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
   assert.equal(listener.virtualHosts[0].routes[0].action.cluster, 'backend');
   assert.deepEqual(listener.virtualHosts[0].routes[0].metadata, { 'envoy.billing': { scope: 'route' } });
   assert.deepEqual(listener.httpFilters.map(({ kind }) => kind), [
-    'local_rate_limit', 'compressor', 'decompressor', 'health_check', 'header_to_metadata', 'json_to_metadata', 'grpc_stats', 'set_filter_state', 'grpc_http1_bridge', 'cdn_loop', 'router',
+    'local_rate_limit', 'compressor', 'decompressor', 'health_check', 'header_to_metadata', 'json_to_metadata', 'basic_auth', 'api_key_auth', 'ext_authz', 'oauth2', 'grpc_stats', 'set_filter_state', 'grpc_http1_bridge', 'cdn_loop', 'router',
   ]);
   assert.deepEqual(listener.httpFilters[0].config.tokenBucket, {
     maxTokens: 4,
@@ -854,7 +1439,226 @@ test('decodes an LDS Listener and validates its HTTP filter chain', () => {
   }]);
 });
 
-test('decodes an LDS UDP listener and UDP proxy hash policy', () => {
+test('decodes Zipkin collector service and B3 settings from an LDS HCM', () => {
+  const duration = encodeVarintField(1, 2);
+  const httpUri = Buffer.concat([
+    encodeStringField(1, 'https://zipkin.example.test/api/v2/spans'),
+    encodeStringField(2, 'trace-service'),
+    encodeBytesField(3, duration),
+  ]);
+  const collectorHeader = encodeBytesField(1, Buffer.concat([
+    encodeStringField(1, 'x-collector-token'),
+    encodeStringField(2, 'zipkin-secret'),
+  ]));
+  const httpService = Buffer.concat([
+    encodeBytesField(1, httpUri),
+    encodeBytesField(2, collectorHeader),
+  ]);
+  const zipkinConfig = Buffer.concat([
+    encodeVarintField(3, 1),
+    encodeBytesField(4, encodeVarintField(1, 0)),
+    encodeVarintField(5, 1),
+    encodeVarintField(8, 1),
+    encodeBytesField(9, httpService),
+    encodeVarintField(10, 1),
+  ]);
+  const tracingProvider = Buffer.concat([
+    encodeStringField(1, 'envoy.tracers.zipkin'),
+    encodeBytesField(3, encodeAny('type.googleapis.com/envoy.config.trace.v3.ZipkinConfig', zipkinConfig)),
+  ]);
+  const tracing = encodeBytesField(9, tracingProvider);
+  const route = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/')),
+    encodeBytesField(7, encodeVarintField(1, 204)),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'zipkin-test'),
+    encodeStringField(2, '*'),
+    encodeBytesField(3, route),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'zipkin-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+  const routerFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.router'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.filters.http.router.v3.Router', Buffer.alloc(0))),
+  ]);
+  const hcm = Buffer.concat([
+    encodeStringField(2, 'zipkin'),
+    encodeBytesField(4, routeConfiguration),
+    encodeBytesField(5, routerFilter),
+    encodeBytesField(7, tracing),
+  ]);
+  const networkFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.network.http_connection_manager'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager', hcm)),
+  ]);
+  const socketAddress = Buffer.concat([
+    encodeStringField(2, '127.0.0.1'),
+    encodeVarintField(3, 8080),
+  ]);
+  const filterChain = encodeBytesField(3, networkFilter);
+  const listenerResource = Buffer.concat([
+    encodeStringField(1, 'zipkin-listener'),
+    encodeBytesField(2, encodeBytesField(1, socketAddress)),
+    encodeBytesField(3, filterChain),
+  ]);
+
+  const listener = parseXdsListener(decodeListener(listenerResource));
+  assert.equal(listener.tracing.provider.kind, 'zipkin');
+  assert.equal(listener.tracing.provider.serviceName, 'envoy');
+  assert.equal(listener.tracing.provider.serviceCluster, 'trace-service');
+  assert.equal(listener.tracing.provider.serviceAuthority, 'zipkin.example.test');
+  assert.equal(listener.tracing.provider.servicePath, '/api/v2/spans');
+  assert.equal(listener.tracing.provider.serviceTimeoutMs, 2_000);
+  assert.equal(listener.tracing.provider.collectorEndpointVersion, 'HTTP_JSON');
+  assert.equal(listener.tracing.provider.sharedSpanContext, false);
+  assert.equal(listener.tracing.provider.traceContextOption, 'USE_B3_WITH_W3C_PROPAGATION');
+  assert.equal(listener.tracing.provider.timestampTraceIds, true);
+  assert.deepEqual(listener.tracing.provider.serviceInitialMetadata, [{
+    name: 'x-collector-token',
+    value: 'zipkin-secret',
+    appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+    keepEmptyValue: false,
+    formatValue: true,
+  }]);
+});
+
+test('decodes Datadog tracer settings from an LDS HCM typed config', () => {
+  const datadogConfig = Buffer.concat([
+    encodeStringField(1, 'datadog-agent'),
+    encodeStringField(2, 'edge-gateway'),
+    encodeStringField(3, 'agent.datadog.test'),
+  ]);
+  const tracingProvider = Buffer.concat([
+    encodeStringField(1, 'envoy.tracers.datadog'),
+    encodeBytesField(3, encodeAny('type.googleapis.com/envoy.config.trace.v3.DatadogConfig', datadogConfig)),
+  ]);
+  const tracing = encodeBytesField(9, tracingProvider);
+  const route = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/')),
+    encodeBytesField(7, encodeVarintField(1, 204)),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'datadog-test'),
+    encodeStringField(2, '*'),
+    encodeBytesField(3, route),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'datadog-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+  const routerFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.router'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.filters.http.router.v3.Router', Buffer.alloc(0))),
+  ]);
+  const hcm = Buffer.concat([
+    encodeStringField(2, 'datadog'),
+    encodeBytesField(4, routeConfiguration),
+    encodeBytesField(5, routerFilter),
+    encodeBytesField(7, tracing),
+  ]);
+  const networkFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.network.http_connection_manager'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager', hcm)),
+  ]);
+  const socketAddress = Buffer.concat([
+    encodeStringField(2, '127.0.0.1'),
+    encodeVarintField(3, 8080),
+  ]);
+  const filterChain = encodeBytesField(3, networkFilter);
+  const listenerResource = Buffer.concat([
+    encodeStringField(1, 'datadog-listener'),
+    encodeBytesField(2, encodeBytesField(1, socketAddress)),
+    encodeBytesField(3, filterChain),
+  ]);
+
+  const listener = parseXdsListener(decodeListener(listenerResource));
+  assert.equal(listener.tracing.provider.kind, 'datadog');
+  assert.equal(listener.tracing.provider.serviceName, 'edge-gateway');
+  assert.equal(listener.tracing.provider.serviceCluster, 'datadog-agent');
+  assert.equal(listener.tracing.provider.serviceAuthority, 'agent.datadog.test');
+});
+
+test('decodes AWS X-Ray daemon and segment settings from an LDS HCM typed config', () => {
+  const awsStruct = encodeBytesField(1, Buffer.concat([
+    encodeStringField(1, 'region'),
+    encodeBytesField(2, encodeStringField(3, 'eu-central-1')),
+  ]));
+  const segmentFields = Buffer.concat([
+    encodeStringField(1, 'AWS::AppMesh::Proxy'),
+    encodeBytesField(2, awsStruct),
+  ]);
+  const daemonAddress = encodeBytesField(1, Buffer.concat([
+    encodeVarintField(1, 1),
+    encodeStringField(2, '127.0.0.1'),
+    encodeVarintField(3, 2000),
+  ]));
+  const manifest = JSON.stringify({ version: 2, default: { fixed_target: 1, rate: 0.05 } });
+  const samplingRules = encodeBytesField(3, manifest);
+  const xrayConfig = Buffer.concat([
+    encodeBytesField(1, daemonAddress),
+    encodeStringField(2, 'edge-gateway'),
+    encodeBytesField(3, samplingRules),
+    encodeBytesField(4, segmentFields),
+  ]);
+  const tracingProvider = Buffer.concat([
+    encodeStringField(1, 'envoy.tracers.xray'),
+    encodeBytesField(3, encodeAny('type.googleapis.com/envoy.config.trace.v3.XRayConfig', xrayConfig)),
+  ]);
+  const tracing = encodeBytesField(9, tracingProvider);
+  const route = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/')),
+    encodeBytesField(7, encodeVarintField(1, 204)),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'xray-test'),
+    encodeStringField(2, '*'),
+    encodeBytesField(3, route),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'xray-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+  const routerFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.router'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.filters.http.router.v3.Router', Buffer.alloc(0))),
+  ]);
+  const hcm = Buffer.concat([
+    encodeStringField(2, 'xray'),
+    encodeBytesField(4, routeConfiguration),
+    encodeBytesField(5, routerFilter),
+    encodeBytesField(7, tracing),
+  ]);
+  const networkFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.network.http_connection_manager'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager', hcm)),
+  ]);
+  const socketAddress = Buffer.concat([
+    encodeStringField(2, '127.0.0.1'),
+    encodeVarintField(3, 8080),
+  ]);
+  const listenerResource = Buffer.concat([
+    encodeStringField(1, 'xray-listener'),
+    encodeBytesField(2, encodeBytesField(1, socketAddress)),
+    encodeBytesField(3, encodeBytesField(3, networkFilter)),
+  ]);
+
+  const listener = parseXdsListener(decodeListener(listenerResource));
+  assert.equal(listener.tracing.provider.kind, 'xray');
+  assert.equal(listener.tracing.provider.segmentName, 'edge-gateway');
+  assert.deepEqual(listener.tracing.provider.daemonEndpoint, {
+    kind: 'socket_address', host: '127.0.0.1', port: 2000, protocol: 'UDP',
+  });
+  assert.deepEqual(listener.tracing.provider.samplingRuleManifest, {
+    kind: 'inline', value: Buffer.from(manifest),
+  });
+  assert.equal(listener.tracing.provider.segmentOrigin, 'AWS::AppMesh::Proxy');
+  assert.deepEqual(listener.tracing.provider.segmentAwsMetadata, { region: 'eu-central-1' });
+});
+
+test('decodes an LDS UDP listener, hash policy, and file access logging', () => {
   const socketAddress = Buffer.concat([
     encodeVarintField(1, 1),
     encodeStringField(2, '127.0.0.1'),
@@ -863,12 +1667,24 @@ test('decodes an LDS UDP listener and UDP proxy hash policy', () => {
   const address = encodeBytesField(1, socketAddress);
   const idleTimeout = encodeVarintField(1, 3);
   const hashPolicy = encodeStringField(2, 'rtp-session');
+  const fileLogFormat = encodeBytesField(5, encodeBytesField(3, '%BYTES_RECEIVED% %BYTES_SENT%\n'));
+  const fileAccessLog = Buffer.concat([
+    encodeStringField(1, '/tmp/envoy-udp-access.log'),
+    encodeBytesField(5, fileLogFormat),
+  ]);
+  const accessLog = Buffer.concat([
+    encodeStringField(1, 'envoy.access_loggers.file'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog', fileAccessLog)),
+  ]);
+  const accessLogOptions = encodeBytesField(1, encodeVarintField(1, 2));
   const udpProxy = Buffer.concat([
     encodeStringField(1, 'datagram'),
     encodeStringField(2, 'backend'),
     encodeBytesField(3, idleTimeout),
     encodeBytesField(5, hashPolicy),
     encodeVarintField(7, 1),
+    encodeBytesField(8, accessLog),
+    encodeBytesField(13, accessLogOptions),
   ]);
   const listenerFilter = Buffer.concat([
     encodeStringField(1, 'envoy.filters.udp_listener.udp_proxy'),
@@ -890,6 +1706,124 @@ test('decodes an LDS UDP listener and UDP proxy hash policy', () => {
   assert.equal(listener.udpProxy.idleTimeoutMs, 3_000);
   assert.equal(listener.udpProxy.usePerPacketLoadBalancing, true);
   assert.deepEqual(listener.udpProxy.hashPolicy, { kind: 'key', key: 'rtp-session' });
+  assert.equal(listener.udpProxy.accessLogFlushIntervalMs, 2_000);
+  assert.deepEqual(listener.udpProxy.accessLogs, [{
+    path: '/tmp/envoy-udp-access.log',
+    formatString: '%BYTES_RECEIVED% %BYTES_SENT%\n',
+    omitEmptyValues: false,
+  }]);
+});
+
+test('decodes LDS UDP session filters, HTTP/2 tunneling, and tunnel access-log settings', () => {
+  const capsuleConfig = encodeAny(
+    'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+    Buffer.alloc(0),
+  );
+  const sessionFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.udp.session.http_capsule'),
+    encodeBytesField(2, capsuleConfig),
+  ]);
+  const retryOptions = Buffer.concat([
+    encodeBytesField(1, encodeVarintField(1, 3)),
+    encodeBytesField(2, encodeBytesField(1, Buffer.concat([
+      encodeVarintField(1, 0),
+      encodeVarintField(2, 10_000_000),
+    ]))),
+  ]);
+  const bufferOptions = Buffer.concat([
+    encodeBytesField(1, encodeVarintField(1, 8)),
+    encodeBytesField(2, encodeVarintField(1, 2048)),
+  ]);
+  const headerOption = encodeBytesField(8, encodeBytesField(1, Buffer.concat([
+    encodeStringField(1, 'x-tunnel'),
+    encodeStringField(2, 'udp'),
+  ])));
+  const tunnelConfig = Buffer.concat([
+    encodeStringField(1, 'proxy.example.test'),
+    encodeBytesField(2, encodeVarintField(1, 8443)),
+    encodeStringField(3, 'dns.example.test'),
+    encodeVarintField(4, 53),
+    encodeBytesField(7, retryOptions),
+    headerOption,
+    encodeBytesField(9, bufferOptions),
+    encodeVarintField(10, 1),
+    encodeVarintField(11, 1),
+  ]);
+  const accessLogOptions = Buffer.concat([
+    encodeBytesField(1, Buffer.concat([
+      encodeVarintField(1, 1),
+      encodeVarintField(2, 0),
+    ])),
+    encodeVarintField(2, 1),
+  ]);
+  const udpProxy = Buffer.concat([
+    encodeStringField(1, 'tunnel'),
+    encodeStringField(2, 'backend'),
+    encodeBytesField(11, sessionFilter),
+    encodeBytesField(12, tunnelConfig),
+    encodeBytesField(13, accessLogOptions),
+  ]);
+  const listenerFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.udp_listener.udp_proxy'),
+    encodeBytesField(3, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig',
+      udpProxy,
+    )),
+  ]);
+  const listener = parseXdsListener(decodeListener(Buffer.concat([
+    encodeStringField(1, 'udp-tunnel'),
+    encodeBytesField(2, encodeBytesField(1, Buffer.concat([
+      encodeVarintField(1, 1),
+      encodeStringField(2, '127.0.0.1'),
+      encodeVarintField(3, 5353),
+    ]))),
+    encodeBytesField(9, listenerFilter),
+  ])));
+  assert.deepEqual(listener.udpProxy.sessionFilters, [{ kind: 'http_capsule' }]);
+  assert.equal(listener.udpProxy.tunnelingConfig.proxyHost, 'proxy.example.test');
+  assert.equal(listener.udpProxy.tunnelingConfig.proxyPort, 8443);
+  assert.equal(listener.udpProxy.tunnelingConfig.targetHost, 'dns.example.test');
+  assert.equal(listener.udpProxy.tunnelingConfig.defaultTargetPort, 53);
+  assert.equal(listener.udpProxy.tunnelingConfig.maxConnectAttempts, 3);
+  assert.equal(listener.udpProxy.tunnelingConfig.retryBaseIntervalMs, 10);
+  assert.equal(listener.udpProxy.tunnelingConfig.retryMaxIntervalMs, 100);
+  assert.equal(listener.udpProxy.tunnelingConfig.maxBufferedDatagrams, 8);
+  assert.equal(listener.udpProxy.tunnelingConfig.maxBufferedBytes, 2048);
+  assert.equal(listener.udpProxy.tunnelingConfig.propagateResponseHeaders, true);
+  assert.equal(listener.udpProxy.tunnelingConfig.propagateResponseTrailers, true);
+  assert.equal(listener.udpProxy.flushAccessLogOnTunnelConnected, true);
+  assert.deepEqual(listener.udpProxy.tunnelingConfig.headersToAdd.map(({ name, value }) => ({ name, value })), [
+    { name: 'x-tunnel', value: 'udp' },
+  ]);
+});
+
+test('decodes the LDS PROXY protocol listener filter and TLV selection', () => {
+  const passThrough = Buffer.concat([
+    encodeVarintField(1, 1),
+    encodeVarintField(2, 224),
+  ]);
+  const proxyProtocolConfig = Buffer.concat([
+    encodeVarintField(2, 1),
+    encodeBytesField(3, passThrough),
+    encodeVarintField(4, 0),
+  ]);
+  const listenerFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.listener.proxy_protocol'),
+    encodeBytesField(3, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol',
+      proxyProtocolConfig,
+    )),
+  ]);
+  const decoded = decodeListener(encodeBytesField(9, listenerFilter));
+  assert.deepEqual(decoded.listener_filters[0], {
+    name: 'envoy.filters.listener.proxy_protocol',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol',
+      allow_requests_without_proxy_protocol: true,
+      pass_through_tlvs: { match_type: 'INCLUDE', tlv_type: [224] },
+      disallowed_versions: ['V1'],
+    },
+  });
 });
 
 test('decodes nested UDP matcher lists, trees, and route actions', () => {
@@ -970,6 +1904,15 @@ test('decodes an LDS TCP proxy source-IP hash policy', () => {
     encodeStringField(2, 'backend'),
     encodeBytesField(9, metadataMatch),
     encodeBytesField(11, encodeBytesField(1, Buffer.alloc(0))),
+    encodeBytesField(19, Buffer.concat([
+      encodeVarintField(1, 224),
+      encodeBytesField(2, Buffer.from('dynamic-tcp-tlv')),
+    ])),
+    encodeBytesField(19, Buffer.concat([
+      encodeVarintField(1, 225),
+      encodeBytesField(3, encodeStringField(1, '%UPSTREAM_CLUSTER%')),
+    ])),
+    encodeVarintField(23, 1),
   ]);
   const networkFilter = Buffer.concat([
     encodeStringField(1, 'envoy.filters.network.tcp_proxy'),
@@ -993,6 +1936,11 @@ test('decodes an LDS TCP proxy source-IP hash policy', () => {
   assert.equal(listener.cluster, 'backend');
   assert.deepEqual(listener.metadataMatch, { version: 'canary' });
   assert.deepEqual(listener.hashPolicy, { kind: 'source_ip' });
+  assert.deepEqual(listener.proxyProtocolTlvs, [
+    { type: 224, value: Buffer.from('dynamic-tcp-tlv') },
+    { type: 225, format: { formatString: '%UPSTREAM_CLUSTER%', omitEmptyValues: false } },
+  ]);
+  assert.equal(listener.proxyProtocolTlvMergePolicy, 'OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD');
 
   const filterStateTcpProxy = Buffer.concat([
     encodeStringField(1, 'dynamic-tcp-filter-state'),
@@ -1723,6 +2671,27 @@ test('decodes endpoint hash-key metadata from EDS assignments', () => {
     'envoy.billing': { upstream: 'edge-host' },
   });
 
+  const proxyProtocolTlv = Buffer.concat([
+    encodeVarintField(1, 240),
+    encodeBytesField(2, Buffer.from('typed-host')),
+  ]);
+  const proxyProtocolHostConfig = encodeBytesField(1, proxyProtocolTlv);
+  const proxyProtocolMetadata = encodeBytesField(2, Buffer.concat([
+    encodeStringField(1, 'envoy.transport_sockets.proxy_protocol'),
+    encodeBytesField(2, encodeAny('type.googleapis.com/envoy.config.core.v3.PerHostConfig', proxyProtocolHostConfig)),
+  ]));
+  const proxyProtocolEndpoint = Buffer.concat([
+    encodeBytesField(1, endpoint),
+    encodeBytesField(3, proxyProtocolMetadata),
+  ]);
+  const proxyProtocolAssignment = Buffer.concat([
+    encodeStringField(1, 'backend-proxy-protocol-metadata'),
+    encodeBytesField(2, encodeBytesField(2, proxyProtocolEndpoint)),
+  ]);
+  assert.deepEqual(decodeClusterLoadAssignment(proxyProtocolAssignment).endpoints[0].proxyProtocolAddedTlvs, [
+    { type: 240, value: Buffer.from('typed-host') },
+  ]);
+
   const emptyNamespace = encodeBytesField(1, Buffer.concat([
     encodeStringField(1, ''),
     encodeBytesField(2, struct),
@@ -1797,6 +2766,49 @@ test('decodes route hash policies with nested regex matchers over RDS', () => {
   assert.deepEqual(decoded.virtualHosts[0].routes[0].metadataMatch, { version: 'v1' });
   assert.deepEqual(decoded.virtualHosts[0].routes[0].action.clusters[0].metadataMatch, { version: 'v1' });
   assert.equal(decoded.virtualHosts[0].routes[0].priority, 'HIGH');
+});
+
+test('decodes route tracing sampling and operation over RDS', () => {
+  const fractionalPercent = (numerator, denominator = 0) => Buffer.concat([
+    encodeVarintField(1, numerator),
+    encodeVarintField(2, denominator),
+  ]);
+  const routeTracing = Buffer.concat([
+    encodeBytesField(1, fractionalPercent(25)),
+    encodeBytesField(2, fractionalPercent(300, 1)),
+    encodeBytesField(3, fractionalPercent(50)),
+    encodeBytesField(4, Buffer.concat([
+      encodeStringField(1, 'route.source'),
+      encodeBytesField(2, encodeStringField(1, 'route')),
+      encodeVarintField(7, 1),
+    ])),
+    encodeStringField(5, '%REQ(:METHOD)% %PATH(NQ:PATH)%'),
+    encodeStringField(6, 'route upstream operation'),
+  ]);
+  const route = Buffer.concat([
+    encodeBytesField(1, encodeBytesField(1, encodeStringField(1, '/'))),
+    encodeBytesField(2, encodeStringField(1, 'backend')),
+    encodeBytesField(15, routeTracing),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'traced-vhost'),
+    encodeStringField(2, 'api.example.test'),
+    encodeBytesField(3, route),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'traced-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+
+  const decoded = parseXdsRouteConfiguration(decodeRouteConfiguration(routeConfiguration));
+  assert.deepEqual(decoded.virtualHosts[0].routes[0].tracing, {
+    clientSamplingFraction: 250_000,
+    randomSamplingFraction: 30_000,
+    overallSamplingFraction: 500_000,
+    customTags: [{ tag: 'route.source', kind: 'literal', value: 'route', valueType: 'string' }],
+    operation: '%REQ(:METHOD)% %PATH(NQ:PATH)%',
+    upstreamOperation: 'route upstream operation',
+  });
 });
 
 test('decodes modern and legacy route timeout fields over RDS', () => {
@@ -1926,6 +2938,364 @@ test('decodes JSON-to-Metadata route response rules from Any config over RDS', (
       },
     },
   });
+});
+
+test('decodes Basic Auth route user data sources from Any and FilterConfig messages over RDS', () => {
+  const basicAuthUsers = encodeBytesField(1, encodeStringField(3, 'bob:{SHA}2jmj7l5rSw0yVb/vlwaykK/YBwk='));
+  const basicAuthPerRoute = Buffer.concat([
+    basicAuthUsers,
+    encodeStringField(2, 'route realm'),
+  ]);
+  const typedConfig = encodeAny(
+    'type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute',
+    basicAuthPerRoute,
+  );
+  const wrappedFilterConfig = encodeAny(
+    'type.googleapis.com/envoy.config.route.v3.FilterConfig',
+    Buffer.concat([
+      encodeBytesField(1, typedConfig),
+      encodeVarintField(2, 0),
+    ]),
+  );
+  const typedFilterConfig = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.basic_auth'),
+    encodeBytesField(2, wrappedFilterConfig),
+  ]);
+  const route = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/api')),
+    encodeBytesField(2, encodeStringField(1, 'backend')),
+    encodeBytesField(13, typedFilterConfig),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'basic-auth-vhost'),
+    encodeStringField(2, 'api.example.test'),
+    encodeBytesField(3, route),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'basic-auth-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+
+  const decoded = parseXdsRouteConfiguration(decodeRouteConfiguration(routeConfiguration));
+  assert.deepEqual(decoded.virtualHosts[0].routes[0].basicAuthPerRouteConfig, {
+    disabled: false,
+    config: {
+      users: { kind: 'inline', value: Buffer.from('bob:{SHA}2jmj7l5rSw0yVb/vlwaykK/YBwk=') },
+      realm: 'route realm',
+    },
+  });
+});
+
+test('decodes API Key Auth route credentials and forwarding from nested RDS Any messages', () => {
+  const credential = Buffer.concat([
+    encodeStringField(1, 'route-api-key'),
+    encodeStringField(2, 'route-client'),
+  ]);
+  const keySource = encodeStringField(1, 'x-route-key');
+  const forwarding = Buffer.concat([
+    encodeStringField(1, 'x-route-client'),
+    encodeVarintField(2, 1),
+  ]);
+  const apiKeyAuthPerRoute = Buffer.concat([
+    encodeBytesField(1, credential),
+    encodeBytesField(2, keySource),
+    encodeStringField(3, 'route-client'),
+    encodeBytesField(4, forwarding),
+  ]);
+  const typedConfig = encodeAny(
+    'type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute',
+    apiKeyAuthPerRoute,
+  );
+  const wrappedFilterConfig = encodeAny(
+    'type.googleapis.com/envoy.config.route.v3.FilterConfig',
+    Buffer.concat([
+      encodeBytesField(1, typedConfig),
+      encodeVarintField(2, 0),
+    ]),
+  );
+  const typedFilterConfig = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.api_key_auth'),
+    encodeBytesField(2, wrappedFilterConfig),
+  ]);
+  const route = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/api')),
+    encodeBytesField(2, encodeStringField(1, 'backend')),
+    encodeBytesField(13, typedFilterConfig),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'api-key-vhost'),
+    encodeStringField(2, 'api.example.test'),
+    encodeBytesField(3, route),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'api-key-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+
+  const decoded = parseXdsRouteConfiguration(decodeRouteConfiguration(routeConfiguration));
+  assert.deepEqual(decoded.virtualHosts[0].routes[0].apiKeyAuthPerRouteConfig, {
+    disabled: false,
+    config: {
+      credentials: [{ key: 'route-api-key', client: 'route-client' }],
+      keySources: [{ header: 'x-route-key', query: '', cookie: '' }],
+      allowedClients: ['route-client'],
+      forwarding: { header: 'x-route-client', hideCredentials: true },
+    },
+  });
+});
+
+test('decodes JWT AuthN filter with local and remote JWKS configuration from an LDS Any', () => {
+  const provider = Buffer.concat([
+    encodeStringField(1, 'https://issuer.example.test'),
+    encodeBytesField(4, encodeStringField(3, '{"keys":[]}')),
+  ]);
+  const providerEntry = Buffer.concat([
+    encodeStringField(1, 'primary'),
+    encodeBytesField(2, provider),
+  ]);
+  const requirement = encodeStringField(1, 'primary');
+  const remoteHttpUri = Buffer.concat([
+    encodeStringField(1, 'https://keys.example.test/tenant/jwks?tenant=one'),
+    encodeStringField(2, 'jwks-cluster'),
+    encodeBytesField(3, encodeVarintField(1, 2)),
+  ]);
+  const remoteProvider = Buffer.concat([
+    encodeStringField(1, 'https://remote-issuer.example.test'),
+    encodeBytesField(12, Buffer.concat([
+      encodeVarintField(1, 3),
+      encodeVarintField(2, 512),
+    ])),
+    encodeBytesField(15, Buffer.concat([
+      encodeStringField(1, 'x-jwt-sub'),
+      encodeStringField(2, 'sub'),
+    ])),
+    encodeStringField(14, 'verified_header'),
+    encodeBytesField(19, encodeStringField(2, 'spiffe://example.test/workload/')),
+    encodeBytesField(18, encodeStringField(1, 'scope')),
+    encodeBytesField(3, Buffer.concat([
+      encodeBytesField(1, remoteHttpUri),
+      encodeBytesField(2, encodeVarintField(1, 90)),
+      encodeBytesField(3, Buffer.alloc(0)),
+    ])),
+  ]);
+  const remoteProviderEntry = Buffer.concat([
+    encodeStringField(1, 'remote'),
+    encodeBytesField(2, remoteProvider),
+  ]);
+  const rule = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/api')),
+    encodeBytesField(2, requirement),
+  ]);
+  const jwtAuthentication = Buffer.concat([
+    encodeBytesField(1, providerEntry),
+    encodeBytesField(1, remoteProviderEntry),
+    encodeBytesField(2, rule),
+  ]);
+  const jwtFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.jwt_authn'),
+    encodeBytesField(4, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication',
+      jwtAuthentication,
+    )),
+  ]);
+  const routerFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.router'),
+    encodeBytesField(4, encodeAny('type.googleapis.com/envoy.extensions.filters.http.router.v3.Router', Buffer.alloc(0))),
+  ]);
+  const route = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/api')),
+    encodeBytesField(2, encodeStringField(1, 'backend')),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'api'),
+    encodeStringField(2, 'api.example.test'),
+    encodeBytesField(3, route),
+  ]);
+  const hcm = Buffer.concat([
+    encodeVarintField(1, 1),
+    encodeStringField(2, 'ingress'),
+    encodeBytesField(4, Buffer.concat([
+      encodeStringField(1, 'routes'),
+      encodeBytesField(2, virtualHost),
+    ])),
+    encodeBytesField(5, jwtFilter),
+    encodeBytesField(5, routerFilter),
+  ]);
+  const networkFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.network.http_connection_manager'),
+    encodeBytesField(4, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
+      hcm,
+    )),
+  ]);
+  const socketAddress = Buffer.concat([
+    encodeStringField(2, '127.0.0.1'),
+    encodeVarintField(3, 0),
+  ]);
+  const listenerResource = Buffer.concat([
+    encodeStringField(1, 'jwt-listener'),
+    encodeBytesField(2, encodeBytesField(1, socketAddress)),
+    encodeBytesField(3, encodeBytesField(3, networkFilter)),
+  ]);
+
+  const listener = parseXdsListener(decodeListener(listenerResource));
+  const jwt = listener.httpFilters.find((filter) => filter.kind === 'jwt_authn');
+  assert.equal(jwt.config.providers.primary.issuer, 'https://issuer.example.test');
+  assert.deepEqual(jwt.config.providers.primary.localJwks, { kind: 'inline', value: Buffer.from('{"keys":[]}') });
+  assert.equal(jwt.config.providers.remote.remoteJwks.httpUri.cluster, 'jwks-cluster');
+  assert.equal(jwt.config.providers.remote.remoteJwks.httpUri.requestPath, '/tenant/jwks?tenant=one');
+  assert.deepEqual(jwt.config.providers.remote.claimToHeaders, [{ headerName: 'x-jwt-sub', claimPath: ['sub'] }]);
+  assert.equal(jwt.config.providers.remote.headerInMetadata, 'verified_header');
+  assert.deepEqual(jwt.config.providers.remote.subjectMatcher, {
+    kind: 'prefix',
+    value: 'spiffe://example.test/workload/',
+    ignoreCase: false,
+  });
+  assert.deepEqual(jwt.config.providers.remote.spaceDelimitedClaims, ['scope']);
+  assert.deepEqual(jwt.config.providers.remote.jwtCache, { size: 3, maxTokenSize: 512 });
+  assert.equal(jwt.config.providers.remote.remoteJwks.cacheDurationMs, 90_000);
+  assert.equal(jwt.config.providers.remote.remoteJwks.asyncFetch.fastListener, false);
+  assert.deepEqual(jwt.config.rules[0].requirement, { kind: 'provider', providerName: 'primary' });
+});
+
+test('decodes JWT AuthN per-route requirement names from RDS Any and FilterConfig', () => {
+  const jwtPerRoute = encodeAny(
+    'type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig',
+    encodeStringField(2, 'optional'),
+  );
+  const wrappedFilterConfig = encodeAny(
+    'type.googleapis.com/envoy.config.route.v3.FilterConfig',
+    encodeBytesField(1, jwtPerRoute),
+  );
+  const typedFilterConfig = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.jwt_authn'),
+    encodeBytesField(2, wrappedFilterConfig),
+  ]);
+  const route = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/api')),
+    encodeBytesField(2, encodeStringField(1, 'backend')),
+    encodeBytesField(13, typedFilterConfig),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'api'),
+    encodeStringField(2, 'api.example.test'),
+    encodeBytesField(3, route),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'jwt-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+
+  const parsed = parseXdsRouteConfiguration(decodeRouteConfiguration(routeConfiguration));
+  assert.deepEqual(parsed.virtualHosts[0].routes[0].jwtAuthnPerRouteConfig, {
+    disabled: false,
+    requirementName: 'optional',
+  });
+});
+
+test('decodes OAuth2 full per-route configuration replacements and route disablement', () => {
+  const oauth2TokenEndpoint = Buffer.concat([
+    encodeStringField(1, 'https://identity.example.test/tenant/token'),
+    encodeStringField(2, 'identity'),
+    encodeBytesField(3, Buffer.concat([encodeVarintField(1, 1), encodeVarintField(2, 0)])),
+  ]);
+  const oauth2Credentials = Buffer.concat([
+    encodeStringField(1, 'tenant-client'),
+    encodeBytesField(2, encodeStringField(1, 'tenant-token-secret')),
+    encodeBytesField(3, encodeStringField(1, 'shared-hmac-secret')),
+    encodeStringField(5, 'tenant.example.test'),
+  ]);
+  const oauth2Config = Buffer.concat([
+    encodeBytesField(1, oauth2TokenEndpoint),
+    encodeStringField(2, 'https://identity.example.test/tenant/authorize'),
+    encodeBytesField(3, oauth2Credentials),
+    encodeStringField(4, 'https://tenant.example.test/oauth/callback'),
+    encodeBytesField(5, encodeBytesField(1, encodeStringField(1, '/oauth/callback'))),
+    encodeBytesField(6, encodeBytesField(1, encodeStringField(1, '/tenant/logout'))),
+    encodeVarintField(7, 1),
+    encodeStringField(9, 'openid'),
+  ]);
+  const oauth2PerRoute = encodeAny(
+    'type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute',
+    encodeBytesField(1, oauth2Config),
+  );
+  const wrappedDisabled = encodeAny(
+    'type.googleapis.com/envoy.config.route.v3.FilterConfig',
+    encodeVarintField(3, 1),
+  );
+  const routeFilterConfig = (value) => Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.oauth2'),
+    encodeBytesField(2, value),
+  ]);
+  const replacementRoute = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/tenant')),
+    encodeBytesField(2, encodeStringField(1, 'backend')),
+    encodeBytesField(13, routeFilterConfig(oauth2PerRoute)),
+  ]);
+  const disabledRoute = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, '/public')),
+    encodeBytesField(2, encodeStringField(1, 'backend')),
+    encodeBytesField(13, routeFilterConfig(wrappedDisabled)),
+  ]);
+  const virtualHost = Buffer.concat([
+    encodeStringField(1, 'oauth2-routes'),
+    encodeStringField(2, 'tenant.example.test'),
+    encodeBytesField(3, replacementRoute),
+    encodeBytesField(3, disabledRoute),
+  ]);
+  const routeConfiguration = Buffer.concat([
+    encodeStringField(1, 'oauth2-routes'),
+    encodeBytesField(2, virtualHost),
+  ]);
+
+  const parsed = parseXdsRouteConfiguration(decodeRouteConfiguration(routeConfiguration));
+  assert.deepEqual(parsed.virtualHosts[0].routes[0].oauth2PerRouteConfig, {
+    disabled: false,
+    config: {
+      tokenEndpoint: {
+        uri: 'https://identity.example.test/tenant/token',
+        cluster: 'identity',
+        scheme: 'https',
+        authority: 'identity.example.test',
+        timeoutMs: 1000,
+      },
+      authorizationEndpoint: 'https://identity.example.test/tenant/authorize',
+      clientId: 'tenant-client',
+      tokenSecret: { name: 'tenant-token-secret', source: 'static', initialFetchTimeoutMs: 15_000 },
+      hmacSecret: { name: 'shared-hmac-secret', source: 'static', initialFetchTimeoutMs: 15_000 },
+      cookieNames: {
+        bearerToken: 'BearerToken', oauthHmac: 'OauthHMAC', oauthExpires: 'OauthExpires', idToken: 'IdToken',
+        refreshToken: 'RefreshToken', oauthNonce: 'OauthNonce', codeVerifier: 'OauthCodeVerifier',
+      },
+      cookieDomain: 'tenant.example.test',
+      redirectUri: 'https://tenant.example.test/oauth/callback',
+      redirectPathMatcher: { kind: 'exact', value: '/oauth/callback', ignoreCase: false },
+      signoutPath: { kind: 'exact', value: '/tenant/logout', ignoreCase: false },
+      forwardBearerToken: true,
+      preserveAuthorizationHeader: false,
+      passThroughMatchers: [],
+      authScopes: ['openid'],
+      resources: [],
+      authType: 'URL_ENCODED_BODY',
+      useRefreshToken: true,
+      defaultExpiresInMs: 0,
+      denyRedirectMatchers: [],
+      defaultRefreshTokenExpiresInMs: 604_800_000,
+      disableIdTokenSetCookie: false,
+      disableAccessTokenSetCookie: false,
+      disableRefreshTokenSetCookie: false,
+      cookieConfigs: {},
+      statPrefix: '',
+      csrfTokenExpiresInMs: 600_000,
+      codeVerifierTokenExpiresInMs: 600_000,
+      disableTokenEncryption: false,
+      allowFailedMatchers: [],
+      allowedRedirectDomains: [],
+      useAccessTokenExpiryForIdTokenCookie: false,
+      privateKeyJwtConfig: { signingAlgorithm: 'RS256', assertionLifetimeMs: 60_000 },
+    },
+  });
+  assert.deepEqual(parsed.virtualHosts[0].routes[1].oauth2PerRouteConfig, { disabled: true });
 });
 
 test('decodes Body Size Limit route disablement from Any config over RDS', () => {
@@ -2068,9 +3438,30 @@ test('decodes LocalRateLimit Any configs with token buckets over RDS', () => {
     'type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit',
     localRateLimit,
   );
-  const typedFilterConfig = Buffer.concat([
+  const staticRateLimitOverride = Buffer.concat([
+    encodeVarintField(1, 20),
+    encodeVarintField(2, 2),
+  ]);
+  const globalPolicy = Buffer.concat([
+    encodeBytesField(3, genericKeyAction),
+    encodeBytesField(4, encodeBytesField(2, staticRateLimitOverride)),
+    encodeVarintField(7, 2),
+  ]);
+  const globalPerRoute = Buffer.concat([
+    encodeVarintField(1, 1),
+    encodeBytesField(3, globalPolicy),
+  ]);
+  const globalRateLimitAny = encodeAny(
+    'type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute',
+    globalPerRoute,
+  );
+  const localTypedFilterConfig = Buffer.concat([
     encodeStringField(1, 'envoy.filters.http.local_ratelimit'),
     encodeBytesField(2, localRateLimitAny),
+  ]);
+  const globalTypedFilterConfig = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.http.ratelimit'),
+    encodeBytesField(2, globalRateLimitAny),
   ]);
   const routeMatch = encodeBytesField(1, encodeStringField(1, '/api'));
   const metadataKey = Buffer.concat([
@@ -2131,7 +3522,8 @@ test('decodes LocalRateLimit Any configs with token buckets over RDS', () => {
   const route = Buffer.concat([
     encodeBytesField(1, routeMatch),
     encodeBytesField(2, routeAction),
-    encodeBytesField(13, typedFilterConfig),
+    encodeBytesField(13, localTypedFilterConfig),
+    encodeBytesField(13, globalTypedFilterConfig),
   ]);
   const virtualHost = Buffer.concat([
     encodeStringField(1, 'rate-limited-vhost'),
@@ -2175,6 +3567,16 @@ test('decodes LocalRateLimit Any configs with token buckets over RDS', () => {
     responseHeadersToAdd: [],
     perDownstreamConnection: false,
     enableRetryAfterHeader: false,
+  });
+  assert.deepEqual(decoded.virtualHosts[0].routes[0].rateLimitPerRouteConfig, {
+    disabled: false,
+    vhRateLimits: 'INCLUDE',
+    rateLimits: [{
+      stage: 0,
+      actions: [{ kind: 'generic_key', descriptorKey: 'generic_key', descriptorValue: 'per-filter' }],
+      limit: { kind: 'static', requestsPerUnit: 20, unit: 'MINUTE' },
+      xRateLimitOption: 'DRAFT_VERSION_03',
+    }],
   });
   assert.deepEqual(decoded.virtualHosts[0].rateLimits, [{
     stage: 0,
@@ -2318,11 +3720,29 @@ test('decodes CDS upstream TLS, HTTP/2, mirroring, load balancing, and panic set
     encodeStringField(2, 'secure.example.test'),
     encodeVarintField(7, 1),
   ]);
-  const transportSocket = Buffer.concat([
+  const tlsTransportSocket = Buffer.concat([
     encodeStringField(1, 'envoy.transport_sockets.tls'),
     encodeBytesField(2, encodeAny(
       'type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext',
       upstreamTlsContext,
+    )),
+  ]);
+  const proxyProtocolConfig = Buffer.concat([
+    encodeVarintField(1, 1),
+    encodeBytesField(3, Buffer.concat([
+      encodeVarintField(1, 240),
+      encodeBytesField(3, encodeStringField(1, '%UPSTREAM_CLUSTER%')),
+    ])),
+  ]);
+  const proxyProtocolTransport = Buffer.concat([
+    encodeBytesField(1, proxyProtocolConfig),
+    encodeBytesField(2, tlsTransportSocket),
+  ]);
+  const transportSocket = Buffer.concat([
+    encodeStringField(1, 'envoy.transport_sockets.upstream_proxy_protocol'),
+    encodeBytesField(2, encodeAny(
+      'type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport',
+      proxyProtocolTransport,
     )),
   ]);
 
@@ -2338,6 +3758,10 @@ test('decodes CDS upstream TLS, HTTP/2, mirroring, load balancing, and panic set
   const cluster = parseXdsCluster(decodeCluster(clusterResource));
   assert.equal(cluster.upstreamProtocol, 'HTTP2');
   assert.equal(cluster.http2ProtocolOptions.maxConcurrentStreams, 32);
+  assert.deepEqual(cluster.upstreamProxyProtocol, {
+    version: 'V2',
+    addedTlvs: [{ type: 240, format: { formatString: '%UPSTREAM_CLUSTER%', omitEmptyValues: false } }],
+  });
   assert.equal(cluster.upstreamTls.sni, 'secure.example.test');
   assert.equal(cluster.upstreamTls.autoSniSanValidation, true);
   assert.equal(cluster.upstreamTls.verifyServerCertificate, true);

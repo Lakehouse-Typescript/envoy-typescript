@@ -120,10 +120,27 @@ function redactDataSource(value: unknown): unknown {
   return output;
 }
 
+function redactApiKeyCredentials(value: unknown): unknown[] {
+  return values(value).map((credentialValue) => {
+    const credential = object(credentialValue);
+    if (credential === undefined) return cloneValue(credentialValue);
+    const output = cloneValue(credential) as JsonObject;
+    const keyName = matchingFieldName(credential, 'key');
+    if (keyName !== undefined) output[keyName] = '[redacted]';
+    return output;
+  });
+}
+
 function redactSensitiveValues(value: unknown, parentKey = ''): unknown {
   const normalizedKey = parentKey.replace(/_/g, '').toLowerCase();
-  if (normalizedKey === 'privatekey' || normalizedKey === 'password') return redactDataSource(value);
+  if (normalizedKey === 'privatekey' || normalizedKey === 'password' || normalizedKey === 'localjwks') return redactDataSource(value);
   if (normalizedKey === 'secret') return redactDataSource(value);
+  if (normalizedKey === 'users') {
+    const source = object(value);
+    if (source !== undefined && ['filename', 'inline_bytes', 'inline_string', 'environment_variable']
+      .some((name) => matchingFieldName(source, name) !== undefined)) return redactDataSource(value);
+  }
+  if (normalizedKey === 'credentials' && Array.isArray(value)) return redactApiKeyCredentials(value);
   if (normalizedKey === 'keys' && Array.isArray(value)) return value.map(redactDataSource);
   if (normalizedKey === 'secrets') {
     const source = object(value);

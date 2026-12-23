@@ -12,6 +12,7 @@ import {
 } from './uri-template.js';
 import { envoyFieldError } from './proto-fields.js';
 import { ConfigurationError } from './error-definitions.js';
+import { parseBasicAuthUsers } from './basic-auth.js';
 
 
 export { ConfigurationError } from './error-definitions.js';
@@ -22,6 +23,20 @@ const supportedLegacyTlsCipherSuites = new Set(getCiphers().filter((cipher) => !
 export type NetworkAddress =
   | { kind: 'socket_address'; host: string; port: number; protocol?: 'UDP' }
   | { kind: 'pipe'; path: string; mode: number };
+
+export type OriginalIpDetectionExtension =
+  | {
+    kind: 'xff';
+    xffNumTrustedHops: number;
+    xffTrustedCidrs?: IpPrefix[];
+    skipXffAppend: boolean;
+  }
+  | {
+    kind: 'custom_header';
+    headerName: string;
+    allowExtensionToSetAddressAsTrusted: boolean;
+    rejectWithStatus?: number;
+  };
 
 export type EndpointHealthStatus = 'UNKNOWN' | 'HEALTHY' | 'UNHEALTHY' | 'DRAINING' | 'TIMEOUT' | 'DEGRADED';
 
@@ -54,6 +69,7 @@ export type Endpoint = NetworkAddress & {
   hostname?: string;
   hashKey?: string;
   metadata?: FilterMetadata;
+  proxyProtocolAddedTlvs?: ProxyProtocolTlv[];
   lbMetadata?: Record<string, unknown>;
   priority?: number;
   locality?: EndpointLocality;
@@ -314,11 +330,20 @@ export type HttpRateLimitHitsAddend =
   | { kind: 'number'; value: number; isNegativeHits: boolean }
   | { kind: 'format'; value: string; isNegativeHits: boolean };
 
+export type HttpRateLimitUnit = 'UNKNOWN' | 'SECOND' | 'MINUTE' | 'HOUR' | 'DAY' | 'MONTH' | 'YEAR';
+
+export type HttpRateLimitLimitOverride =
+  | { kind: 'static'; requestsPerUnit: number; unit: HttpRateLimitUnit }
+  | { kind: 'dynamic'; metadataKey: MetadataKey };
+
 export interface HttpRateLimitPolicy {
   stage: number;
   actions: HttpRateLimitAction[];
+  applyOnStreamDone?: boolean;
   disableKey?: string;
   hitsAddend?: HttpRateLimitHitsAddend;
+  limit?: HttpRateLimitLimitOverride;
+  xRateLimitOption?: 'UNSPECIFIED' | 'OFF' | 'DRAFT_VERSION_03';
 }
 
 export interface HttpLocalRateLimitDescriptor {
@@ -345,6 +370,38 @@ export interface HttpLocalRateLimitConfig {
   responseHeadersToAdd: HeaderAddition[];
   perDownstreamConnection: boolean;
   enableRetryAfterHeader: boolean;
+}
+
+export interface HttpRateLimitConfig {
+  domain: string;
+  stage: number;
+  requestType: 'INTERNAL' | 'EXTERNAL' | 'BOTH';
+  timeoutMs: number;
+  failureModeDeny: boolean;
+  failureModeDenyPercent?: RuntimeFractionConfig;
+  rateLimitedAsResourceExhausted: boolean;
+  serviceCluster: string;
+  serviceAuthority?: string;
+  serviceInitialMetadata: HeaderAddition[];
+  serviceMaxReceiveMessageBytes?: number;
+  enableXRateLimitHeaders: boolean;
+  disableXEnvoyRateLimitedHeader: boolean;
+  rateLimitedStatus: number;
+  responseHeadersToAdd: HeaderAddition[];
+  statusOnError: number;
+  statPrefix: string;
+  filterEnabled?: RuntimeFractionConfig;
+  filterEnforced?: RuntimeFractionConfig;
+  rateLimits: HttpRateLimitPolicy[];
+  metadataNamespace: string;
+  enableRetryAfterHeader: boolean;
+}
+
+export interface RateLimitPerRouteConfig {
+  disabled: boolean;
+  domain?: string;
+  vhRateLimits?: 'OVERRIDE' | 'INCLUDE' | 'IGNORE';
+  rateLimits?: HttpRateLimitPolicy[];
 }
 
 export interface LocalRateLimitPerRouteConfig {
@@ -400,6 +457,174 @@ export interface HttpHealthCheckConfig {
   clusterMinHealthyPercentages: Array<{ name: string; percentage: number }>;
   headers: HeaderMatch[];
 }
+
+export interface BasicAuthConfig {
+  users: TlsDataSource;
+  forwardUsernameHeader: string;
+  authenticationHeader: string;
+  allowMissing: boolean;
+  emitDynamicMetadata: boolean;
+  realm: string;
+  metadataNamespace: string;
+}
+
+export interface ApiKeyAuthCredential {
+  key: string;
+  client: string;
+}
+
+export interface ApiKeyAuthKeySource {
+  header: string;
+  query: string;
+  cookie: string;
+}
+
+export interface ApiKeyAuthForwarding {
+  header: string;
+  hideCredentials: boolean;
+}
+
+export interface ApiKeyAuthConfig {
+  credentials: ApiKeyAuthCredential[];
+  keySources: ApiKeyAuthKeySource[];
+  forwarding?: ApiKeyAuthForwarding;
+}
+
+export type ApiKeyAuthPerRouteConfig =
+  | { disabled: true }
+  | { disabled: false; config: ApiKeyAuthConfig & { allowedClients: string[] } };
+
+export interface ExtAuthzBufferSettings {
+  maxRequestBytes: number;
+  allowPartialMessage: boolean;
+  packAsBytes: boolean;
+}
+
+export interface ExtAuthzHeaderPolicy {
+  allowedUpstreamHeaders?: HeaderKeyMatcher[];
+  allowedUpstreamHeadersToAppend?: HeaderKeyMatcher[];
+  allowedClientHeaders?: HeaderKeyMatcher[];
+  allowedClientHeadersOnSuccess?: HeaderKeyMatcher[];
+  dynamicMetadataFromHeaders?: HeaderKeyMatcher[];
+}
+
+export type ExtAuthzServiceConfig =
+  | {
+    kind: 'http';
+    cluster: string;
+    scheme: 'http' | 'https';
+    authority: string;
+    timeoutMs: number;
+    pathPrefix: string;
+    pathOverride?: string;
+    allowedHeaders?: HeaderKeyMatcher[];
+    headersToAdd: HeaderAddition[];
+    responseHeaders: ExtAuthzHeaderPolicy;
+  }
+  | {
+    kind: 'grpc';
+    cluster: string;
+    authority?: string;
+    timeoutMs: number;
+    initialMetadata: HeaderAddition[];
+  };
+
+export interface ExtAuthzConfig {
+  service: ExtAuthzServiceConfig;
+  allowedHeaders?: HeaderKeyMatcher[];
+  disallowedHeaders: HeaderKeyMatcher[];
+  failureModeAllow: boolean;
+  failureModeAllowHeaderAdd: boolean;
+  withRequestBody?: ExtAuthzBufferSettings;
+  clearRouteCache: boolean;
+  clearRouteCacheHeaders: string[];
+  statusOnError: number;
+  statPrefix: string;
+  metadataContextNamespaces: string[];
+  routeMetadataContextNamespaces: string[];
+}
+
+export interface ExtAuthzCheckSettings {
+  contextExtensions: Record<string, string>;
+  disableRequestBodyBuffering: boolean;
+  withRequestBody?: ExtAuthzBufferSettings;
+}
+
+export type ExtAuthzPerRouteConfig =
+  | { disabled: true }
+  | { disabled: false; checkSettings?: ExtAuthzCheckSettings };
+
+export type BasicAuthPerRouteConfig =
+  | { disabled: true }
+  | { disabled: false; config: { users: TlsDataSource; realm: string } };
+
+export interface JwtProviderConfig {
+  issuer: string;
+  audiences: string[];
+  claimToHeaders: Array<{ headerName: string; claimPath: string[] }>;
+  jwtCache?: { size: number; maxTokenSize: number };
+  headerInMetadata: string;
+  subjectMatcher?: CorsOriginMatcher;
+  spaceDelimitedClaims: string[];
+  localJwks?: TlsDataSource;
+  remoteJwks?: JwtRemoteJwksConfig;
+  fromHeaders: Array<{ name: string; valuePrefix: string }>;
+  fromParams: string[];
+  fromCookies: string[];
+  forward: boolean;
+  forwardPayloadHeader: string;
+  padForwardPayloadHeader: boolean;
+  payloadInMetadata: string;
+  clockSkewSeconds: number;
+  requireExpiration: boolean;
+  maxLifetimeSeconds?: number;
+}
+
+export interface JwtRemoteJwksConfig {
+  httpUri: {
+    uri: string;
+    requestPath: string;
+    scheme: 'http' | 'https';
+    authority: string;
+    cluster: string;
+    timeoutMs: number;
+  };
+  cacheDurationMs: number;
+  asyncFetch?: {
+    fastListener: boolean;
+    failedRefetchDurationMs: number;
+  };
+  retryPolicy?: RetryPolicy;
+}
+
+export type JwtRequirement =
+  | { kind: 'none' }
+  | { kind: 'provider'; providerName: string }
+  | { kind: 'provider_and_audiences'; providerName: string; audiences: string[] }
+  | { kind: 'any'; requirements: JwtRequirement[] }
+  | { kind: 'all'; requirements: JwtRequirement[] }
+  | { kind: 'allow_missing' }
+  | { kind: 'allow_missing_or_failed' };
+
+export interface JwtRequirementRule {
+  match: HttpRouteMatch;
+  requirement?: JwtRequirement;
+  requirementName?: string;
+}
+
+export interface JwtAuthnConfig {
+  providers: Record<string, JwtProviderConfig>;
+  rules: JwtRequirementRule[];
+  requirementMap: Record<string, JwtRequirement>;
+  bypassCorsPreflight: boolean;
+  stripFailureResponse: boolean;
+  statPrefix: string;
+  metadataNamespace: string;
+}
+
+export type JwtAuthnPerRouteConfig =
+  | { disabled: true }
+  | { disabled: false; requirementName: string };
 
 export interface GenericInjectedCredentialConfig {
   secret: SdsSecretReference;
@@ -634,6 +859,7 @@ export type HttpFilterConfig =
   | { kind: 'buffer'; enabled: boolean; config: HttpBufferConfig }
   | { kind: 'body_size_limit'; enabled: boolean; config: HttpBodySizeLimitConfig }
   | { kind: 'local_rate_limit'; enabled: boolean; config: HttpLocalRateLimitConfig }
+  | { kind: 'rate_limit'; enabled: boolean; config: HttpRateLimitConfig }
   | { kind: 'grpc_web'; enabled: boolean }
   | { kind: 'grpc_http1_bridge'; enabled: boolean; config: GrpcHttp1BridgeConfig }
   | { kind: 'grpc_stats'; enabled: boolean; config: GrpcStatsConfig }
@@ -646,6 +872,11 @@ export type HttpFilterConfig =
   | { kind: 'compressor'; enabled: boolean; config: HttpCompressorConfig }
   | { kind: 'decompressor'; enabled: boolean; config: HttpDecompressorConfig }
   | { kind: 'health_check'; enabled: boolean; config: HttpHealthCheckConfig }
+  | { kind: 'basic_auth'; enabled: boolean; config: BasicAuthConfig }
+  | { kind: 'api_key_auth'; enabled: boolean; config: ApiKeyAuthConfig }
+  | { kind: 'ext_authz'; enabled: boolean; config: ExtAuthzConfig }
+  | { kind: 'jwt_authn'; enabled: boolean; config: JwtAuthnConfig }
+  | { kind: 'oauth2'; enabled: boolean; config?: OAuth2Config }
   | { kind: 'credential_injector'; enabled: boolean; config: CredentialInjectorConfig }
   | {
     kind: 'header_mutation';
@@ -703,7 +934,13 @@ export interface WeightedCluster {
   bufferPerRouteConfig?: BufferPerRouteConfig;
   bodySizeLimitPerRouteConfig?: BodySizeLimitPerRouteConfig;
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
+  rateLimitPerRouteConfig?: RateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
+  basicAuthPerRouteConfig?: BasicAuthPerRouteConfig;
+  apiKeyAuthPerRouteConfig?: ApiKeyAuthPerRouteConfig;
+  extAuthzPerRouteConfig?: ExtAuthzPerRouteConfig;
+  jwtAuthnPerRouteConfig?: JwtAuthnPerRouteConfig;
+  oauth2PerRouteConfig?: OAuth2PerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
   jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
   hostRewriteLiteral?: string;
@@ -802,6 +1039,7 @@ export interface HttpRoute {
   match: HttpRouteMatch;
   action: HttpRouteAction;
   metadata?: FilterMetadata;
+  tracing?: HttpRouteTracingConfig;
   metadataMatch?: Record<string, unknown>;
   rateLimits?: HttpRateLimitPolicy[];
   includeVhRateLimits?: boolean;
@@ -815,9 +1053,15 @@ export interface HttpRoute {
   bufferPerRouteConfig?: BufferPerRouteConfig;
   bodySizeLimitPerRouteConfig?: BodySizeLimitPerRouteConfig;
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
+  rateLimitPerRouteConfig?: RateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
   jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
+  basicAuthPerRouteConfig?: BasicAuthPerRouteConfig;
+  apiKeyAuthPerRouteConfig?: ApiKeyAuthPerRouteConfig;
+  extAuthzPerRouteConfig?: ExtAuthzPerRouteConfig;
+  jwtAuthnPerRouteConfig?: JwtAuthnPerRouteConfig;
+  oauth2PerRouteConfig?: OAuth2PerRouteConfig;
   headerMutationPerRouteConfig?: HeaderMutationPerRouteConfig;
   legacyCorsPolicy?: CorsPolicy;
   retryPolicy?: RetryPolicy;
@@ -842,9 +1086,15 @@ export interface VirtualHost {
   bufferPerRouteConfig?: BufferPerRouteConfig;
   bodySizeLimitPerRouteConfig?: BodySizeLimitPerRouteConfig;
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
+  rateLimitPerRouteConfig?: RateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
   jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
+  basicAuthPerRouteConfig?: BasicAuthPerRouteConfig;
+  apiKeyAuthPerRouteConfig?: ApiKeyAuthPerRouteConfig;
+  extAuthzPerRouteConfig?: ExtAuthzPerRouteConfig;
+  jwtAuthnPerRouteConfig?: JwtAuthnPerRouteConfig;
+  oauth2PerRouteConfig?: OAuth2PerRouteConfig;
   headerMutationPerRouteConfig?: HeaderMutationPerRouteConfig;
   legacyCorsPolicy?: CorsPolicy;
   retryPolicy?: RetryPolicy;
@@ -901,19 +1151,29 @@ export interface HttpListener {
   statPrefix: string;
   corsFilterEnabled: boolean;
   httpFilters?: HttpFilterConfig[];
+  accessLogs?: HttpAccessLog[];
+  tracing?: HttpTracingConfig;
   corsConfig?: CorsPerFilterConfig;
   csrfPerRouteConfig?: HttpCsrfPerRouteConfig;
   faultPerRouteConfig?: HttpFaultConfig;
   bufferPerRouteConfig?: BufferPerRouteConfig;
   bodySizeLimitPerRouteConfig?: BodySizeLimitPerRouteConfig;
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
+  rateLimitPerRouteConfig?: RateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
   jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
+  basicAuthPerRouteConfig?: BasicAuthPerRouteConfig;
+  apiKeyAuthPerRouteConfig?: ApiKeyAuthPerRouteConfig;
+  extAuthzPerRouteConfig?: ExtAuthzPerRouteConfig;
+  jwtAuthnPerRouteConfig?: JwtAuthnPerRouteConfig;
+  oauth2PerRouteConfig?: OAuth2PerRouteConfig;
   headerMutationPerRouteConfig?: HeaderMutationPerRouteConfig;
   useRemoteAddress: boolean;
+  representIpv4RemoteAddressAsIpv4MappedIpv6: boolean;
   skipXffAppend: boolean;
   xffNumTrustedHops: number;
+  originalIpDetectionExtensions?: OriginalIpDetectionExtension[];
   internalOnlyHeaders?: string[];
   serverName: string;
   serverHeaderTransformation: 'OVERWRITE' | 'APPEND_IF_ABSENT' | 'PASS_THROUGH';
@@ -943,6 +1203,72 @@ export interface HttpListener {
   vhdsRouteConfigurationName?: string;
   vhdsInitialFetchTimeoutMs?: number;
 }
+
+export interface HttpAccessLog {
+  path: string;
+  formatString?: string;
+  jsonFormat?: Record<string, unknown>;
+  omitEmptyValues: boolean;
+}
+
+export type UdpAccessLog = HttpAccessLog;
+
+export interface HttpTracingConfig {
+  clientSamplingFraction: number;
+  randomSamplingFraction: number;
+  overallSamplingFraction: number;
+  noContextPropagation: boolean;
+  spawnUpstreamSpan: boolean;
+  operation?: string;
+  upstreamOperation?: string;
+  customTags?: HttpTracingCustomTag[];
+  maxPathTagLength: number;
+  provider?: {
+    kind: 'opentelemetry' | 'zipkin' | 'datadog' | 'xray';
+    serviceName: string;
+    serviceCluster?: string;
+    serviceAuthority?: string;
+    servicePath?: string;
+    serviceTimeoutMs: number;
+    serviceInitialMetadata: HeaderAddition[];
+    collectorEndpointVersion?: 'HTTP_JSON' | 'HTTP_PROTO';
+    traceId128Bit?: boolean;
+    sharedSpanContext?: boolean;
+    splitSpansForRequest?: boolean;
+    traceContextOption?: 'USE_B3' | 'USE_B3_WITH_W3C_PROPAGATION';
+    timestampTraceIds?: boolean;
+    daemonEndpoint?: NetworkAddress;
+    samplingRuleManifest?: TlsDataSource;
+    segmentName?: string;
+    segmentOrigin?: string;
+    segmentAwsMetadata?: Record<string, unknown>;
+  };
+}
+
+export interface HttpRouteTracingConfig {
+  clientSamplingFraction: number;
+  randomSamplingFraction: number;
+  overallSamplingFraction: number;
+  operation?: string;
+  upstreamOperation?: string;
+  customTags?: HttpTracingCustomTag[];
+}
+
+export type HttpTracingCustomTagValueType = 'string' | 'int' | 'double' | 'bool';
+
+export type HttpTracingCustomTag =
+  | { tag: string; kind: 'literal'; value: string; valueType: HttpTracingCustomTagValueType }
+  | { tag: string; kind: 'environment'; value: string; valueType: HttpTracingCustomTagValueType }
+  | { tag: string; kind: 'request_header'; name: string; defaultValue: string; valueType: HttpTracingCustomTagValueType }
+  | {
+    tag: string;
+    kind: 'metadata';
+    metadataKind: 'request' | 'route' | 'cluster' | 'host';
+    metadataKey: MetadataKey;
+    defaultValue: string;
+    valueType: HttpTracingCustomTagValueType;
+  }
+  | { tag: string; kind: 'formatter'; template: string; valueType: HttpTracingCustomTagValueType };
 
 export type ForwardClientCertAction = {
   forwardClientCertDetails: HttpListener['forwardClientCertDetails'];
@@ -989,7 +1315,13 @@ export interface DynamicRouteConfiguration {
   bufferPerRouteConfig?: BufferPerRouteConfig;
   bodySizeLimitPerRouteConfig?: BodySizeLimitPerRouteConfig;
   localRateLimitPerRouteConfig?: LocalRateLimitPerRouteConfig;
+  rateLimitPerRouteConfig?: RateLimitPerRouteConfig;
   rbacPerRouteConfig?: HttpRbacPerRouteConfig;
+  basicAuthPerRouteConfig?: BasicAuthPerRouteConfig;
+  apiKeyAuthPerRouteConfig?: ApiKeyAuthPerRouteConfig;
+  extAuthzPerRouteConfig?: ExtAuthzPerRouteConfig;
+  jwtAuthnPerRouteConfig?: JwtAuthnPerRouteConfig;
+  oauth2PerRouteConfig?: OAuth2PerRouteConfig;
   compressorPerRouteConfig?: CompressorPerRouteConfig;
   jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
   headerMutationPerRouteConfig?: HeaderMutationPerRouteConfig;
@@ -1049,9 +1381,38 @@ export interface TcpListener {
   cluster: string;
   metadataMatch?: Record<string, unknown>;
   hashPolicy?: TcpProxyHashPolicy;
+  proxyProtocolTlvs?: ProxyProtocolTlvConfig[];
+  proxyProtocolTlvMergePolicy?: TcpProxyTlvMergePolicy;
 }
 
+export type TcpProxyTlvMergePolicy =
+  | 'ADD_IF_ABSENT'
+  | 'OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD'
+  | 'APPEND_IF_EXISTS_OR_ADD';
+
 export type UdpProxyHashPolicy = { kind: 'source_ip' } | { kind: 'key'; key: string };
+
+export interface UdpSessionFilterConfig {
+  kind: 'http_capsule';
+}
+
+export interface UdpTunnelingConfig {
+  proxyHost: string;
+  proxyPort?: number;
+  targetHost: string;
+  defaultTargetPort: number;
+  usePost: boolean;
+  postPath: string;
+  maxConnectAttempts: number;
+  retryBaseIntervalMs?: number;
+  retryMaxIntervalMs?: number;
+  bufferEnabled: boolean;
+  maxBufferedDatagrams: number;
+  maxBufferedBytes: number;
+  propagateResponseHeaders: boolean;
+  propagateResponseTrailers: boolean;
+  headersToAdd: HeaderAddition[];
+}
 
 export type UdpMatcherInput =
   | 'source_ip'
@@ -1115,8 +1476,14 @@ export interface UdpProxyConfig {
   cluster?: string;
   matcher?: UdpMatcher;
   idleTimeoutMs: number;
+  useOriginalSrcIp: boolean;
   usePerPacketLoadBalancing: boolean;
   upstreamMaxRxDatagramSize: number;
+  accessLogs?: UdpAccessLog[];
+  accessLogFlushIntervalMs?: number;
+  flushAccessLogOnTunnelConnected: boolean;
+  sessionFilters: UdpSessionFilterConfig[];
+  tunnelingConfig?: UdpTunnelingConfig;
   hashPolicy?: UdpProxyHashPolicy;
 }
 
@@ -1179,6 +1546,86 @@ export interface SdsSecretReference {
   source: 'static' | 'ads';
   initialFetchTimeoutMs: number;
 }
+
+export type OAuth2AuthType = 'URL_ENCODED_BODY' | 'BASIC_AUTH' | 'TLS_CLIENT_AUTH' | 'PRIVATE_KEY_JWT';
+
+export interface OAuth2TokenEndpoint {
+  uri: string;
+  cluster: string;
+  scheme: 'http' | 'https';
+  authority: string;
+  timeoutMs: number;
+}
+
+export interface OAuth2CookieConfig {
+  sameSite: 'DISABLED' | 'STRICT' | 'LAX' | 'NONE';
+  path: string;
+  partitioned: boolean;
+}
+
+export interface OAuth2CookieNames {
+  bearerToken: string;
+  oauthHmac: string;
+  oauthExpires: string;
+  idToken: string;
+  refreshToken: string;
+  oauthNonce: string;
+  codeVerifier: string;
+}
+
+export interface OAuth2PrivateKeyJwtConfig {
+  signingAlgorithm: 'RS256' | 'RS384' | 'RS512' | 'ES256' | 'ES384' | 'ES512';
+  assertionLifetimeMs: number;
+  assertionAudience?: string;
+}
+
+export interface OAuth2TokenCookieChunking {
+  maxCookieSize: number;
+  maxChunks: number;
+}
+
+export interface OAuth2Config {
+  tokenEndpoint: OAuth2TokenEndpoint;
+  retryPolicy?: RetryPolicy;
+  authorizationEndpoint: string;
+  endSessionEndpoint?: string;
+  postLogoutRedirectUri?: { kind: 'disabled' } | { kind: 'uri'; value: string };
+  clientId: string;
+  tokenSecret?: SdsSecretReference;
+  hmacSecret: SdsSecretReference;
+  cookieNames: OAuth2CookieNames;
+  cookieDomain: string;
+  redirectUri: string;
+  redirectPathMatcher: CorsOriginMatcher;
+  signoutPath: CorsOriginMatcher;
+  forwardBearerToken: boolean;
+  forwardIdTokenHeader?: string;
+  preserveAuthorizationHeader: boolean;
+  passThroughMatchers: HeaderMatch[];
+  authScopes: string[];
+  resources: string[];
+  authType: OAuth2AuthType;
+  useRefreshToken: boolean;
+  defaultExpiresInMs: number;
+  denyRedirectMatchers: HeaderMatch[];
+  defaultRefreshTokenExpiresInMs: number;
+  disableIdTokenSetCookie: boolean;
+  disableAccessTokenSetCookie: boolean;
+  disableRefreshTokenSetCookie: boolean;
+  cookieConfigs: Partial<Record<'bearerToken' | 'oauthHmac' | 'oauthExpires' | 'idToken' | 'refreshToken' | 'oauthNonce' | 'codeVerifier', OAuth2CookieConfig>>;
+  statPrefix: string;
+  csrfTokenExpiresInMs: number;
+  codeVerifierTokenExpiresInMs: number;
+  disableTokenEncryption: boolean;
+  allowFailedMatchers: HeaderMatch[];
+  originalRequestUri?: string;
+  allowedRedirectDomains: string[];
+  useAccessTokenExpiryForIdTokenCookie: boolean;
+  privateKeyJwtConfig: OAuth2PrivateKeyJwtConfig;
+  tokenCookieChunking?: OAuth2TokenCookieChunking;
+}
+
+export type OAuth2PerRouteConfig = { disabled: true } | { disabled: false; config: OAuth2Config };
 
 export type EnvoySecretConfig =
   | {
@@ -1258,6 +1705,39 @@ export interface UpstreamTlsConfig {
   maxVersion: TlsProtocolVersion;
 }
 
+export interface ProxyProtocolTlv {
+  type: number;
+  value: Buffer;
+}
+
+export interface ProxyProtocolTlvFormatConfig {
+  formatString?: string;
+  jsonFormat?: Record<string, unknown>;
+  omitEmptyValues: boolean;
+}
+
+export type ProxyProtocolTlvConfig = ProxyProtocolTlv | {
+  type: number;
+  format: ProxyProtocolTlvFormatConfig;
+};
+
+export interface ProxyProtocolPassThroughTlvs {
+  matchType: 'INCLUDE_ALL' | 'INCLUDE';
+  tlvTypes: number[];
+}
+
+export interface ProxyProtocolListenerFilterConfig {
+  allowRequestsWithoutProxyProtocol: boolean;
+  disallowedVersions: Array<'V1' | 'V2'>;
+  passThroughTlvs?: ProxyProtocolPassThroughTlvs;
+}
+
+export interface UpstreamProxyProtocolConfig {
+  version: 'V1' | 'V2';
+  addedTlvs?: ProxyProtocolTlvConfig[];
+  passThroughTlvs?: ProxyProtocolPassThroughTlvs;
+}
+
 interface ParsedTlsValidationContext {
   trustedCa?: TlsDataSource;
   validationSecret?: SdsSecretReference;
@@ -1276,6 +1756,7 @@ export type ProxyListener = (HttpListener | TcpListener | UdpListener) & {
   defaultFilterChain?: ProxyFilterChain;
   filterChainMatch?: ListenerFilterChainMatch;
   tlsInspector?: TlsInspectorConfig;
+  proxyProtocol?: ProxyProtocolListenerFilterConfig;
   listenerFilters?: ListenerFilterSettings;
 };
 
@@ -1298,6 +1779,7 @@ export interface Cluster {
   http2ProtocolOptions: Http2ProtocolOptions;
   maxRequestsPerConnection?: number;
   upstreamTls?: UpstreamTlsConfig;
+  upstreamProxyProtocol?: UpstreamProxyProtocolConfig;
   healthChecks: ActiveHealthCheck[];
   outlierDetection?: OutlierDetectionConfig;
   circuitBreakerMaxConnections: { DEFAULT: number; HIGH: number };
@@ -2939,6 +3421,20 @@ function parseHttpLocalRateLimitStatus(value: unknown, path: string): number {
   return code < 400 ? 429 : code;
 }
 
+function parseHttpResponseStatusCode(value: unknown, path: string, defaultCode: number): number {
+  if (value === undefined) return defaultCode;
+  const status = object(value, path);
+  validateProtoFields(status, path, 'httpStatus');
+  const codeValue = field(status, 'code') ?? 0;
+  const code = typeof codeValue === 'string'
+    ? httpStatusNames[codeValue]
+    : integer(codeValue, `${path}.code`, 0, 599);
+  if (code === undefined || !httpStatusCodes.has(code)) {
+    throw new ConfigurationError(`${path}.code must be a defined Envoy HTTP status code`);
+  }
+  return code;
+}
+
 function parseHttpTokenBucket(value: unknown, path: string): HttpTokenBucketConfig {
   const bucket = object(value, path);
   validateProtoFields(bucket, path, 'tokenBucket');
@@ -3166,28 +3662,99 @@ function parseHttpRateLimitHitsAddend(value: unknown, path: string): HttpRateLim
   return { kind: 'format', value: format, isNegativeHits };
 }
 
-function parseHttpRateLimitPolicies(value: unknown, path: string, perFilter = false): HttpRateLimitPolicy[] {
+function parseHttpRateLimitUnit(value: unknown, path: string): HttpRateLimitUnit {
+  const units: HttpRateLimitUnit[] = ['UNKNOWN', 'SECOND', 'MINUTE', 'HOUR', 'DAY', 'MONTH', 'YEAR'];
+  const unit = typeof value === 'number'
+    ? units[integer(value, path, 0, units.length - 1)]
+    : stringValue(value, path) as HttpRateLimitUnit;
+  if (!units.includes(unit)) {
+    throw new ConfigurationError(`${path} must be UNKNOWN, SECOND, MINUTE, HOUR, DAY, MONTH, or YEAR`);
+  }
+  return unit;
+}
+
+function parseHttpRateLimitLimitOverride(value: unknown, path: string): HttpRateLimitLimitOverride {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'rateLimitOverride');
+  const selected = oneof(config, path, ['dynamic_metadata', 'rate_limit']);
+  if (selected === 'dynamic_metadata') {
+    const dynamicMetadata = object(field(config, selected), `${path}.dynamic_metadata`);
+    validateProtoFields(dynamicMetadata, `${path}.dynamic_metadata`, 'rateLimitOverrideDynamicMetadata');
+    return {
+      kind: 'dynamic',
+      metadataKey: parseMetadataKey(
+        field(dynamicMetadata, 'metadata_key'),
+        `${path}.dynamic_metadata.metadata_key`,
+      ),
+    };
+  }
+  if (selected === 'rate_limit') {
+    const rateLimit = object(field(config, selected), `${path}.rate_limit`);
+    validateProtoFields(rateLimit, `${path}.rate_limit`, 'rateLimitStaticOverride');
+    return {
+      kind: 'static',
+      requestsPerUnit: integer(
+        field(rateLimit, 'requests_per_unit') ?? 0,
+        `${path}.rate_limit.requests_per_unit`,
+        0,
+        0xffff_ffff,
+      ),
+      unit: parseHttpRateLimitUnit(
+        field(rateLimit, 'unit') ?? 'UNKNOWN',
+        `${path}.rate_limit.unit`,
+      ),
+    };
+  }
+  throw new ConfigurationError(`${path} must specify dynamic_metadata or rate_limit`);
+}
+
+function parseHttpRateLimitPolicies(
+  value: unknown,
+  path: string,
+  perFilter = false,
+  allowStreamDone = false,
+  filterPolicyScope = 'filter-level',
+): HttpRateLimitPolicy[] {
   if (value === undefined) return [];
   return array(value, path).map((entry, index) => {
     const itemPath = `${path}[${index}]`;
     const policy = object(entry, itemPath);
     validateProtoFields(policy, itemPath, 'rateLimit');
-    rejectPresentFields(policy, itemPath, ['apply_on_stream_done', 'limit', 'x_ratelimit_option'], 'local rate-limit descriptor generation');
     const hitsAddendValue = field(policy, 'hits_addend');
     if (hitsAddendValue !== undefined && !perFilter) {
-      throw new ConfigurationError(`${itemPath}.hits_addend is only supported in filter-level rate_limits`);
+      throw new ConfigurationError(`${itemPath}.hits_addend is only supported in filter-specific rate_limits`);
     }
     const hitsAddend = hitsAddendValue === undefined
       ? undefined
       : parseHttpRateLimitHitsAddend(hitsAddendValue, `${itemPath}.hits_addend`);
+    const limitValue = field(policy, 'limit');
+    const limit = limitValue === undefined
+      ? undefined
+      : parseHttpRateLimitLimitOverride(limitValue, `${itemPath}.limit`);
+    const xRateLimitOptionValue = field(policy, 'x_ratelimit_option');
+    const xRateLimitOptionNames = ['UNSPECIFIED', 'OFF', 'DRAFT_VERSION_03'] as const;
+    const xRateLimitOption = xRateLimitOptionValue === undefined
+      ? undefined
+      : typeof xRateLimitOptionValue === 'number'
+        ? xRateLimitOptionNames[integer(xRateLimitOptionValue, `${itemPath}.x_ratelimit_option`, 0, 2)]
+        : stringValue(xRateLimitOptionValue, `${itemPath}.x_ratelimit_option`) as typeof xRateLimitOptionNames[number];
+    if (xRateLimitOption !== undefined && !xRateLimitOptionNames.includes(xRateLimitOption)) {
+      throw new ConfigurationError(`${itemPath}.x_ratelimit_option must be UNSPECIFIED, OFF, or DRAFT_VERSION_03`);
+    }
+    const applyOnStreamDone = booleanValue(field(policy, 'apply_on_stream_done'), `${itemPath}.apply_on_stream_done`, false);
+    if (applyOnStreamDone && !allowStreamDone) {
+      throw new ConfigurationError(`${itemPath}.apply_on_stream_done requires an HTTP rate-limit filter`);
+    }
     const stageValue = field(policy, 'stage');
     if (perFilter && stageValue !== undefined) {
-      throw new ConfigurationError(`${itemPath}.stage is not supported in filter-level rate_limits`);
+      throw new ConfigurationError(`${itemPath}.stage is not supported in ${filterPolicyScope} rate_limits`);
     }
     const stage = stageValue === undefined ? 0 : parseUInt32Wrapper(stageValue, `${itemPath}.stage`);
     if (stage > 10) throw new ConfigurationError(`${itemPath}.stage must be between 0 and 10`);
     const disableKey = optionalString(field(policy, 'disable_key'), `${itemPath}.disable_key`, '');
-    if (perFilter && disableKey.length > 0) throw new ConfigurationError(`${itemPath}.disable_key is not supported in filter-level rate_limits`);
+    if (perFilter && disableKey.length > 0) {
+      throw new ConfigurationError(`${itemPath}.disable_key is not supported in ${filterPolicyScope} rate_limits`);
+    }
     const actions = array(field(policy, 'actions'), `${itemPath}.actions`).map((action, actionIndex) =>
       parseHttpRateLimitAction(action, `${itemPath}.actions[${actionIndex}]`),
     );
@@ -3195,8 +3762,11 @@ function parseHttpRateLimitPolicies(value: unknown, path: string, perFilter = fa
     return {
       stage,
       actions,
+      ...(applyOnStreamDone ? { applyOnStreamDone: true } : {}),
       ...(disableKey.length === 0 ? {} : { disableKey }),
       ...(hitsAddend === undefined ? {} : { hitsAddend }),
+      ...(limit === undefined ? {} : { limit }),
+      ...(xRateLimitOption === undefined ? {} : { xRateLimitOption }),
     };
   });
 }
@@ -3333,6 +3903,133 @@ function parseHttpLocalRateLimitConfig(value: unknown, path: string, perRoute = 
     requestHeadersToAddWhenNotEnforced: requestHeaders,
     responseHeadersToAdd: responseHeaders,
     perDownstreamConnection,
+    enableRetryAfterHeader: booleanValue(field(config, 'enable_retry_after_header'), `${path}.enable_retry_after_header`, false),
+  };
+}
+
+function parseRateLimitServiceConfig(value: unknown, path: string): Pick<
+  HttpRateLimitConfig,
+  'serviceCluster' | 'serviceAuthority' | 'serviceInitialMetadata' | 'serviceMaxReceiveMessageBytes'
+> {
+  const serviceConfig = object(value, path);
+  validateProtoFields(serviceConfig, path, 'rateLimitServiceConfig');
+  const versionValue = field(serviceConfig, 'transport_api_version') ?? 'AUTO';
+  const version = typeof versionValue === 'number'
+    ? ({ 0: 'AUTO', 1: 'V2', 2: 'V3' } as const)[integer(versionValue, `${path}.transport_api_version`, 0, 2)]
+    : stringValue(versionValue, `${path}.transport_api_version`);
+  if (version !== 'AUTO' && version !== 'V3') {
+    throw new ConfigurationError(`${path}.transport_api_version must be AUTO or V3`);
+  }
+  const grpcPath = `${path}.grpc_service`;
+  const grpcService = object(field(serviceConfig, 'grpc_service'), grpcPath);
+  validateProtoFields(grpcService, grpcPath, 'grpcService');
+  if (oneof(grpcService, grpcPath, ['envoy_grpc', 'google_grpc']) !== 'envoy_grpc') {
+    throw new ConfigurationError(`${grpcPath}.google_grpc requires Google gRPC service transport`);
+  }
+  if (field(grpcService, 'retry_policy') !== undefined) {
+    throw new ConfigurationError(`${grpcPath}.retry_policy requires gRPC call retry support`);
+  }
+  const envoyGrpcPath = `${grpcPath}.envoy_grpc`;
+  const envoyGrpc = object(field(grpcService, 'envoy_grpc'), envoyGrpcPath);
+  validateProtoFields(envoyGrpc, envoyGrpcPath, 'envoyGrpc');
+  if (field(envoyGrpc, 'retry_policy') !== undefined) {
+    throw new ConfigurationError(`${envoyGrpcPath}.retry_policy is only supported for long-lived xDS gRPC streams`);
+  }
+  const serviceCluster = requiredString(field(envoyGrpc, 'cluster_name'), `${envoyGrpcPath}.cluster_name`);
+  if (serviceCluster.length === 0) throw new ConfigurationError(`${envoyGrpcPath}.cluster_name must be non-empty`);
+  const authorityValue = field(envoyGrpc, 'authority');
+  const timeoutValue = field(grpcService, 'timeout');
+  if (timeoutValue !== undefined) parseDuration(timeoutValue, `${grpcPath}.timeout`, 0);
+  const maxReceiveValue = field(envoyGrpc, 'max_receive_message_length');
+  return {
+    serviceCluster,
+    ...(authorityValue === undefined ? {} : { serviceAuthority: stringValue(authorityValue, `${envoyGrpcPath}.authority`) }),
+    serviceInitialMetadata: parseExtAuthzHeaderValues(
+      field(grpcService, 'initial_metadata'),
+      `${grpcPath}.initial_metadata`,
+    ).map((header) => ({ ...header, appendAction: 'APPEND_IF_EXISTS_OR_ADD' })),
+    ...(maxReceiveValue === undefined
+      ? {}
+      : { serviceMaxReceiveMessageBytes: parseUInt32Wrapper(maxReceiveValue, `${envoyGrpcPath}.max_receive_message_length`) }),
+  };
+}
+
+function parseHttpRateLimitConfig(value: unknown, path: string): HttpRateLimitConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'rateLimitFilter');
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.http.ratelimit.v3.RateLimit') {
+    throw new ConfigurationError(`${path} must identify envoy.extensions.filters.http.ratelimit.v3.RateLimit`);
+  }
+  const domain = requiredString(field(config, 'domain'), `${path}.domain`);
+  if (domain.length === 0) throw new ConfigurationError(`${path}.domain must be non-empty`);
+  const stage = integer(field(config, 'stage') ?? 0, `${path}.stage`, 0, 10);
+  const requestTypeValue = stringValue(field(config, 'request_type') ?? 'both', `${path}.request_type`).toLowerCase();
+  if (requestTypeValue !== '' && requestTypeValue !== 'internal' && requestTypeValue !== 'external' && requestTypeValue !== 'both') {
+    throw new ConfigurationError(`${path}.request_type must be internal, external, or both`);
+  }
+  const servicePath = `${path}.rate_limit_service`;
+  const service = parseRateLimitServiceConfig(field(config, 'rate_limit_service'), servicePath);
+  const timeoutMs = parseDuration(
+    field(config, 'timeout'),
+    `${path}.timeout`,
+    20,
+  );
+  const xRateLimitValue = field(config, 'enable_x_ratelimit_headers') ?? 'OFF';
+  const xRateLimitNames = ['OFF', 'DRAFT_VERSION_03'];
+  const xRateLimitIndex = typeof xRateLimitValue === 'number'
+    ? integer(xRateLimitValue, `${path}.enable_x_ratelimit_headers`, 0, 1)
+    : xRateLimitNames.indexOf(stringValue(xRateLimitValue, `${path}.enable_x_ratelimit_headers`));
+  if (xRateLimitIndex < 0 || xRateLimitIndex > 1) {
+    throw new ConfigurationError(`${path}.enable_x_ratelimit_headers must be OFF or DRAFT_VERSION_03`);
+  }
+  const rateLimits = parseHttpRateLimitPolicies(field(config, 'rate_limits'), `${path}.rate_limits`, true, true);
+  for (let index = 0; index < rateLimits.length; index += 1) {
+    const policy = rateLimits[index]!;
+    if (policy.actions.some((action) => action.kind === 'dynamic_metadata')) {
+      throw new ConfigurationError(`${path}.rate_limits[${index}] does not support the dynamic_metadata action`);
+    }
+  }
+  const responseHeadersToAdd = parseHeaderAdditions(field(config, 'response_headers_to_add'), `${path}.response_headers_to_add`, true);
+  if (responseHeadersToAdd.length > 10) throw new ConfigurationError(`${path}.response_headers_to_add may contain at most 10 headers`);
+  const statusOnError = parseHttpResponseStatusCode(field(config, 'status_on_error'), `${path}.status_on_error`, 500);
+  const metadataNamespaceValue = stringValue(
+    field(config, 'metadata_namespace') ?? 'envoy.filters.http.ratelimit',
+    `${path}.metadata_namespace`,
+  );
+  return {
+    domain,
+    stage,
+    requestType: requestTypeValue === 'internal' ? 'INTERNAL' : requestTypeValue === 'external' ? 'EXTERNAL' : 'BOTH',
+    timeoutMs,
+    failureModeDeny: booleanValue(field(config, 'failure_mode_deny'), `${path}.failure_mode_deny`, false),
+    ...(field(config, 'failure_mode_deny_percent') === undefined
+      ? {}
+      : { failureModeDenyPercent: parseRuntimeFraction(field(config, 'failure_mode_deny_percent'), `${path}.failure_mode_deny_percent`) }),
+    rateLimitedAsResourceExhausted: booleanValue(
+      field(config, 'rate_limited_as_resource_exhausted'),
+      `${path}.rate_limited_as_resource_exhausted`,
+      false,
+    ),
+    ...service,
+    enableXRateLimitHeaders: xRateLimitIndex === 1,
+    disableXEnvoyRateLimitedHeader: booleanValue(
+      field(config, 'disable_x_envoy_ratelimited_header'),
+      `${path}.disable_x_envoy_ratelimited_header`,
+      false,
+    ),
+    rateLimitedStatus: parseHttpLocalRateLimitStatus(field(config, 'rate_limited_status'), `${path}.rate_limited_status`),
+    responseHeadersToAdd,
+    statusOnError,
+    statPrefix: stringValue(field(config, 'stat_prefix') ?? '', `${path}.stat_prefix`),
+    ...(field(config, 'filter_enabled') === undefined
+      ? {}
+      : { filterEnabled: parseRuntimeFraction(field(config, 'filter_enabled'), `${path}.filter_enabled`) }),
+    ...(field(config, 'filter_enforced') === undefined
+      ? {}
+      : { filterEnforced: parseRuntimeFraction(field(config, 'filter_enforced'), `${path}.filter_enforced`) }),
+    rateLimits,
+    metadataNamespace: metadataNamespaceValue === '' ? 'envoy.filters.http.ratelimit' : metadataNamespaceValue,
     enableRetryAfterHeader: booleanValue(field(config, 'enable_retry_after_header'), `${path}.enable_retry_after_header`, false),
   };
 }
@@ -3677,6 +4374,865 @@ function parseJsonToMetadataPerRouteConfig(value: unknown, path: string): JsonTo
   return { disabled: false, config: parseJsonToMetadataConfig(config, configPath) };
 }
 
+function parseBasicAuthDataSource(value: unknown, path: string): TlsDataSource {
+  const source = object(value, path);
+  validateProtoFields(source, path, 'dataSource');
+  rejectPresentFields(source, path, ['watched_directory'], 'file-watch support');
+  const selected = oneof(source, path, ['filename', 'inline_bytes', 'inline_string', 'environment_variable']);
+  if (selected === 'environment_variable') {
+    const name = requiredString(field(source, selected), `${path}.environment_variable`);
+    if (name.length === 0) throw new ConfigurationError(`${path}.environment_variable must be non-empty`);
+    return { kind: 'environment_variable', name };
+  }
+  if (selected === 'filename') {
+    const filePath = requiredString(field(source, selected), `${path}.filename`);
+    if (filePath.length === 0) throw new ConfigurationError(`${path}.filename must be non-empty`);
+    return { kind: 'filename', path: filePath };
+  }
+  const contents = selected === 'inline_bytes'
+    ? decodeBase64(field(source, selected), `${path}.inline_bytes`)
+    : Buffer.from(stringValue(field(source, selected), `${path}.inline_string`), 'utf8');
+  try {
+    parseBasicAuthUsers(contents);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new ConfigurationError(`${path} is invalid: ${detail}`);
+  }
+  return { kind: 'inline', value: contents };
+}
+
+function parseBasicAuthHeaderName(value: unknown, path: string): string {
+  if (value === undefined) return '';
+  const name = stringValue(value, path).toLowerCase();
+  if (name !== '' && !/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name)) {
+    throw new ConfigurationError(`${path} must be an HTTP header name`);
+  }
+  return name;
+}
+
+function parseBasicAuthConfig(value: unknown, path: string, metadataNamespace: string): BasicAuthConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'basicAuthFilterConfig');
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string'
+    || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.http.basic_auth.v3.BasicAuth') {
+    throw new ConfigurationError(`${path} must identify envoy.extensions.filters.http.basic_auth.v3.BasicAuth`);
+  }
+  const usersValue = field(config, 'users');
+  if (usersValue === undefined) throw new ConfigurationError(`${path}.users is required`);
+  const realm = stringValue(field(config, 'realm') ?? '', `${path}.realm`);
+  if (/[\x00-\x1f\x7f]/.test(realm)) {
+    throw new ConfigurationError(`${path}.realm must not contain control characters`);
+  }
+  return {
+    users: parseBasicAuthDataSource(usersValue, `${path}.users`),
+    forwardUsernameHeader: parseBasicAuthHeaderName(field(config, 'forward_username_header'), `${path}.forward_username_header`),
+    authenticationHeader: parseBasicAuthHeaderName(field(config, 'authentication_header'), `${path}.authentication_header`),
+    allowMissing: booleanValue(field(config, 'allow_missing'), `${path}.allow_missing`, false),
+    emitDynamicMetadata: booleanValue(field(config, 'emit_dynamic_metadata'), `${path}.emit_dynamic_metadata`, false),
+    realm,
+    metadataNamespace,
+  };
+}
+
+function parseBasicAuthPerRouteMessage(value: unknown, path: string): { users: TlsDataSource; realm: string } {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'basicAuthPerRoute');
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string'
+    || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute') {
+    throw new ConfigurationError(`${path} must identify envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute`);
+  }
+  const usersValue = field(config, 'users');
+  if (usersValue === undefined) throw new ConfigurationError(`${path}.users is required`);
+  const realm = stringValue(field(config, 'realm') ?? '', `${path}.realm`);
+  if (/[\x00-\x1f\x7f]/.test(realm)) {
+    throw new ConfigurationError(`${path}.realm must not contain control characters`);
+  }
+  return { users: parseBasicAuthDataSource(usersValue, `${path}.users`), realm };
+}
+
+function parseBasicAuthPerRouteConfig(value: unknown, path: string): BasicAuthPerRouteConfig | undefined {
+  if (value === undefined) return undefined;
+  const configs = object(value, path);
+  const entries = Object.entries(configs);
+  const unsupported = entries.find(([name]) => !supportedHttpPerFilterConfigNames.has(name));
+  if (unsupported !== undefined) {
+    throw new ConfigurationError(`${path}.${unsupported[0]} requires its HTTP filter behavior`);
+  }
+  const entry = entries.find(([name]) => name === 'envoy.filters.http.basic_auth');
+  if (entry === undefined) return undefined;
+  const configPath = `${path}.${entry[0]}`;
+  const config = object(entry[1], configPath);
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string') {
+    throw new ConfigurationError(`${configPath} must identify a Basic Auth per-route configuration`);
+  }
+  if (typeUrl.split('/').at(-1) === 'envoy.config.route.v3.FilterConfig') {
+    validateProtoFields(config, configPath, 'filterConfig');
+    const disabled = booleanValue(field(config, 'disabled'), `${configPath}.disabled`, false);
+    booleanValue(field(config, 'is_optional'), `${configPath}.is_optional`, false);
+    if (disabled) return { disabled: true };
+    const nested = field(config, 'config');
+    if (nested === undefined) throw new ConfigurationError(`${configPath}.config is required when the filter is enabled`);
+    return { disabled: false, config: parseBasicAuthPerRouteMessage(nested, `${configPath}.config`) };
+  }
+  return { disabled: false, config: parseBasicAuthPerRouteMessage(config, configPath) };
+}
+
+function parseApiKeyAuthHeaderName(value: unknown, path: string, lowercase: boolean): string {
+  const name = value === undefined ? '' : stringValue(value, path);
+  if (Buffer.byteLength(name, 'utf8') > 1024) {
+    throw new ConfigurationError(`${path} must be no longer than 1024 bytes`);
+  }
+  if (name !== '' && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) {
+    throw new ConfigurationError(`${path} must be an HTTP header name`);
+  }
+  return lowercase ? name.toLowerCase() : name;
+}
+
+function parseApiKeyAuthString(value: string, path: string): string {
+  try {
+    encodeURIComponent(value);
+  } catch {
+    throw new ConfigurationError(`${path} must be valid UTF-8`);
+  }
+  return value;
+}
+
+function parseApiKeyAuthForwarding(value: unknown, path: string): ApiKeyAuthForwarding {
+  const forwarding = object(value, path);
+  validateProtoFields(forwarding, path, 'apiKeyAuthForwarding');
+  return {
+    header: parseApiKeyAuthHeaderName(field(forwarding, 'header'), `${path}.header`, true),
+    hideCredentials: booleanValue(field(forwarding, 'hide_credentials'), `${path}.hide_credentials`, false),
+  };
+}
+
+function parseApiKeyAuthConfigMessage(
+  value: unknown,
+  path: string,
+  typeName: 'ApiKeyAuth' | 'ApiKeyAuthPerRoute',
+): ApiKeyAuthConfig {
+  const config = object(value, path);
+  const schema = typeName === 'ApiKeyAuth' ? 'apiKeyAuthFilterConfig' : 'apiKeyAuthPerRoute';
+  validateProtoFields(config, path, schema);
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  const fullTypeName = `envoy.extensions.filters.http.api_key_auth.v3.${typeName}`;
+  if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== fullTypeName) {
+    throw new ConfigurationError(`${path} must identify ${fullTypeName}`);
+  }
+
+  const credentials = array(field(config, 'credentials') ?? [], `${path}.credentials`).map((entry, index) => {
+    const credentialPath = `${path}.credentials[${index}]`;
+    const credential = object(entry, credentialPath);
+    validateProtoFields(credential, credentialPath, 'apiKeyAuthCredential');
+    return {
+      key: parseApiKeyAuthString(requiredString(field(credential, 'key'), `${credentialPath}.key`), `${credentialPath}.key`),
+      client: parseApiKeyAuthString(requiredString(field(credential, 'client'), `${credentialPath}.client`), `${credentialPath}.client`),
+    };
+  });
+  const credentialKeys = new Set<string>();
+  for (const credential of credentials) {
+    if (credentialKeys.has(credential.key)) {
+      throw new ConfigurationError(`${path}.credentials must use unique keys`);
+    }
+    credentialKeys.add(credential.key);
+  }
+
+  const keySources = array(field(config, 'key_sources') ?? [], `${path}.key_sources`).map((entry, index) => {
+    const sourcePath = `${path}.key_sources[${index}]`;
+    const source = object(entry, sourcePath);
+    validateProtoFields(source, sourcePath, 'apiKeyAuthKeySource');
+    const header = parseApiKeyAuthHeaderName(field(source, 'header'), `${sourcePath}.header`, true);
+    const queryValue = field(source, 'query');
+    const query = queryValue === undefined
+      ? ''
+      : parseApiKeyAuthString(stringValue(queryValue, `${sourcePath}.query`), `${sourcePath}.query`);
+    if (Buffer.byteLength(query, 'utf8') > 1024) {
+      throw new ConfigurationError(`${sourcePath}.query must be no longer than 1024 bytes`);
+    }
+    const cookie = parseApiKeyAuthHeaderName(field(source, 'cookie'), `${sourcePath}.cookie`, false);
+    if (header === '' && query === '' && cookie === '') {
+      throw new ConfigurationError(`${sourcePath} must configure a header, query, or cookie key source`);
+    }
+    return { header, query, cookie };
+  });
+
+  const forwardingValue = field(config, 'forwarding') ?? undefined;
+  return {
+    credentials,
+    keySources,
+    ...(forwardingValue === undefined
+      ? {}
+      : { forwarding: parseApiKeyAuthForwarding(forwardingValue, `${path}.forwarding`) }),
+  };
+}
+
+function parseApiKeyAuthConfig(value: unknown, path: string): ApiKeyAuthConfig {
+  return parseApiKeyAuthConfigMessage(value, path, 'ApiKeyAuth');
+}
+
+function parseApiKeyAuthPerRouteMessage(
+  value: unknown,
+  path: string,
+): ApiKeyAuthPerRouteConfig & { disabled: false } {
+  const config = parseApiKeyAuthConfigMessage(value, path, 'ApiKeyAuthPerRoute');
+  const raw = object(value, path);
+  const allowedClients = array(field(raw, 'allowed_clients') ?? [], `${path}.allowed_clients`).map((client, index) =>
+    parseApiKeyAuthString(stringValue(client, `${path}.allowed_clients[${index}]`), `${path}.allowed_clients[${index}]`));
+  return { disabled: false, config: { ...config, allowedClients } };
+}
+
+function parseApiKeyAuthPerRouteConfig(value: unknown, path: string): ApiKeyAuthPerRouteConfig | undefined {
+  if (value === undefined) return undefined;
+  const configs = object(value, path);
+  const entries = Object.entries(configs);
+  const unsupported = entries.find(([name]) => !supportedHttpPerFilterConfigNames.has(name));
+  if (unsupported !== undefined) {
+    throw new ConfigurationError(`${path}.${unsupported[0]} requires its HTTP filter behavior`);
+  }
+  const entry = entries.find(([name]) => name === 'envoy.filters.http.api_key_auth');
+  if (entry === undefined) return undefined;
+  const configPath = `${path}.${entry[0]}`;
+  const config = object(entry[1], configPath);
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string') {
+    throw new ConfigurationError(`${configPath} must identify an API Key Auth per-route configuration`);
+  }
+  if (typeUrl.split('/').at(-1) === 'envoy.config.route.v3.FilterConfig') {
+    validateProtoFields(config, configPath, 'filterConfig');
+    const disabled = booleanValue(field(config, 'disabled'), `${configPath}.disabled`, false);
+    booleanValue(field(config, 'is_optional'), `${configPath}.is_optional`, false);
+    if (disabled) return { disabled: true };
+    const nested = field(config, 'config');
+    if (nested === undefined) throw new ConfigurationError(`${configPath}.config is required when the filter is enabled`);
+    return parseApiKeyAuthPerRouteMessage(nested, `${configPath}.config`);
+  }
+  return parseApiKeyAuthPerRouteMessage(config, configPath);
+}
+
+function parseExtAuthzBufferSettings(value: unknown, path: string): ExtAuthzBufferSettings {
+  const settings = object(value, path);
+  validateProtoFields(settings, path, 'extAuthzBufferSettings');
+  return {
+    maxRequestBytes: integer(field(settings, 'max_request_bytes'), `${path}.max_request_bytes`, 1, 4_294_967_295),
+    allowPartialMessage: booleanValue(field(settings, 'allow_partial_message'), `${path}.allow_partial_message`, false),
+    packAsBytes: booleanValue(field(settings, 'pack_as_bytes'), `${path}.pack_as_bytes`, false),
+  };
+}
+
+function parseExtAuthzListMatcher(value: unknown, path: string): HeaderKeyMatcher[] {
+  const matcher = object(value, path);
+  validateProtoFields(matcher, path, 'listStringMatcher');
+  return array(field(matcher, 'patterns') ?? [], `${path}.patterns`)
+    .map((pattern, index) => parseHeaderKeyMatcher(pattern, `${path}.patterns[${index}]`));
+}
+
+function parseExtAuthzHeaderValues(value: unknown, path: string): HeaderAddition[] {
+  if (value === undefined) return [];
+  return array(value, path).map((entry, index) => {
+    const itemPath = `${path}[${index}]`;
+    const header = object(entry, itemPath);
+    validateProtoFields(header, itemPath, 'headerValue');
+    const name = requiredString(field(header, 'key'), `${itemPath}.key`).toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name)) {
+      throw new ConfigurationError(`${itemPath}.key must be an HTTP header name`);
+    }
+    const textValue = field(header, 'value');
+    const rawValue = field(header, 'raw_value');
+    if (textValue !== undefined && rawValue !== undefined) {
+      throw new ConfigurationError(`${itemPath} must use one value representation`);
+    }
+    const headerValue = textValue === undefined
+      ? rawValue === undefined ? '' : decodeBase64(rawValue, `${itemPath}.raw_value`).toString('latin1')
+      : stringValue(textValue, `${itemPath}.value`);
+    if (/[\x00-\x08\x0a-\x1f\x7f]/.test(headerValue)) {
+      throw new ConfigurationError(`${itemPath}.value contains an invalid HTTP header byte`);
+    }
+    return { name, value: headerValue, appendAction: 'OVERWRITE_IF_EXISTS_OR_ADD', keepEmptyValue: true };
+  });
+}
+
+function parseExtAuthzHttpUri(value: unknown, path: string): Pick<Extract<ExtAuthzServiceConfig, { kind: 'http' }>, 'cluster' | 'scheme' | 'authority' | 'timeoutMs'> {
+  const httpUri = object(value, path);
+  validateProtoFields(httpUri, path, 'httpUri');
+  const uriValue = requiredString(field(httpUri, 'uri'), `${path}.uri`);
+  let uri: URL;
+  try {
+    uri = new URL(uriValue);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'invalid URI';
+    throw new ConfigurationError(`${path}.uri is invalid: ${detail}`);
+  }
+  if ((uri.protocol !== 'http:' && uri.protocol !== 'https:') || uri.host === '' || uri.username !== '' || uri.password !== '' || uri.hash !== '') {
+    throw new ConfigurationError(`${path}.uri must be an HTTP or HTTPS URI without credentials or a fragment`);
+  }
+  const cluster = requiredString(field(httpUri, 'cluster'), `${path}.cluster`);
+  if (cluster === '') throw new ConfigurationError(`${path}.cluster must be non-empty`);
+  const timeoutMs = parseDuration(field(httpUri, 'timeout'), `${path}.timeout`, 200);
+  if (timeoutMs <= 0) throw new ConfigurationError(`${path}.timeout must be positive`);
+  return { cluster, scheme: uri.protocol === 'https:' ? 'https' : 'http', authority: uri.host, timeoutMs };
+}
+
+function parseExtAuthzHttpService(value: unknown, path: string): Extract<ExtAuthzServiceConfig, { kind: 'http' }> {
+  const service = object(value, path);
+  validateProtoFields(service, path, 'extAuthzHttpService');
+  const serverUriValue = field(service, 'server_uri');
+  if (serverUriValue === undefined) throw new ConfigurationError(`${path}.server_uri is required`);
+  const serverUri = parseExtAuthzHttpUri(serverUriValue, `${path}.server_uri`);
+  const pathPrefix = stringValue(field(service, 'path_prefix') ?? '', `${path}.path_prefix`);
+  const pathOverrideValue = field(service, 'path_override');
+  const pathOverride = pathOverrideValue === undefined ? undefined : requiredString(pathOverrideValue, `${path}.path_override`);
+  if (pathPrefix !== '' && !pathPrefix.startsWith('/')) {
+    throw new ConfigurationError(`${path}.path_prefix must start with /`);
+  }
+  if (pathPrefix !== '' && pathOverride !== undefined) {
+    throw new ConfigurationError(`${path} must use only one of path_prefix or path_override`);
+  }
+  if (pathOverride !== undefined && (!pathOverride.startsWith('/') || pathOverride.includes('#'))) {
+    throw new ConfigurationError(`${path}.path_override must be an absolute request path`);
+  }
+  const requestValue = field(service, 'authorization_request');
+  let allowedHeaders: HeaderKeyMatcher[] | undefined;
+  let headersToAdd: HeaderAddition[] = [];
+  if (requestValue !== undefined) {
+    const request = object(requestValue, `${path}.authorization_request`);
+    validateProtoFields(request, `${path}.authorization_request`, 'extAuthzAuthorizationRequest');
+    const allowedValue = field(request, 'allowed_headers');
+    if (allowedValue !== undefined) allowedHeaders = parseExtAuthzListMatcher(allowedValue, `${path}.authorization_request.allowed_headers`);
+    headersToAdd = parseExtAuthzHeaderValues(field(request, 'headers_to_add'), `${path}.authorization_request.headers_to_add`);
+  }
+  const responseValue = field(service, 'authorization_response');
+  const responseHeaders: ExtAuthzHeaderPolicy = {};
+  if (responseValue !== undefined) {
+    const response = object(responseValue, `${path}.authorization_response`);
+    validateProtoFields(response, `${path}.authorization_response`, 'extAuthzAuthorizationResponse');
+    for (const [fieldName, propertyName] of [
+      ['allowed_upstream_headers', 'allowedUpstreamHeaders'],
+      ['allowed_upstream_headers_to_append', 'allowedUpstreamHeadersToAppend'],
+      ['allowed_client_headers', 'allowedClientHeaders'],
+      ['allowed_client_headers_on_success', 'allowedClientHeadersOnSuccess'],
+      ['dynamic_metadata_from_headers', 'dynamicMetadataFromHeaders'],
+    ] as const) {
+      const matcherValue = field(response, fieldName);
+      if (matcherValue !== undefined) responseHeaders[propertyName] = parseExtAuthzListMatcher(matcherValue, `${path}.authorization_response.${fieldName}`);
+    }
+  }
+  if (field(service, 'retry_policy') !== undefined) {
+    throw new ConfigurationError(`${path}.retry_policy requires ext_authz retry behavior`);
+  }
+  return {
+    kind: 'http',
+    ...serverUri,
+    pathPrefix,
+    ...(pathOverride === undefined ? {} : { pathOverride }),
+    ...(allowedHeaders === undefined ? {} : { allowedHeaders }),
+    headersToAdd,
+    responseHeaders,
+  };
+}
+
+function parseExtAuthzGrpcService(value: unknown, path: string): Extract<ExtAuthzServiceConfig, { kind: 'grpc' }> {
+  const service = object(value, path);
+  validateProtoFields(service, path, 'grpcService');
+  if (oneof(service, path, ['envoy_grpc', 'google_grpc']) !== 'envoy_grpc') {
+    throw new ConfigurationError(`${path}.google_grpc requires Google gRPC service transport`);
+  }
+  const envoyGrpcPath = `${path}.envoy_grpc`;
+  const envoyGrpc = object(field(service, 'envoy_grpc'), envoyGrpcPath);
+  validateProtoFields(envoyGrpc, envoyGrpcPath, 'envoyGrpc');
+  const cluster = requiredString(field(envoyGrpc, 'cluster_name'), `${envoyGrpcPath}.cluster_name`);
+  if (cluster === '') throw new ConfigurationError(`${envoyGrpcPath}.cluster_name must be non-empty`);
+  const authorityValue = field(envoyGrpc, 'authority');
+  const timeoutMs = parseDuration(field(service, 'timeout'), `${path}.timeout`, 200);
+  if (timeoutMs <= 0) throw new ConfigurationError(`${path}.timeout must be positive`);
+  return {
+    kind: 'grpc',
+    cluster,
+    ...(authorityValue === undefined ? {} : { authority: requiredString(authorityValue, `${envoyGrpcPath}.authority`) }),
+    timeoutMs,
+    initialMetadata: parseExtAuthzHeaderValues(field(service, 'initial_metadata'), `${path}.initial_metadata`),
+  };
+}
+
+function parseExtAuthzConfig(value: unknown, path: string): ExtAuthzConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'extAuthzFilter');
+  const serviceKind = oneof(config, path, ['grpc_service', 'http_service']);
+  const service = serviceKind === 'grpc_service'
+    ? parseExtAuthzGrpcService(field(config, serviceKind), `${path}.${serviceKind}`)
+    : parseExtAuthzHttpService(field(config, serviceKind), `${path}.${serviceKind}`);
+  const allowedHeadersValue = field(config, 'allowed_headers');
+  const httpServiceValue = serviceKind === 'http_service' ? field(config, serviceKind) : undefined;
+  const httpService = httpServiceValue === undefined ? undefined : object(httpServiceValue, `${path}.http_service`);
+  const authorizationRequest = httpService === undefined
+    ? undefined
+    : field(httpService, 'authorization_request') === undefined
+      ? undefined
+      : object(field(httpService, 'authorization_request'), `${path}.http_service.authorization_request`);
+  if (allowedHeadersValue !== undefined && field(authorizationRequest ?? {}, 'allowed_headers') !== undefined) {
+    throw new ConfigurationError(`${path} may specify allowed_headers in only one location`);
+  }
+  const allowedHeaders = allowedHeadersValue === undefined
+    ? undefined
+    : parseExtAuthzListMatcher(allowedHeadersValue, `${path}.allowed_headers`);
+  const routeMetadataContextNamespaces = array(
+    field(config, 'route_metadata_context_namespaces') ?? [],
+    `${path}.route_metadata_context_namespaces`,
+  ).map((namespace, index) => requiredString(namespace, `${path}.route_metadata_context_namespaces[${index}]`));
+  const bodySettingsValue = field(config, 'with_request_body');
+  const statusValue = field(config, 'status_on_error');
+  let statusOnError = 403;
+  if (statusValue !== undefined) {
+    const statusPath = `${path}.status_on_error`;
+    const status = object(statusValue, statusPath);
+    validateProtoFields(status, statusPath, 'httpStatus');
+    statusOnError = integer(field(status, 'code'), `${statusPath}.code`, 100, 599);
+  }
+  const clearRouteCache = booleanValue(field(config, 'clear_route_cache'), `${path}.clear_route_cache`, false);
+  const clearRouteCacheHeaders = array(
+    field(config, 'clear_route_cache_headers') ?? [],
+    `${path}.clear_route_cache_headers`,
+  ).map((name, index) => {
+    const headerName = requiredString(name, `${path}.clear_route_cache_headers[${index}]`).toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(headerName)) {
+      throw new ConfigurationError(`${path}.clear_route_cache_headers[${index}] must be an HTTP header name`);
+    }
+    return headerName;
+  });
+  return {
+    service,
+    ...(allowedHeaders === undefined ? {} : { allowedHeaders }),
+    failureModeAllow: booleanValue(field(config, 'failure_mode_allow'), `${path}.failure_mode_allow`, false),
+    failureModeAllowHeaderAdd: booleanValue(field(config, 'failure_mode_allow_header_add'), `${path}.failure_mode_allow_header_add`, false),
+    ...(bodySettingsValue === undefined ? {} : { withRequestBody: parseExtAuthzBufferSettings(bodySettingsValue, `${path}.with_request_body`) }),
+    clearRouteCache,
+    clearRouteCacheHeaders,
+    statusOnError,
+    statPrefix: stringValue(field(config, 'stat_prefix') ?? '', `${path}.stat_prefix`),
+    metadataContextNamespaces: array(field(config, 'metadata_context_namespaces') ?? [], `${path}.metadata_context_namespaces`)
+      .map((namespace, index) => requiredString(namespace, `${path}.metadata_context_namespaces[${index}]`)),
+    routeMetadataContextNamespaces,
+    disallowedHeaders: field(config, 'disallowed_headers') === undefined
+      ? []
+      : parseExtAuthzListMatcher(field(config, 'disallowed_headers'), `${path}.disallowed_headers`),
+  };
+}
+
+function parseExtAuthzCheckSettings(value: unknown, path: string): ExtAuthzCheckSettings {
+  const settings = object(value, path);
+  validateProtoFields(settings, path, 'extAuthzCheckSettings');
+  for (const unsupported of ['grpc_service', 'http_service', 'emit_client_span']) {
+    if (field(settings, unsupported) !== undefined) {
+      throw new ConfigurationError(`${path}.${unsupported} requires per-route service override behavior`);
+    }
+  }
+  const extensionsValue = field(settings, 'context_extensions');
+  const contextExtensions: Record<string, string> = {};
+  if (extensionsValue !== undefined) {
+    const extensions = object(extensionsValue, `${path}.context_extensions`);
+    for (const [key, extensionValue] of Object.entries(extensions)) {
+      contextExtensions[key] = requiredString(extensionValue, `${path}.context_extensions.${key}`);
+    }
+  }
+  const bodySettingsValue = field(settings, 'with_request_body');
+  return {
+    contextExtensions,
+    disableRequestBodyBuffering: booleanValue(field(settings, 'disable_request_body_buffering'), `${path}.disable_request_body_buffering`, false),
+    ...(bodySettingsValue === undefined ? {} : { withRequestBody: parseExtAuthzBufferSettings(bodySettingsValue, `${path}.with_request_body`) }),
+  };
+}
+
+function parseExtAuthzPerRouteMessage(value: unknown, path: string): ExtAuthzPerRouteConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'extAuthzPerRoute');
+  const selected = oneof(config, path, ['disabled', 'check_settings']);
+  if (selected === 'disabled') {
+    return booleanValue(field(config, 'disabled'), `${path}.disabled`, false)
+      ? { disabled: true }
+      : { disabled: false };
+  }
+  return {
+    disabled: false,
+    checkSettings: parseExtAuthzCheckSettings(field(config, 'check_settings'), `${path}.check_settings`),
+  };
+}
+
+function parseExtAuthzPerRouteConfig(value: unknown, path: string): ExtAuthzPerRouteConfig | undefined {
+  if (value === undefined) return undefined;
+  const configs = object(value, path);
+  const entries = Object.entries(configs);
+  const unsupported = entries.find(([name]) => !supportedHttpPerFilterConfigNames.has(name));
+  if (unsupported !== undefined) throw new ConfigurationError(`${path}.${unsupported[0]} requires its HTTP filter behavior`);
+  const entry = entries.find(([name]) => name === 'envoy.filters.http.ext_authz');
+  if (entry === undefined) return undefined;
+  const configPath = `${path}.${entry[0]}`;
+  const config = object(entry[1], configPath);
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string') throw new ConfigurationError(`${configPath} must identify an external authorization per-route configuration`);
+  if (typeUrl.split('/').at(-1) === 'envoy.config.route.v3.FilterConfig') {
+    validateProtoFields(config, configPath, 'filterConfig');
+    const disabled = booleanValue(field(config, 'disabled'), `${configPath}.disabled`, false);
+    booleanValue(field(config, 'is_optional'), `${configPath}.is_optional`, false);
+    if (disabled) return { disabled: true };
+    const nested = field(config, 'config');
+    if (nested === undefined) throw new ConfigurationError(`${configPath}.config is required when the filter is enabled`);
+    return parseExtAuthzPerRouteMessage(nested, `${configPath}.config`);
+  }
+  return parseExtAuthzPerRouteMessage(config, configPath);
+}
+
+function parseJwtRequirement(value: unknown, path: string): JwtRequirement {
+  const requirement = object(value, path);
+  validateProtoFields(requirement, path, 'jwtRequirement');
+  const selectedFields = [
+    'provider_name',
+    'provider_and_audiences',
+    'requires_any',
+    'requires_all',
+    'allow_missing',
+    'allow_missing_or_failed',
+    'extract_only_without_validation',
+  ];
+  if (!selectedFields.some((name) => field(requirement, name) !== undefined)) return { kind: 'none' };
+  const selected = oneof(requirement, path, selectedFields);
+  if (selected === 'provider_name') {
+    const providerName = requiredString(field(requirement, selected), `${path}.${selected}`);
+    if (providerName.length === 0) throw new ConfigurationError(`${path}.${selected} must be non-empty`);
+    return { kind: 'provider', providerName };
+  }
+  if (selected === 'provider_and_audiences') {
+    const provider = object(field(requirement, selected), `${path}.${selected}`);
+    validateProtoFields(provider, `${path}.${selected}`, 'providerWithAudiences');
+    const providerName = requiredString(field(provider, 'provider_name'), `${path}.${selected}.provider_name`);
+    const audiences = array(field(provider, 'audiences') ?? [], `${path}.${selected}.audiences`)
+      .map((audience, index) => requiredString(audience, `${path}.${selected}.audiences[${index}]`));
+    return { kind: 'provider_and_audiences', providerName, audiences };
+  }
+  if (selected === 'requires_any' || selected === 'requires_all') {
+    const group = object(field(requirement, selected), `${path}.${selected}`);
+    validateProtoFields(group, `${path}.${selected}`, 'jwtRequirementList');
+    const list = array(field(group, 'requirements') ?? [], `${path}.${selected}.requirements`);
+    if (list.length < 2) throw new ConfigurationError(`${path}.${selected}.requirements must contain at least two requirements`);
+    return {
+      kind: selected === 'requires_any' ? 'any' : 'all',
+      requirements: list.map((entry, index) => parseJwtRequirement(entry, `${path}.${selected}.requirements[${index}]`)),
+    };
+  }
+  if (selected === 'allow_missing' || selected === 'allow_missing_or_failed') {
+    const empty = object(field(requirement, selected), `${path}.${selected}`);
+    validateProtoFields(empty, `${path}.${selected}`, 'empty');
+    if (Object.keys(empty).length > 0) throw new ConfigurationError(`${path}.${selected} does not support configuration fields`);
+    return { kind: selected };
+  }
+  throw new ConfigurationError(`${path}.${selected} requires extract-only JWT behavior`);
+}
+
+function parseJwtRemoteJwks(value: unknown, path: string): JwtRemoteJwksConfig {
+  const remote = object(value, path);
+  validateProtoFields(remote, path, 'jwtRemoteJwks');
+  const httpUriValue = field(remote, 'http_uri');
+  if (httpUriValue === undefined) throw new ConfigurationError(`${path}.http_uri is required`);
+  const httpUri = object(httpUriValue, `${path}.http_uri`);
+  validateProtoFields(httpUri, `${path}.http_uri`, 'httpUri');
+  const uriText = requiredString(field(httpUri, 'uri'), `${path}.http_uri.uri`);
+  let uri: URL;
+  try {
+    uri = new URL(uriText);
+  } catch {
+    throw new ConfigurationError(`${path}.http_uri.uri must be an absolute HTTP or HTTPS URI`);
+  }
+  if ((uri.protocol !== 'http:' && uri.protocol !== 'https:') || uri.hostname === ''
+    || uri.username !== '' || uri.password !== '' || uri.hash !== '') {
+    throw new ConfigurationError(`${path}.http_uri.uri must be an absolute HTTP or HTTPS URI without credentials or a fragment`);
+  }
+  const cluster = requiredString(field(httpUri, 'cluster'), `${path}.http_uri.cluster`);
+  if (cluster === '') throw new ConfigurationError(`${path}.http_uri.cluster must be non-empty`);
+  const timeoutValue = field(httpUri, 'timeout');
+  if (timeoutValue === undefined) throw new ConfigurationError(`${path}.http_uri.timeout is required`);
+  const timeoutMs = parseDuration(timeoutValue, `${path}.http_uri.timeout`, -1);
+  const cacheDurationValue = field(remote, 'cache_duration');
+  const cacheDurationMs = parseDuration(cacheDurationValue, `${path}.cache_duration`, 600_000);
+  if (cacheDurationValue !== undefined && cacheDurationMs < 1) {
+    throw new ConfigurationError(`${path}.cache_duration must be at least 1ms`);
+  }
+  const asyncFetchValue = field(remote, 'async_fetch');
+  let asyncFetch: JwtRemoteJwksConfig['asyncFetch'];
+  if (asyncFetchValue !== undefined) {
+    const asyncFetchConfig = object(asyncFetchValue, `${path}.async_fetch`);
+    validateProtoFields(asyncFetchConfig, `${path}.async_fetch`, 'jwtAsyncFetch');
+    const failedRefetchValue = field(asyncFetchConfig, 'failed_refetch_duration');
+    const failedRefetchDurationMs = parseDuration(failedRefetchValue, `${path}.async_fetch.failed_refetch_duration`, 1_000);
+    if (failedRefetchValue !== undefined && failedRefetchDurationMs < 1) {
+      throw new ConfigurationError(`${path}.async_fetch.failed_refetch_duration must be at least 1ms`);
+    }
+    asyncFetch = {
+      fastListener: booleanValue(field(asyncFetchConfig, 'fast_listener'), `${path}.async_fetch.fast_listener`, false),
+      failedRefetchDurationMs,
+    };
+  }
+  const retryPolicyValue = field(remote, 'retry_policy');
+  let retryPolicy: RetryPolicy | undefined;
+  if (retryPolicyValue !== undefined) {
+    const retryPolicyConfig = object(retryPolicyValue, `${path}.retry_policy`);
+    for (const unsupported of ['per_try_timeout', 'retriable_status_codes', 'retriable_headers', 'retriable_request_headers']) {
+      if (hasConfiguredValue(field(retryPolicyConfig, unsupported))) {
+        throw new ConfigurationError(`${path}.retry_policy.${unsupported} is not supported by the remote JWKS retry policy`);
+      }
+    }
+    retryPolicy = parseRetryPolicy(retryPolicyValue, `${path}.retry_policy`);
+    if (field(retryPolicyConfig, 'retry_back_off') === undefined) {
+      retryPolicy = { ...retryPolicy, baseIntervalMs: 1_000, maxIntervalMs: 10_000 };
+    }
+    if (retryPolicy.retryOn.length === 0) {
+      retryPolicy = { ...retryPolicy, retryOn: ['5xx', 'gateway-error', 'connect-failure', 'reset'] };
+    }
+  }
+  return {
+    httpUri: {
+      uri: uri.toString(),
+      requestPath: `${uri.pathname}${uri.search}` || '/',
+      scheme: uri.protocol === 'https:' ? 'https' : 'http',
+      authority: uri.host,
+      cluster,
+      timeoutMs,
+    },
+    cacheDurationMs,
+    ...(asyncFetch === undefined ? {} : { asyncFetch }),
+    ...(retryPolicy === undefined ? {} : { retryPolicy }),
+  };
+}
+
+function parseJwtProvider(value: unknown, path: string): JwtProviderConfig {
+  const provider = object(value, path);
+  validateProtoFields(provider, path, 'jwtProvider');
+  rejectPresentFields(provider, path, [
+    'clear_route_cache',
+    'failed_status_in_metadata',
+  ], 'unsupported JWT provider features');
+  const jwtCacheConfigValue = field(provider, 'jwt_cache_config');
+  let jwtCache: JwtProviderConfig['jwtCache'];
+  if (jwtCacheConfigValue !== undefined) {
+    const jwtCacheConfigPath = `${path}.jwt_cache_config`;
+    const jwtCacheConfig = object(jwtCacheConfigValue, jwtCacheConfigPath);
+    validateProtoFields(jwtCacheConfig, jwtCacheConfigPath, 'jwtCacheConfig');
+    const configuredSize = field(jwtCacheConfig, 'jwt_cache_size');
+    const configuredMaxTokenSize = field(jwtCacheConfig, 'jwt_max_token_size');
+    const size = configuredSize === undefined ? 0 : integer(configuredSize, `${jwtCacheConfigPath}.jwt_cache_size`, 0, 4_294_967_295);
+    const maxTokenSize = configuredMaxTokenSize === undefined
+      ? 0
+      : integer(configuredMaxTokenSize, `${jwtCacheConfigPath}.jwt_max_token_size`, 0, 4_294_967_295);
+    jwtCache = { size: size === 0 ? 100 : size, maxTokenSize: maxTokenSize === 0 ? 4_096 : maxTokenSize };
+  }
+  const localJwks = field(provider, 'local_jwks');
+  const subjectMatcherValue = field(provider, 'subjects');
+  const subjectMatcher = subjectMatcherValue === undefined
+    ? undefined
+    : parseStringMatcher(subjectMatcherValue, `${path}.subjects`);
+  const normalizePayloadPath = `${path}.normalize_payload_in_metadata`;
+  const normalizePayloadValue = field(provider, 'normalize_payload_in_metadata');
+  const normalizePayload = normalizePayloadValue === undefined ? undefined : object(normalizePayloadValue, normalizePayloadPath);
+  if (normalizePayload !== undefined) validateProtoFields(normalizePayload, normalizePayloadPath, 'jwtNormalizePayload');
+  const spaceDelimitedClaims = normalizePayload === undefined
+    ? []
+    : array(field(normalizePayload, 'space_delimited_claims') ?? [], `${normalizePayloadPath}.space_delimited_claims`)
+      .map((claim, index) => requiredString(claim, `${normalizePayloadPath}.space_delimited_claims[${index}]`));
+  const remoteJwksValue = field(provider, 'remote_jwks');
+  if ((localJwks === undefined) === (remoteJwksValue === undefined)) {
+    throw new ConfigurationError(`${path} must specify exactly one of local_jwks or remote_jwks`);
+  }
+  const source = localJwks === undefined ? undefined : parseTlsDataSource(localJwks, `${path}.local_jwks`);
+  if (source?.kind === 'inline') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(source.value.toString('utf8')) as unknown;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'invalid JSON';
+      throw new ConfigurationError(`${path}.local_jwks contains invalid JSON: ${detail}`);
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
+      || !Array.isArray((parsed as Record<string, unknown>).keys)) {
+      throw new ConfigurationError(`${path}.local_jwks must contain a JWKS object with a keys array`);
+    }
+  }
+  const fromHeaders = array(field(provider, 'from_headers') ?? [], `${path}.from_headers`).map((entry, index) => {
+    const headerPath = `${path}.from_headers[${index}]`;
+    const header = object(entry, headerPath);
+    validateProtoFields(header, headerPath, 'jwtHeader');
+    const name = requiredString(field(header, 'name'), `${headerPath}.name`).toLowerCase();
+    if (name === '' || !/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name)) {
+      throw new ConfigurationError(`${headerPath}.name must be an HTTP header name`);
+    }
+    return { name, valuePrefix: stringValue(field(header, 'value_prefix') ?? '', `${headerPath}.value_prefix`) };
+  });
+  const fromParams = array(field(provider, 'from_params') ?? [], `${path}.from_params`)
+    .map((name, index) => requiredString(name, `${path}.from_params[${index}]`));
+  const fromCookies = array(field(provider, 'from_cookies') ?? [], `${path}.from_cookies`)
+    .map((name, index) => requiredString(name, `${path}.from_cookies[${index}]`));
+  const claimToHeaders = array(field(provider, 'claim_to_headers') ?? [], `${path}.claim_to_headers`).map((entry, index) => {
+    const claimPath = `${path}.claim_to_headers[${index}]`;
+    const claimConfig = object(entry, claimPath);
+    validateProtoFields(claimConfig, claimPath, 'jwtClaimToHeader');
+    const headerName = parseBasicAuthHeaderName(field(claimConfig, 'header_name'), `${claimPath}.header_name`);
+    if (headerName === '') throw new ConfigurationError(`${claimPath}.header_name must be an HTTP header name`);
+    const claimNameValue = field(claimConfig, 'claim_name');
+    const claimName = claimNameValue === undefined ? '' : requiredString(claimNameValue, `${claimPath}.claim_name`);
+    const claimPathValues = array(field(claimConfig, 'claim_path') ?? [], `${claimPath}.claim_path`).map((segment, segmentIndex) => {
+      const segmentPath = `${claimPath}.claim_path[${segmentIndex}]`;
+      const pathSegment = object(segment, segmentPath);
+      validateProtoFields(pathSegment, segmentPath, 'jwtClaimPathSegment');
+      return requiredString(field(pathSegment, 'key'), `${segmentPath}.key`);
+    });
+    const hasClaimName = claimName !== '';
+    const hasClaimPath = claimPathValues.length > 0;
+    if (hasClaimName === hasClaimPath) {
+      throw new ConfigurationError(`${claimPath} must specify exactly one of claim_name or non-empty claim_path`);
+    }
+    return {
+      headerName,
+      claimPath: hasClaimName ? claimName.split('.') : claimPathValues,
+    };
+  });
+  const clockSkewValue = field(provider, 'clock_skew_seconds');
+  const clockSkewSeconds = clockSkewValue === undefined ? 60 : integer(clockSkewValue, `${path}.clock_skew_seconds`, 0, 4_294_967_295);
+  const maxLifetime = field(provider, 'max_lifetime');
+  return {
+    issuer: stringValue(field(provider, 'issuer') ?? '', `${path}.issuer`),
+    audiences: array(field(provider, 'audiences') ?? [], `${path}.audiences`)
+      .map((audience, index) => requiredString(audience, `${path}.audiences[${index}]`)),
+    claimToHeaders,
+    ...(jwtCache === undefined ? {} : { jwtCache }),
+    headerInMetadata: stringValue(field(provider, 'header_in_metadata') ?? '', `${path}.header_in_metadata`),
+    ...(subjectMatcher === undefined ? {} : { subjectMatcher }),
+    spaceDelimitedClaims,
+    ...(source === undefined ? {} : { localJwks: source }),
+    ...(remoteJwksValue === undefined ? {} : { remoteJwks: parseJwtRemoteJwks(remoteJwksValue, `${path}.remote_jwks`) }),
+    fromHeaders,
+    fromParams,
+    fromCookies,
+    forward: booleanValue(field(provider, 'forward'), `${path}.forward`, false),
+    forwardPayloadHeader: parseBasicAuthHeaderName(field(provider, 'forward_payload_header'), `${path}.forward_payload_header`),
+    padForwardPayloadHeader: booleanValue(field(provider, 'pad_forward_payload_header'), `${path}.pad_forward_payload_header`, false),
+    payloadInMetadata: stringValue(field(provider, 'payload_in_metadata') ?? '', `${path}.payload_in_metadata`),
+    clockSkewSeconds: clockSkewSeconds === 0 ? 60 : clockSkewSeconds,
+    requireExpiration: booleanValue(field(provider, 'require_expiration'), `${path}.require_expiration`, false),
+    ...(maxLifetime === undefined ? {} : { maxLifetimeSeconds: parseDuration(maxLifetime, `${path}.max_lifetime`, 0) / 1_000 }),
+  };
+}
+
+function validateJwtRequirementProviders(requirement: JwtRequirement, providers: Readonly<Record<string, JwtProviderConfig>>, path: string): void {
+  if (requirement.kind === 'none' || requirement.kind === 'allow_missing' || requirement.kind === 'allow_missing_or_failed') return;
+  if (requirement.kind === 'provider' || requirement.kind === 'provider_and_audiences') {
+    if (providers[requirement.providerName] === undefined) {
+      throw new ConfigurationError(`${path} references unknown JWT provider ${JSON.stringify(requirement.providerName)}`);
+    }
+    return;
+  }
+  if (requirement.kind === 'any' || requirement.kind === 'all') {
+    requirement.requirements.forEach((child, index) => validateJwtRequirementProviders(child, providers, `${path}.requirements[${index}]`));
+  }
+}
+
+function parseJwtAuthnConfig(value: unknown, path: string, metadataNamespace: string): JwtAuthnConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'jwtAuthnFilter');
+  rejectPresentFields(config, path, ['filter_state_rules'], 'JWT filter-state rules');
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication') {
+    throw new ConfigurationError(`${path} must identify envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication`);
+  }
+  const providersObject = object(field(config, 'providers') ?? {}, `${path}.providers`);
+  const providers: Record<string, JwtProviderConfig> = {};
+  for (const [name, provider] of Object.entries(providersObject)) {
+    if (name === '') throw new ConfigurationError(`${path}.providers must use non-empty provider names`);
+    providers[name] = parseJwtProvider(provider, `${path}.providers.${name}`);
+  }
+  const requirementMapObject = object(field(config, 'requirement_map') ?? {}, `${path}.requirement_map`);
+  const requirementMap: Record<string, JwtRequirement> = {};
+  for (const [name, requirement] of Object.entries(requirementMapObject)) {
+    if (name === '') throw new ConfigurationError(`${path}.requirement_map must use non-empty names`);
+    requirementMap[name] = parseJwtRequirement(requirement, `${path}.requirement_map.${name}`);
+  }
+  for (const [name, requirement] of Object.entries(requirementMap)) {
+    validateJwtRequirementProviders(requirement, providers, `${path}.requirement_map.${name}`);
+  }
+  const rules = array(field(config, 'rules') ?? [], `${path}.rules`).map((value, index): JwtRequirementRule => {
+    const rulePath = `${path}.rules[${index}]`;
+    const rule = object(value, rulePath);
+    validateProtoFields(rule, rulePath, 'jwtRequirementRule');
+    const match = parseHttpRouteMatch(field(rule, 'match'), `${rulePath}.match`);
+    const requirementValue = field(rule, 'requires');
+    const requirementNameValue = field(rule, 'requirement_name');
+    if (requirementValue !== undefined && requirementNameValue !== undefined) {
+      throw new ConfigurationError(`${rulePath} may specify requires or requirement_name, but not both`);
+    }
+    if (requirementNameValue !== undefined) {
+      const requirementName = requiredString(requirementNameValue, `${rulePath}.requirement_name`);
+      if (requirementMap[requirementName] === undefined) {
+        throw new ConfigurationError(`${rulePath}.requirement_name references unknown JWT requirement ${JSON.stringify(requirementName)}`);
+      }
+      return { match, requirementName };
+    }
+    if (requirementValue === undefined) return { match };
+    const requirement = parseJwtRequirement(requirementValue, `${rulePath}.requires`);
+    validateJwtRequirementProviders(requirement, providers, `${rulePath}.requires`);
+    return { match, requirement };
+  });
+  return {
+    providers,
+    rules,
+    requirementMap,
+    bypassCorsPreflight: booleanValue(field(config, 'bypass_cors_preflight'), `${path}.bypass_cors_preflight`, false),
+    stripFailureResponse: booleanValue(field(config, 'strip_failure_response'), `${path}.strip_failure_response`, false),
+    statPrefix: stringValue(field(config, 'stat_prefix') ?? '', `${path}.stat_prefix`),
+    metadataNamespace,
+  };
+}
+
+function parseJwtAuthnPerRouteMessage(value: unknown, path: string): JwtAuthnPerRouteConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'jwtPerRouteConfig');
+  const selected = oneof(config, path, ['disabled', 'requirement_name']);
+  if (selected === 'disabled') {
+    if (!booleanValue(field(config, selected), `${path}.${selected}`, false)) {
+      throw new ConfigurationError(`${path}.disabled must be true when specified`);
+    }
+    return { disabled: true };
+  }
+  const requirementName = requiredString(field(config, selected), `${path}.${selected}`);
+  if (requirementName === '') throw new ConfigurationError(`${path}.${selected} must be non-empty`);
+  return { disabled: false, requirementName };
+}
+
+function parseJwtAuthnPerRouteConfig(value: unknown, path: string): JwtAuthnPerRouteConfig | undefined {
+  if (value === undefined) return undefined;
+  const configs = object(value, path);
+  const entries = Object.entries(configs);
+  const unsupported = entries.find(([name]) => !supportedHttpPerFilterConfigNames.has(name));
+  if (unsupported !== undefined) {
+    throw new ConfigurationError(`${path}.${unsupported[0]} requires its HTTP filter behavior`);
+  }
+  const entry = entries.find(([name]) => name === 'envoy.filters.http.jwt_authn');
+  if (entry === undefined) return undefined;
+  const configPath = `${path}.${entry[0]}`;
+  const config = object(entry[1], configPath);
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string') {
+    throw new ConfigurationError(`${configPath} must identify a JWT authentication per-route configuration`);
+  }
+  if (typeUrl.split('/').at(-1) === 'envoy.config.route.v3.FilterConfig') {
+    validateProtoFields(config, configPath, 'filterConfig');
+    const disabled = booleanValue(field(config, 'disabled'), `${configPath}.disabled`, false);
+    booleanValue(field(config, 'is_optional'), `${configPath}.is_optional`, false);
+    if (disabled) return { disabled: true };
+    const nested = field(config, 'config');
+    if (nested === undefined) throw new ConfigurationError(`${configPath}.config is required when the filter is enabled`);
+    return parseJwtAuthnPerRouteMessage(nested, `${configPath}.config`);
+  }
+  return parseJwtAuthnPerRouteMessage(config, configPath);
+}
+
 function parseSetMetadataConfig(value: unknown, path: string): SetMetadataConfig {
   const config = object(value, path);
   validateProtoFields(config, path, 'setMetadataFilter');
@@ -3732,23 +5288,31 @@ function parseSetMetadataConfig(value: unknown, path: string): SetMetadataConfig
   return { entries };
 }
 
-function validateJsonFormatTemplates(value: unknown, path: string): void {
+function validateJsonFormatTemplates(
+  value: unknown,
+  path: string,
+  additionalNoArgumentCommands: ReadonlySet<string> = new Set(),
+): void {
   if (typeof value === 'string') {
-    if (value.includes('%')) validateHeaderMutationFormatter(value, path);
+    if (value.includes('%')) validateHeaderMutationFormatter(value, path, additionalNoArgumentCommands);
     return;
   }
   if (Array.isArray(value)) {
-    value.forEach((entry, index) => validateJsonFormatTemplates(entry, `${path}[${index}]`));
+    value.forEach((entry, index) => validateJsonFormatTemplates(entry, `${path}[${index}]`, additionalNoArgumentCommands));
     return;
   }
   if (value !== null && typeof value === 'object') {
     for (const [key, entry] of Object.entries(value)) {
-      validateJsonFormatTemplates(entry, `${path}.${key}`);
+      validateJsonFormatTemplates(entry, `${path}.${key}`, additionalNoArgumentCommands);
     }
   }
 }
 
-function parseSetFilterStateFormat(value: unknown, path: string): {
+function parseSetFilterStateFormat(
+  value: unknown,
+  path: string,
+  additionalNoArgumentCommands: ReadonlySet<string> = new Set(),
+): {
   formatString?: string;
   jsonFormat?: Record<string, unknown>;
   omitEmptyValues: boolean;
@@ -3759,7 +5323,7 @@ function parseSetFilterStateFormat(value: unknown, path: string): {
   const omitEmptyValues = booleanValue(field(format, 'omit_empty_values'), `${path}.omit_empty_values`, false);
   if (selected === 'json_format') {
     const jsonFormat = normalizeStructFields(field(format, 'json_format'), `${path}.json_format`);
-    validateJsonFormatTemplates(jsonFormat, `${path}.json_format`);
+    validateJsonFormatTemplates(jsonFormat, `${path}.json_format`, additionalNoArgumentCommands);
     return { jsonFormat, omitEmptyValues };
   }
   let formatString: string;
@@ -3775,13 +5339,575 @@ function parseSetFilterStateFormat(value: unknown, path: string): {
     } else if (sourceKind === 'inline_bytes') {
       formatString = decodeBase64(field(source, 'inline_bytes'), `${sourcePath}.inline_bytes`).toString('utf8');
     } else {
-      throw new ConfigurationError(`${sourcePath} requires inline_string or inline_bytes for HTTP filter state`);
+      throw new ConfigurationError(`${sourcePath} requires inline_string or inline_bytes`);
     }
   }
-  validateHeaderMutationFormatter(formatString, path);
+  validateHeaderMutationFormatter(formatString, path, additionalNoArgumentCommands);
   return {
     formatString,
     omitEmptyValues,
+  };
+}
+
+const proxyProtocolTlvFormatCommands = new Set([
+  'BYTES_RECEIVED',
+  'BYTES_SENT',
+  'DURATION',
+  'START_TIME',
+  'UPSTREAM_CLUSTER',
+  'UPSTREAM_HOST',
+]);
+
+function parseProxyProtocolTlvEntry(value: unknown, path: string): ProxyProtocolTlvConfig {
+  const entry = object(value, path);
+  validateProtoFields(entry, path, 'proxyProtocolTlvEntry');
+  const type = uintValue(field(entry, 'type'), `${path}.type`, 255);
+  const selected = oneof(entry, path, ['value', 'format_string']);
+  if (selected === 'value') {
+    const tlvValue = decodeBase64(field(entry, selected), `${path}.value`);
+    if (tlvValue.length === 0) throw new ConfigurationError(`${path}.value must contain at least one byte`);
+    return { type, value: tlvValue };
+  }
+  return {
+    type,
+    format: parseSetFilterStateFormat(
+      field(entry, selected),
+      `${path}.format_string`,
+      proxyProtocolTlvFormatCommands,
+    ),
+  };
+}
+
+function parseFileAccessLog(value: unknown, path: string): HttpAccessLog {
+  const additionalFormatters = new Set([
+    'BYTES_RECEIVED',
+    'BYTES_SENT',
+    'DURATION',
+    'START_TIME',
+    'UPSTREAM_CLUSTER',
+    'UPSTREAM_HOST',
+  ]);
+  const accessLog = object(value, path);
+  validateProtoFields(accessLog, path, 'accessLog');
+  const name = requiredString(field(accessLog, 'name'), `${path}.name`);
+  if (name !== 'envoy.access_loggers.file') {
+    throw new ConfigurationError(`${path}.name must identify envoy.access_loggers.file`);
+  }
+  if (field(accessLog, 'filter') !== undefined) {
+    throw new ConfigurationError(`${path}.filter requires access-log filter evaluation`);
+  }
+  const typedPath = `${path}.typed_config`;
+  const typed = object(field(accessLog, 'typed_config'), typedPath);
+  const typeUrl = field(typed, '@type') ?? field(typed, 'type_url');
+  if (typeof typeUrl !== 'string'
+    || typeUrl.split('/').at(-1) !== 'envoy.extensions.access_loggers.file.v3.FileAccessLog') {
+    throw new ConfigurationError(`${typedPath} must identify envoy.extensions.access_loggers.file.v3.FileAccessLog`);
+  }
+  validateProtoFields(typed, typedPath, 'fileAccessLog');
+  const outputPath = requiredString(field(typed, 'path'), `${typedPath}.path`);
+  if (outputPath === '') throw new ConfigurationError(`${typedPath}.path must not be empty`);
+  const selected = oneof(typed, typedPath, ['format', 'json_format', 'log_format', 'typed_json_format']);
+  if (selected === undefined) {
+    throw new ConfigurationError(`${typedPath} requires an explicit text or JSON format`);
+  }
+  if (selected === 'typed_json_format') {
+    throw new ConfigurationError(`${typedPath}.typed_json_format requires typed JSON access-log formatting`);
+  }
+  if (selected === 'log_format') {
+    const formatPath = `${typedPath}.log_format`;
+    const format = object(field(typed, selected), formatPath);
+    validateProtoFields(format, formatPath, 'httpAccessLogFormat');
+    const parsed = parseSetFilterStateFormat(format, formatPath, additionalFormatters);
+    return { path: outputPath, ...parsed };
+  }
+  if (selected === 'format') {
+    const formatString = stringValue(field(typed, selected), `${typedPath}.format`);
+    validateHeaderMutationFormatter(formatString, `${typedPath}.format`, additionalFormatters);
+    return { path: outputPath, formatString, omitEmptyValues: false };
+  }
+  const jsonFormat = normalizeStructFields(field(typed, selected), `${typedPath}.json_format`);
+  validateJsonFormatTemplates(jsonFormat, `${typedPath}.json_format`, additionalFormatters);
+  return { path: outputPath, jsonFormat, omitEmptyValues: false };
+}
+
+function parseHttpAccessLogs(value: unknown, path: string): HttpAccessLog[] {
+  if (value === undefined) return [];
+  return array(value, path).map((entry, index) => parseFileAccessLog(entry, `${path}[${index}]`));
+}
+
+function parseUdpAccessLogs(value: unknown, path: string): UdpAccessLog[] {
+  if (value === undefined) return [];
+  return array(value, path).map((entry, index) => parseFileAccessLog(entry, `${path}[${index}]`));
+}
+
+function parseUdpAccessLogFlushInterval(value: unknown, path: string): number | undefined {
+  if (value === undefined) return undefined;
+  const intervalMs = parseDuration(value, path, -1);
+  let durationNanos: bigint;
+  if (typeof value === 'string') {
+    const match = /^(-?)(\d+)(?:\.(\d{1,9}))?s$/.exec(value);
+    if (match === null) return intervalMs;
+    durationNanos = (match[1] === '-' ? -1n : 1n)
+      * (BigInt(match[2]) * 1_000_000_000n + BigInt((match[3] ?? '').padEnd(9, '0')));
+  } else {
+    const duration = object(value, path);
+    durationNanos = BigInt(Number(duration.seconds ?? 0)) * 1_000_000_000n
+      + BigInt(Number(duration.nanos ?? 0));
+  }
+  if (durationNanos < 1_000_000n) {
+    throw new ConfigurationError(`${path} must be at least 1ms`);
+  }
+  return intervalMs;
+}
+
+function parseHttpTracingCustomTagValueType(value: unknown, path: string): HttpTracingCustomTagValueType {
+  const values = ['UNSPECIFIED', 'STRING', 'INT', 'DOUBLE', 'BOOL'] as const;
+  let selected: (typeof values)[number] = 'UNSPECIFIED';
+  if (value !== undefined) {
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < values.length) {
+      selected = values[value]!;
+    } else if (typeof value === 'string' && values.includes(value as (typeof values)[number])) {
+      selected = value as (typeof values)[number];
+    } else {
+      throw new ConfigurationError(`${path} must be a supported custom tag value type`);
+    }
+  }
+  switch (selected) {
+    case 'INT': return 'int';
+    case 'DOUBLE': return 'double';
+    case 'BOOL': return 'bool';
+    default: return 'string';
+  }
+}
+
+function parseHttpTracingCustomTag(value: unknown, path: string): HttpTracingCustomTag {
+  const customTag = object(value, path);
+  validateProtoFields(customTag, path, 'customTag');
+  const tag = requiredString(field(customTag, 'tag'), `${path}.tag`);
+  const valueType = parseHttpTracingCustomTagValueType(field(customTag, 'value_type'), `${path}.value_type`);
+  const selected = oneof(customTag, path, ['literal', 'environment', 'request_header', 'metadata', 'value']);
+  if (selected === 'literal') {
+    const literalPath = `${path}.literal`;
+    const literal = object(field(customTag, selected), literalPath);
+    validateProtoFields(literal, literalPath, 'customTagLiteral');
+    return { tag, kind: 'literal', value: requiredString(field(literal, 'value'), `${literalPath}.value`), valueType };
+  }
+  if (selected === 'environment') {
+    const environmentPath = `${path}.environment`;
+    const environment = object(field(customTag, selected), environmentPath);
+    validateProtoFields(environment, environmentPath, 'customTagEnvironment');
+    const name = requiredString(field(environment, 'name'), `${environmentPath}.name`);
+    const defaultValue = field(environment, 'default_value') === undefined
+      ? ''
+      : stringValue(field(environment, 'default_value'), `${environmentPath}.default_value`);
+    return { tag, kind: 'environment', value: process.env[name] ?? defaultValue, valueType };
+  }
+  if (selected === 'request_header') {
+    const headerPath = `${path}.request_header`;
+    const header = object(field(customTag, selected), headerPath);
+    validateProtoFields(header, headerPath, 'customTagHeader');
+    const name = requiredString(field(header, 'name'), `${headerPath}.name`);
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name)) {
+      throw new ConfigurationError(`${headerPath}.name must be an HTTP header name`);
+    }
+    const defaultValue = field(header, 'default_value') === undefined
+      ? ''
+      : stringValue(field(header, 'default_value'), `${headerPath}.default_value`);
+    return { tag, kind: 'request_header', name: name.toLowerCase(), defaultValue, valueType };
+  }
+  if (selected === 'metadata') {
+    const metadataPath = `${path}.metadata`;
+    const metadata = object(field(customTag, selected), metadataPath);
+    validateProtoFields(metadata, metadataPath, 'customTagMetadata');
+    const kindPath = `${metadataPath}.kind`;
+    const kind = object(field(metadata, 'kind'), kindPath);
+    validateProtoFields(kind, kindPath, 'metadataKind');
+    const selectedKind = oneof(kind, kindPath, ['request', 'route', 'cluster', 'host']) as 'request' | 'route' | 'cluster' | 'host';
+    validateProtoFields(object(field(kind, selectedKind), `${kindPath}.${selectedKind}`), `${kindPath}.${selectedKind}`, 'empty');
+    const defaultValue = field(metadata, 'default_value') === undefined
+      ? ''
+      : stringValue(field(metadata, 'default_value'), `${metadataPath}.default_value`);
+    return {
+      tag,
+      kind: 'metadata',
+      metadataKind: selectedKind,
+      metadataKey: parseMetadataKey(field(metadata, 'metadata_key'), `${metadataPath}.metadata_key`),
+      defaultValue,
+      valueType,
+    };
+  }
+  const template = stringValue(field(customTag, selected), `${path}.value`);
+  validateHeaderMutationFormatter(template, `${path}.value`, new Set(['DURATION', 'START_TIME']), true);
+  return { tag, kind: 'formatter', template, valueType };
+}
+
+function parseHttpTracingCustomTags(value: unknown, path: string): HttpTracingCustomTag[] {
+  if (value === undefined) return [];
+  return array(value, path).map((entry, index) => parseHttpTracingCustomTag(entry, `${path}[${index}]`));
+}
+
+function validateZipkinRequestPath(value: string, path: string): void {
+  if (!value.startsWith('/') || value.includes('#') || value.includes('\\') || /[\u0000-\u0020\u007f]/.test(value)) {
+    throw new ConfigurationError(`${path} must be a valid absolute HTTP request path`);
+  }
+}
+
+function validateZipkinCollectorAuthority(value: string, path: string): void {
+  if (/[\u0000-\u0020\u007f/@?#\\]/.test(value)) {
+    throw new ConfigurationError(`${path} must be a valid HTTP authority`);
+  }
+  let uri: URL;
+  try {
+    uri = new URL(`http://${value}`);
+  } catch {
+    throw new ConfigurationError(`${path} must be a valid HTTP authority`);
+  }
+  if (uri.hostname === '' || uri.username !== '' || uri.password !== '' || uri.pathname !== '/' || uri.search !== '' || uri.hash !== '') {
+    throw new ConfigurationError(`${path} must be a valid HTTP authority`);
+  }
+}
+
+function parseHttpTracing(value: unknown, path: string): HttpTracingConfig | undefined {
+  if (value === undefined) return undefined;
+  const tracingPath = path;
+  const tracing = object(value, tracingPath);
+  validateProtoFields(tracing, tracingPath, 'hcmTracing');
+  const parseSampling = (name: string): number => {
+    const percentValue = field(tracing, name);
+    if (percentValue === undefined) return 1_000_000;
+    const percentPath = `${tracingPath}.${name}`;
+    const percent = object(percentValue, percentPath);
+    validateProtoFields(percent, percentPath, 'percent');
+    const valuePercent = finiteNumber(field(percent, 'value') ?? 0, `${percentPath}.value`);
+    if (valuePercent < 0 || valuePercent > 100) {
+      throw new ConfigurationError(`${percentPath}.value must be between 0 and 100`);
+    }
+    return Math.round(valuePercent * 10_000);
+  };
+  const customTags = parseHttpTracingCustomTags(field(tracing, 'custom_tags'), `${tracingPath}.custom_tags`);
+  if (booleanValue(field(tracing, 'verbose'), `${tracingPath}.verbose`, false)) {
+    throw new ConfigurationError(`${tracingPath}.verbose requires HTTP stream-event tracing`);
+  }
+  const spawnUpstreamSpanValue = field(tracing, 'spawn_upstream_span');
+  const spawnUpstreamSpan = spawnUpstreamSpanValue === undefined
+    ? false
+    : parseBooleanWrapper(spawnUpstreamSpanValue, `${tracingPath}.spawn_upstream_span`);
+  const upstreamOperation = field(tracing, 'upstream_operation');
+  const normalizedUpstreamOperation = upstreamOperation === undefined
+    ? undefined
+    : stringValue(upstreamOperation, `${tracingPath}.upstream_operation`);
+  if (normalizedUpstreamOperation !== undefined && normalizedUpstreamOperation !== '') {
+    validateHeaderMutationFormatter(
+      normalizedUpstreamOperation,
+      `${tracingPath}.upstream_operation`,
+      new Set(['DURATION', 'START_TIME']),
+    );
+  }
+  const operationValue = field(tracing, 'operation');
+  const operation = operationValue === undefined ? undefined : stringValue(operationValue, `${tracingPath}.operation`);
+  if (operation !== undefined) validateHeaderMutationFormatter(operation, `${tracingPath}.operation`, new Set(['DURATION', 'START_TIME']));
+  const maxPathTagLengthValue = field(tracing, 'max_path_tag_length');
+  const maxPathTagLength = maxPathTagLengthValue === undefined
+    ? 256
+    : integer(
+      parseUInt32Wrapper(maxPathTagLengthValue, `${tracingPath}.max_path_tag_length`),
+      `${tracingPath}.max_path_tag_length`,
+      0,
+      4_294_967_295,
+    );
+
+  let provider: HttpTracingConfig['provider'];
+  const providerValue = field(tracing, 'provider');
+  if (providerValue !== undefined) {
+    const providerPath = `${tracingPath}.provider`;
+    const httpTracer = object(providerValue, providerPath);
+    validateProtoFields(httpTracer, providerPath, 'tracingHttp');
+    const providerName = requiredString(field(httpTracer, 'name'), `${providerPath}.name`);
+    const typedPath = `${providerPath}.typed_config`;
+    const typedValue = object(field(httpTracer, 'typed_config'), typedPath);
+    const typeUrl = field(typedValue, '@type') ?? field(typedValue, 'type_url');
+    if (providerName === 'envoy.tracers.opentelemetry') {
+      if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.config.trace.v3.OpenTelemetryConfig') {
+        throw new ConfigurationError(`${typedPath} must identify envoy.config.trace.v3.OpenTelemetryConfig`);
+      }
+      validateProtoFields(typedValue, typedPath, 'openTelemetryConfig');
+      rejectPresentFields(
+        typedValue,
+        typedPath,
+        [
+          'http_service',
+          'exporter',
+          'resource_detectors',
+          'sampler',
+          'max_cache_size',
+          'set_telemetry_sdk_resource_attributes',
+          'set_service_name_resource_attribute',
+          'set_instrumentation_scope',
+        ],
+        'the corresponding OpenTelemetry exporter behavior',
+      );
+      const serviceNameValue = field(typedValue, 'service_name');
+      const serviceName = serviceNameValue === undefined || serviceNameValue === ''
+        ? 'unknown_service:envoy'
+        : stringValue(serviceNameValue, `${typedPath}.service_name`);
+      const grpcServiceValue = field(typedValue, 'grpc_service');
+      if (grpcServiceValue === undefined) {
+        provider = {
+          kind: 'opentelemetry',
+          serviceName,
+          serviceTimeoutMs: 200,
+          serviceInitialMetadata: [],
+        };
+      } else {
+        const grpcServicePath = `${typedPath}.grpc_service`;
+        const grpcService = object(grpcServiceValue, grpcServicePath);
+        if (field(grpcService, 'retry_policy') !== undefined) {
+          throw new ConfigurationError(`${grpcServicePath}.retry_policy requires gRPC exporter retry behavior`);
+        }
+        const envoyGrpcValue = field(grpcService, 'envoy_grpc');
+        const envoyGrpcPath = `${grpcServicePath}.envoy_grpc`;
+        const envoyGrpc = envoyGrpcValue === undefined ? {} : object(envoyGrpcValue, envoyGrpcPath);
+        if (field(envoyGrpc, 'retry_policy') !== undefined) {
+          throw new ConfigurationError(`${envoyGrpcPath}.retry_policy requires gRPC exporter retry behavior`);
+        }
+        const serviceConfig = parseExtAuthzGrpcService(grpcService, grpcServicePath);
+        provider = {
+          kind: 'opentelemetry',
+          serviceName,
+          serviceCluster: serviceConfig.cluster,
+          ...(serviceConfig.authority === undefined ? {} : { serviceAuthority: serviceConfig.authority }),
+          serviceTimeoutMs: serviceConfig.timeoutMs,
+          serviceInitialMetadata: serviceConfig.initialMetadata,
+        };
+      }
+    } else if (providerName === 'envoy.tracers.datadog') {
+      if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.config.trace.v3.DatadogConfig') {
+        throw new ConfigurationError(`${typedPath} must identify envoy.config.trace.v3.DatadogConfig`);
+      }
+      validateProtoFields(typedValue, typedPath, 'datadogConfig');
+      if (field(typedValue, 'remote_config') !== undefined) {
+        throw new ConfigurationError(`${typedPath}.remote_config requires Datadog Remote Configuration polling support`);
+      }
+      const clusterValue = requiredString(field(typedValue, 'collector_cluster'), `${typedPath}.collector_cluster`);
+      if (clusterValue === '') throw new ConfigurationError(`${typedPath}.collector_cluster must be non-empty`);
+      const serviceName = requiredString(field(typedValue, 'service_name'), `${typedPath}.service_name`);
+      if (serviceName === '') throw new ConfigurationError(`${typedPath}.service_name must be non-empty`);
+      const collectorHostnameValue = field(typedValue, 'collector_hostname');
+      const serviceAuthority = collectorHostnameValue === undefined || collectorHostnameValue === ''
+        ? clusterValue
+        : requiredString(collectorHostnameValue, `${typedPath}.collector_hostname`);
+      if (collectorHostnameValue !== undefined && collectorHostnameValue !== '') {
+        validateZipkinCollectorAuthority(serviceAuthority, `${typedPath}.collector_hostname`);
+      }
+      provider = {
+        kind: 'datadog',
+        serviceName,
+        serviceCluster: clusterValue,
+        serviceAuthority,
+        serviceTimeoutMs: 2_000,
+        serviceInitialMetadata: [],
+      };
+    } else if (providerName === 'envoy.tracers.xray') {
+      if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.config.trace.v3.XRayConfig') {
+        throw new ConfigurationError(`${typedPath} must identify envoy.config.trace.v3.XRayConfig`);
+      }
+      validateProtoFields(typedValue, typedPath, 'xrayConfig');
+      const segmentName = requiredString(field(typedValue, 'segment_name'), `${typedPath}.segment_name`);
+      if (segmentName === '') throw new ConfigurationError(`${typedPath}.segment_name must be non-empty`);
+      const daemonEndpointValue = field(typedValue, 'daemon_endpoint');
+      const daemonEndpoint = daemonEndpointValue === undefined
+        ? { kind: 'socket_address' as const, host: '127.0.0.1', port: 2_000, protocol: 'UDP' as const }
+        : parseAddress(daemonEndpointValue, `${typedPath}.daemon_endpoint`, false, true, true);
+      if (daemonEndpoint.kind !== 'socket_address') {
+        throw new ConfigurationError(`${typedPath}.daemon_endpoint must be a UDP socket address`);
+      }
+      const samplingManifestValue = field(typedValue, 'sampling_rule_manifest');
+      const samplingRuleManifest = samplingManifestValue === undefined
+        ? undefined
+        : parseTlsDataSource(samplingManifestValue, `${typedPath}.sampling_rule_manifest`, true);
+      const segmentFieldsValue = field(typedValue, 'segment_fields');
+      const segmentFieldsPath = `${typedPath}.segment_fields`;
+      let segmentOrigin: string | undefined;
+      let segmentAwsMetadata: Record<string, unknown> | undefined;
+      if (segmentFieldsValue !== undefined) {
+        const segmentFields = object(segmentFieldsValue, segmentFieldsPath);
+        validateProtoFields(segmentFields, segmentFieldsPath, 'xraySegmentFields');
+        const originValue = field(segmentFields, 'origin');
+        if (originValue !== undefined) segmentOrigin = stringValue(originValue, `${segmentFieldsPath}.origin`);
+        const awsValue = field(segmentFields, 'aws');
+        if (awsValue !== undefined) segmentAwsMetadata = { ...object(awsValue, `${segmentFieldsPath}.aws`) };
+      }
+      provider = {
+        kind: 'xray',
+        serviceName: segmentName,
+        serviceTimeoutMs: 0,
+        serviceInitialMetadata: [],
+        daemonEndpoint: { ...daemonEndpoint, protocol: 'UDP' },
+        ...(samplingRuleManifest === undefined ? {} : { samplingRuleManifest }),
+        segmentName,
+        ...(segmentOrigin === undefined ? {} : { segmentOrigin }),
+        ...(segmentAwsMetadata === undefined ? {} : { segmentAwsMetadata }),
+      };
+    } else if (providerName === 'envoy.tracers.zipkin') {
+      if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.config.trace.v3.ZipkinConfig') {
+        throw new ConfigurationError(`${typedPath} must identify envoy.config.trace.v3.ZipkinConfig`);
+      }
+      validateProtoFields(typedValue, typedPath, 'zipkinConfig');
+      const collectorServiceValue = field(typedValue, 'collector_service');
+      let serviceCluster: string;
+      let serviceAuthority: string;
+      let servicePath: string;
+      let serviceTimeoutMs = 5_000;
+      let serviceInitialMetadata: HeaderAddition[] = [];
+      if (collectorServiceValue !== undefined) {
+        const collectorServicePath = `${typedPath}.collector_service`;
+        const collectorService = object(collectorServiceValue, collectorServicePath);
+        validateProtoFields(collectorService, collectorServicePath, 'httpService');
+        const formatterValues = field(collectorService, 'formatters');
+        if (formatterValues !== undefined && array(formatterValues, `${collectorServicePath}.formatters`).length > 0) {
+          throw new ConfigurationError(`${collectorServicePath}.formatters requires the corresponding HTTP service formatter extensions`);
+        }
+        const httpUriPath = `${collectorServicePath}.http_uri`;
+        const httpUri = object(field(collectorService, 'http_uri'), httpUriPath);
+        validateProtoFields(httpUri, httpUriPath, 'httpUri');
+        const uriValue = requiredString(field(httpUri, 'uri'), `${httpUriPath}.uri`);
+        if (uriValue === '') throw new ConfigurationError(`${httpUriPath}.uri must be non-empty`);
+        if (/[\u0000-\u001f\u007f\\]/.test(uriValue)) {
+          throw new ConfigurationError(`${httpUriPath}.uri must not contain control characters or backslashes`);
+        }
+        const clusterValue = requiredString(field(httpUri, 'cluster'), `${httpUriPath}.cluster`);
+        if (clusterValue === '') throw new ConfigurationError(`${httpUriPath}.cluster must be non-empty`);
+        serviceCluster = clusterValue;
+        if (uriValue.startsWith('/')) {
+          validateZipkinRequestPath(uriValue, `${httpUriPath}.uri`);
+          serviceAuthority = serviceCluster;
+          servicePath = uriValue;
+        } else {
+          let uri: URL;
+          try {
+            uri = new URL(uriValue);
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : 'invalid URI';
+            throw new ConfigurationError(`${httpUriPath}.uri is invalid: ${detail}`);
+          }
+          if ((uri.protocol !== 'http:' && uri.protocol !== 'https:') || uri.host === ''
+            || uri.username !== '' || uri.password !== '' || uri.hash !== '') {
+            throw new ConfigurationError(`${httpUriPath}.uri must be an HTTP or HTTPS URI without credentials or a fragment`);
+          }
+          serviceAuthority = uri.host;
+          servicePath = `${uri.pathname || '/'}${uri.search}`;
+          validateZipkinRequestPath(servicePath, `${httpUriPath}.uri`);
+        }
+        const timeoutValue = field(httpUri, 'timeout');
+        serviceTimeoutMs = parseDuration(timeoutValue, `${httpUriPath}.timeout`, serviceTimeoutMs);
+        if (serviceTimeoutMs <= 0) throw new ConfigurationError(`${httpUriPath}.timeout must be positive`);
+        serviceInitialMetadata = parseHeaderAdditions(
+          field(collectorService, 'request_headers_to_add'),
+          `${collectorServicePath}.request_headers_to_add`,
+          true,
+        );
+      } else {
+        const clusterValue = requiredString(field(typedValue, 'collector_cluster'), `${typedPath}.collector_cluster`);
+        if (clusterValue === '') throw new ConfigurationError(`${typedPath}.collector_cluster must be non-empty`);
+        const endpoint = requiredString(field(typedValue, 'collector_endpoint'), `${typedPath}.collector_endpoint`);
+        validateZipkinRequestPath(endpoint, `${typedPath}.collector_endpoint`);
+        serviceCluster = clusterValue;
+        const hostnameValue = field(typedValue, 'collector_hostname');
+        serviceAuthority = hostnameValue === undefined || hostnameValue === ''
+          ? serviceCluster
+          : requiredString(hostnameValue, `${typedPath}.collector_hostname`);
+        if (hostnameValue !== undefined && hostnameValue !== '') {
+          validateZipkinCollectorAuthority(serviceAuthority, `${typedPath}.collector_hostname`);
+        }
+        servicePath = endpoint;
+      }
+      const collectorEndpointVersion = parseOAuth2Enum(
+        field(typedValue, 'collector_endpoint_version'),
+        `${typedPath}.collector_endpoint_version`,
+        ['DEPRECATED_AND_UNAVAILABLE_DO_NOT_USE', 'HTTP_JSON', 'HTTP_PROTO', 'GRPC'] as const,
+        'DEPRECATED_AND_UNAVAILABLE_DO_NOT_USE',
+      );
+      if (collectorEndpointVersion === 'DEPRECATED_AND_UNAVAILABLE_DO_NOT_USE') {
+        throw new ConfigurationError(`${typedPath}.collector_endpoint_version must be HTTP_JSON or HTTP_PROTO`);
+      }
+      if (collectorEndpointVersion === 'GRPC') {
+        throw new ConfigurationError(`${typedPath}.collector_endpoint_version GRPC requires the Zipkin gRPC exporter`);
+      }
+      provider = {
+        kind: 'zipkin',
+        serviceName: 'envoy',
+        serviceCluster,
+        serviceAuthority,
+        servicePath,
+        serviceTimeoutMs,
+        serviceInitialMetadata,
+        collectorEndpointVersion,
+        traceId128Bit: booleanValue(field(typedValue, 'trace_id_128bit'), `${typedPath}.trace_id_128bit`, false),
+        sharedSpanContext: field(typedValue, 'shared_span_context') === undefined
+          ? true
+          : parseBooleanWrapper(field(typedValue, 'shared_span_context'), `${typedPath}.shared_span_context`),
+        splitSpansForRequest: booleanValue(field(typedValue, 'split_spans_for_request'), `${typedPath}.split_spans_for_request`, false),
+        traceContextOption: parseOAuth2Enum(
+          field(typedValue, 'trace_context_option'),
+          `${typedPath}.trace_context_option`,
+          ['USE_B3', 'USE_B3_WITH_W3C_PROPAGATION'] as const,
+          'USE_B3',
+        ),
+        timestampTraceIds: booleanValue(field(typedValue, 'timestamp_trace_ids'), `${typedPath}.timestamp_trace_ids`, false),
+      };
+    } else {
+      throw new ConfigurationError(`${providerPath}.name must identify envoy.tracers.opentelemetry, envoy.tracers.zipkin, envoy.tracers.datadog, or envoy.tracers.xray`);
+    }
+  }
+
+  return {
+    clientSamplingFraction: parseSampling('client_sampling'),
+    randomSamplingFraction: parseSampling('random_sampling'),
+    overallSamplingFraction: parseSampling('overall_sampling'),
+    noContextPropagation: booleanValue(
+      field(tracing, 'no_context_propagation'),
+      `${tracingPath}.no_context_propagation`,
+      false,
+    ),
+    spawnUpstreamSpan,
+    ...(operation === undefined || operation === '' ? {} : { operation }),
+    ...(normalizedUpstreamOperation === undefined || normalizedUpstreamOperation === ''
+      ? {}
+      : { upstreamOperation: normalizedUpstreamOperation }),
+    ...(customTags.length === 0 ? {} : { customTags }),
+    maxPathTagLength,
+    ...(provider === undefined ? {} : { provider }),
+  };
+}
+
+function parseHttpRouteTracing(value: unknown, path: string): HttpRouteTracingConfig | undefined {
+  if (value === undefined) return undefined;
+  const tracing = object(value, path);
+  validateProtoFields(tracing, path, 'routeTracing');
+  const parseSampling = (name: string): number => {
+    const percentValue = field(tracing, name);
+    if (percentValue === undefined) return 1_000_000;
+    const percentPath = `${path}.${name}`;
+    return parseFaultFraction(percentValue, percentPath).fractionPerMillion;
+  };
+  const customTags = parseHttpTracingCustomTags(field(tracing, 'custom_tags'), `${path}.custom_tags`);
+  const upstreamOperationValue = field(tracing, 'upstream_operation');
+  const upstreamOperation = upstreamOperationValue === undefined
+    ? undefined
+    : stringValue(upstreamOperationValue, `${path}.upstream_operation`);
+  if (upstreamOperation !== undefined && upstreamOperation !== '') {
+    validateHeaderMutationFormatter(upstreamOperation, `${path}.upstream_operation`, new Set(['DURATION', 'START_TIME']));
+  }
+  const operationValue = field(tracing, 'operation');
+  const operation = operationValue === undefined ? undefined : stringValue(operationValue, `${path}.operation`);
+  if (operation !== undefined) validateHeaderMutationFormatter(operation, `${path}.operation`, new Set(['DURATION', 'START_TIME']));
+  return {
+    clientSamplingFraction: parseSampling('client_sampling'),
+    randomSamplingFraction: parseSampling('random_sampling'),
+    overallSamplingFraction: parseSampling('overall_sampling'),
+    ...(operation === undefined || operation === '' ? {} : { operation }),
+    ...(upstreamOperation === undefined || upstreamOperation === '' ? {} : { upstreamOperation }),
+    ...(customTags.length === 0 ? {} : { customTags }),
   };
 }
 
@@ -4408,6 +6534,11 @@ function parseLegacyCorsPolicy(value: unknown, path: string): CorsPolicy | undef
 }
 
 const supportedHttpPerFilterConfigNames = new Set([
+  'envoy.filters.http.api_key_auth',
+  'envoy.filters.http.basic_auth',
+  'envoy.filters.http.ext_authz',
+  'envoy.filters.http.jwt_authn',
+  'envoy.filters.http.oauth2',
   'envoy.filters.http.buffer',
   'envoy.filters.http.body_size_limit',
   'envoy.filters.http.cors',
@@ -4417,6 +6548,7 @@ const supportedHttpPerFilterConfigNames = new Set([
   'envoy.filters.http.json_to_metadata',
   'envoy.filters.http.compressor',
   'envoy.filters.http.local_ratelimit',
+  'envoy.filters.http.ratelimit',
   'envoy.filters.http.rbac',
 ]);
 
@@ -4642,7 +6774,12 @@ const headerMutationFormatterMetadataTypes = new Set([
   'LISTENER_FILTER_CHAIN',
 ]);
 
-function validateHeaderMutationFormatter(value: string, path: string): void {
+function validateHeaderMutationFormatter(
+  value: string,
+  path: string,
+  additionalNoArgumentCommands: ReadonlySet<string> = new Set(),
+  allowUnknownCommands = false,
+): void {
   for (let index = 0; index < value.length;) {
     if (value[index] !== '%') {
       index += 1;
@@ -4653,10 +6790,17 @@ function validateHeaderMutationFormatter(value: string, path: string): void {
       continue;
     }
     const end = value.indexOf('%', index + 1);
-    if (end < 0) throw new ConfigurationError(`${path} has an unterminated formatter operator`);
+    if (end < 0) {
+      if (allowUnknownCommands) break;
+      throw new ConfigurationError(`${path} has an unterminated formatter operator`);
+    }
     const token = value.slice(index + 1, end);
     const match = /^([A-Z_]+)(?:\(([^()]*)\))?(?::([0-9]+))?$/.exec(token);
     if (!match) {
+      if (allowUnknownCommands) {
+        index = end + 1;
+        continue;
+      }
       throw new ConfigurationError(`${path} uses an unsupported HTTP header formatter operator`);
     }
     const command = match[1];
@@ -4704,11 +6848,12 @@ function validateHeaderMutationFormatter(value: string, path: string): void {
       if (argument !== undefined && (!/^\d+$/.test(argument) || !Number.isSafeInteger(Number(argument)) || Number(argument) > 128)) {
         throw new ConfigurationError(`${path} ${command} prefix length must be an integer from 0 through 128`);
       }
-    } else if (headerMutationFormatterNoArgumentCommands.has(command)) {
+    } else if (headerMutationFormatterNoArgumentCommands.has(command)
+      || additionalNoArgumentCommands.has(command)) {
       if (argument !== undefined) {
         throw new ConfigurationError(`${path} ${command} does not take an argument`);
       }
-    } else {
+    } else if (!allowUnknownCommands) {
       throw new ConfigurationError(`${path} uses an unsupported HTTP header formatter operator`);
     }
     if (match[3] !== undefined && !Number.isSafeInteger(Number(match[3]))) {
@@ -5147,7 +7292,7 @@ function parseTlsProtocolVersion(value: unknown, path: string, fallback: TlsProt
   return index === 0 ? fallback : nodeTlsProtocols[index - 1];
 }
 
-function parseTlsDataSource(value: unknown, path: string): TlsDataSource {
+function parseTlsDataSource(value: unknown, path: string, allowEmptyInline = false): TlsDataSource {
   const source = object(value, path);
   validateProtoFields(source, path, 'dataSource');
   rejectPresentFields(source, path, ['watched_directory'], 'file-watch support');
@@ -5161,7 +7306,7 @@ function parseTlsDataSource(value: unknown, path: string): TlsDataSource {
   const valueFromConfig = selected === 'inline_bytes'
     ? decodeBase64(field(source, selected), `${path}.inline_bytes`)
     : Buffer.from(stringValue(field(source, selected), `${path}.inline_string`), 'utf8');
-  if (valueFromConfig.byteLength === 0) {
+  if (valueFromConfig.byteLength === 0 && !allowEmptyInline) {
     throw new ConfigurationError(`${path}.${selected} must contain TLS data`);
   }
   return { kind: 'inline', value: valueFromConfig };
@@ -5199,6 +7344,351 @@ function parseSdsSecretReference(value: unknown, path: string): SdsSecretReferen
     source: 'ads',
     initialFetchTimeoutMs: parseDuration(field(source, 'initial_fetch_timeout'), `${sourcePath}.initial_fetch_timeout`, 15_000),
   };
+}
+
+function parseOAuth2Enum<T extends string>(value: unknown, path: string, values: readonly T[], fallback: T): T {
+  if (value === undefined) return fallback;
+  const index = typeof value === 'number'
+    ? integer(value, path, 0, values.length - 1)
+    : values.indexOf(stringValue(value, path) as T);
+  if (index < 0 || index >= values.length) throw new ConfigurationError(`${path} must be ${values.join(', ')}`);
+  return values[index]!;
+}
+
+function parseOAuth2PathMatcher(value: unknown, path: string): CorsOriginMatcher {
+  const matcher = object(value, path);
+  validateProtoFields(matcher, path, 'pathMatcher');
+  if (field(matcher, 'path') === undefined) throw new ConfigurationError(`${path}.path is required`);
+  return parseStringMatcher(field(matcher, 'path'), `${path}.path`);
+}
+
+function parseOAuth2Endpoint(value: unknown, path: string): OAuth2TokenEndpoint {
+  const endpoint = object(value, path);
+  validateProtoFields(endpoint, path, 'httpUri');
+  const uriValue = requiredString(field(endpoint, 'uri'), `${path}.uri`);
+  let uri: URL;
+  try {
+    uri = new URL(uriValue);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'invalid URI';
+    throw new ConfigurationError(`${path}.uri is invalid: ${detail}`);
+  }
+  if ((uri.protocol !== 'http:' && uri.protocol !== 'https:') || uri.host === ''
+    || uri.username !== '' || uri.password !== '' || uri.hash !== '') {
+    throw new ConfigurationError(`${path}.uri must be an HTTP or HTTPS URI without credentials or a fragment`);
+  }
+  const cluster = requiredString(field(endpoint, 'cluster'), `${path}.cluster`);
+  if (cluster === '') throw new ConfigurationError(`${path}.cluster must be non-empty`);
+  const timeoutValue = field(endpoint, 'timeout');
+  if (timeoutValue === undefined) throw new ConfigurationError(`${path}.timeout is required`);
+  const timeoutMs = parseDuration(timeoutValue, `${path}.timeout`, -1);
+  if (timeoutMs <= 0) throw new ConfigurationError(`${path}.timeout must be positive`);
+  return { uri: uri.toString(), cluster, scheme: uri.protocol === 'https:' ? 'https' : 'http', authority: uri.host, timeoutMs };
+}
+
+function parseOAuth2CookieConfig(value: unknown, path: string): OAuth2CookieConfig {
+  const cookie = object(value, path);
+  validateProtoFields(cookie, path, 'oauth2CookieConfig');
+  const sameSite = parseOAuth2Enum(
+    field(cookie, 'same_site'), `${path}.same_site`, ['DISABLED', 'STRICT', 'LAX', 'NONE'] as const, 'DISABLED',
+  );
+  const cookiePath = stringValue(field(cookie, 'path') ?? '/', `${path}.path`) || '/';
+  if (!/^\/[^\x00-\x20\x7f",;<>\\]*$/.test(cookiePath)) {
+    throw new ConfigurationError(`${path}.path must be a valid cookie path beginning with /`);
+  }
+  return { sameSite, path: cookiePath, partitioned: booleanValue(field(cookie, 'partitioned'), `${path}.partitioned`, false) };
+}
+
+function parseOAuth2CookieNames(value: unknown, path: string): OAuth2CookieNames {
+  const names = value === undefined ? {} : object(value, path);
+  if (value !== undefined) validateProtoFields(names, path, 'oauth2CookieNames');
+  const result: OAuth2CookieNames = {
+    bearerToken: 'BearerToken', oauthHmac: 'OauthHMAC', oauthExpires: 'OauthExpires', idToken: 'IdToken',
+    refreshToken: 'RefreshToken', oauthNonce: 'OauthNonce', codeVerifier: 'OauthCodeVerifier',
+  };
+  const fields = [
+    ['bearer_token', 'bearerToken'], ['oauth_hmac', 'oauthHmac'], ['oauth_expires', 'oauthExpires'],
+    ['id_token', 'idToken'], ['refresh_token', 'refreshToken'], ['oauth_nonce', 'oauthNonce'],
+    ['code_verifier', 'codeVerifier'],
+  ] as const;
+  for (const [name, property] of fields) {
+    const configured = field(names, name);
+    if (configured === undefined) continue;
+    const parsed = requiredString(configured, `${path}.${name}`);
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(parsed)) {
+      throw new ConfigurationError(`${path}.${name} must be an HTTP cookie name`);
+    }
+    result[property] = parsed;
+  }
+  const allNames = Object.values(result);
+  if (new Set(allNames).size !== allNames.length) throw new ConfigurationError(`${path} must use unique cookie names`);
+  return result;
+}
+
+function parseOAuth2Config(value: unknown, path: string): OAuth2Config {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'oauth2Config');
+  const endpointValue = field(config, 'token_endpoint');
+  if (endpointValue === undefined) throw new ConfigurationError(`${path}.token_endpoint is required`);
+  const credentialsValue = field(config, 'credentials');
+  if (credentialsValue === undefined) throw new ConfigurationError(`${path}.credentials is required`);
+  const credentialsPath = `${path}.credentials`;
+  const credentials = object(credentialsValue, credentialsPath);
+  validateProtoFields(credentials, credentialsPath, 'oauth2Credentials');
+  const clientId = requiredString(field(credentials, 'client_id'), `${credentialsPath}.client_id`);
+  if (clientId === '') throw new ConfigurationError(`${credentialsPath}.client_id must be non-empty`);
+  const tokenSecretValue = field(credentials, 'token_secret');
+  const tokenSecret = tokenSecretValue === undefined ? undefined : parseSdsSecretReference(tokenSecretValue, `${credentialsPath}.token_secret`);
+  const hmacSecretValue = field(credentials, 'hmac_secret');
+  if (hmacSecretValue === undefined) throw new ConfigurationError(`${credentialsPath}.hmac_secret is required`);
+  const hmacSecret = parseSdsSecretReference(hmacSecretValue, `${credentialsPath}.hmac_secret`);
+  const authType = parseOAuth2Enum(
+    field(config, 'auth_type'), `${path}.auth_type`,
+    ['URL_ENCODED_BODY', 'BASIC_AUTH', 'TLS_CLIENT_AUTH', 'PRIVATE_KEY_JWT'] as const, 'URL_ENCODED_BODY',
+  );
+  if (authType !== 'TLS_CLIENT_AUTH' && tokenSecret === undefined) {
+    throw new ConfigurationError(`${credentialsPath}.token_secret is required unless auth_type is TLS_CLIENT_AUTH`);
+  }
+
+  const validateEndpoint = (endpoint: string, endpointPath: string): void => {
+    let url: URL;
+    try { url = new URL(endpoint); } catch (error) {
+      const detail = error instanceof Error ? error.message : 'invalid URI';
+      throw new ConfigurationError(`${endpointPath} is invalid: ${detail}`);
+    }
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.host === ''
+      || url.username !== '' || url.password !== '' || url.hash !== '') {
+      throw new ConfigurationError(`${endpointPath} must be an HTTP or HTTPS URI without credentials or a fragment`);
+    }
+  };
+  const authorizationEndpoint = requiredString(field(config, 'authorization_endpoint'), `${path}.authorization_endpoint`);
+  validateEndpoint(authorizationEndpoint, `${path}.authorization_endpoint`);
+  const endSessionValue = field(config, 'end_session_endpoint');
+  const endSessionEndpoint = endSessionValue === undefined || endSessionValue === '' ? undefined : requiredString(endSessionValue, `${path}.end_session_endpoint`);
+  if (endSessionEndpoint !== undefined) validateEndpoint(endSessionEndpoint, `${path}.end_session_endpoint`);
+  let postLogoutRedirectUri: OAuth2Config['postLogoutRedirectUri'];
+  const postLogoutValue = field(config, 'post_logout_redirect_uri');
+  if (postLogoutValue !== undefined) {
+    const postLogoutPath = `${path}.post_logout_redirect_uri`;
+    const postLogout = object(postLogoutValue, postLogoutPath);
+    validateProtoFields(postLogout, postLogoutPath, 'oauth2PostLogoutRedirectUri');
+    const selected = oneof(postLogout, postLogoutPath, ['disabled', 'uri']);
+    if (selected === 'disabled') {
+      if (!booleanValue(field(postLogout, selected), `${postLogoutPath}.disabled`, false)) {
+        throw new ConfigurationError(`${postLogoutPath}.disabled must be true`);
+      }
+      postLogoutRedirectUri = { kind: 'disabled' };
+    } else {
+      const uri = requiredString(field(postLogout, 'uri'), `${postLogoutPath}.uri`);
+      if (uri === '') throw new ConfigurationError(`${postLogoutPath}.uri must be non-empty`);
+      postLogoutRedirectUri = { kind: 'uri', value: uri };
+    }
+  }
+
+  const redirectUri = requiredString(field(config, 'redirect_uri'), `${path}.redirect_uri`);
+  if (redirectUri === '') throw new ConfigurationError(`${path}.redirect_uri must be non-empty`);
+  const redirectPathValue = field(config, 'redirect_path_matcher');
+  const signoutPathValue = field(config, 'signout_path');
+  if (redirectPathValue === undefined) throw new ConfigurationError(`${path}.redirect_path_matcher is required`);
+  if (signoutPathValue === undefined) throw new ConfigurationError(`${path}.signout_path is required`);
+
+  const forwardBearerToken = booleanValue(field(config, 'forward_bearer_token'), `${path}.forward_bearer_token`, false);
+  const preserveAuthorizationHeader = booleanValue(field(config, 'preserve_authorization_header'), `${path}.preserve_authorization_header`, false);
+  const forwardIdValue = field(config, 'forward_id_token');
+  let forwardIdTokenHeader: string | undefined;
+  if (forwardIdValue !== undefined) {
+    const forwardPath = `${path}.forward_id_token`;
+    const forwarding = object(forwardIdValue, forwardPath);
+    validateProtoFields(forwarding, forwardPath, 'oauth2TokenForwarding');
+    const header = requiredString(field(forwarding, 'header'), `${forwardPath}.header`).toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(header) || header === 'host') {
+      throw new ConfigurationError(`${forwardPath}.header must be a valid non-Host HTTP header name`);
+    }
+    forwardIdTokenHeader = header;
+  }
+  if (forwardBearerToken && preserveAuthorizationHeader) {
+    throw new ConfigurationError(`${path}.forward_bearer_token and ${path}.preserve_authorization_header cannot both be enabled`);
+  }
+  if (forwardIdTokenHeader === 'authorization' && (forwardBearerToken || preserveAuthorizationHeader)) {
+    throw new ConfigurationError(`${path}.forward_id_token.header conflicts with another Authorization option`);
+  }
+
+  const cookieDomain = stringValue(field(credentials, 'cookie_domain') ?? '', `${credentialsPath}.cookie_domain`);
+  if (/[^\x21-\x3a\x3c-\x7e]/.test(cookieDomain) || cookieDomain.includes('\\')) {
+    throw new ConfigurationError(`${credentialsPath}.cookie_domain contains an invalid cookie-domain character`);
+  }
+  const cookieNames = parseOAuth2CookieNames(field(credentials, 'cookie_names'), `${credentialsPath}.cookie_names`);
+  const cookieConfigs: OAuth2Config['cookieConfigs'] = {};
+  const cookieConfigsValue = field(config, 'cookie_configs');
+  if (cookieConfigsValue !== undefined) {
+    const cookiePath = `${path}.cookie_configs`;
+    const cookieMessage = object(cookieConfigsValue, cookiePath);
+    validateProtoFields(cookieMessage, cookiePath, 'oauth2CookieConfigs');
+    const cookieFields = [
+      ['bearer_token_cookie_config', 'bearerToken'], ['oauth_hmac_cookie_config', 'oauthHmac'],
+      ['oauth_expires_cookie_config', 'oauthExpires'], ['id_token_cookie_config', 'idToken'],
+      ['refresh_token_cookie_config', 'refreshToken'], ['oauth_nonce_cookie_config', 'oauthNonce'],
+      ['code_verifier_cookie_config', 'codeVerifier'],
+    ] as const;
+    for (const [name, property] of cookieFields) {
+      const cookieValue = field(cookieMessage, name);
+      if (cookieValue !== undefined) cookieConfigs[property] = parseOAuth2CookieConfig(cookieValue, `${cookiePath}.${name}`);
+    }
+  }
+
+  const privateKeyJwtValue = field(config, 'private_key_jwt_config');
+  const privateKeyJwtPath = `${path}.private_key_jwt_config`;
+  const privateKeyJwt = privateKeyJwtValue === undefined ? {} : object(privateKeyJwtValue, privateKeyJwtPath);
+  if (privateKeyJwtValue !== undefined) validateProtoFields(privateKeyJwt, privateKeyJwtPath, 'oauth2PrivateKeyJwtConfig');
+  const privateKeyJwtConfig: OAuth2PrivateKeyJwtConfig = {
+    signingAlgorithm: parseOAuth2Enum(
+      field(privateKeyJwt, 'signing_algorithm'), `${privateKeyJwtPath}.signing_algorithm`,
+      ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'] as const, 'RS256',
+    ),
+    assertionLifetimeMs: parseDuration(field(privateKeyJwt, 'assertion_lifetime'), `${privateKeyJwtPath}.assertion_lifetime`, 60_000),
+    ...(field(privateKeyJwt, 'assertion_audience') === undefined ? {} : {
+      assertionAudience: stringValue(field(privateKeyJwt, 'assertion_audience'), `${privateKeyJwtPath}.assertion_audience`),
+    }),
+  };
+  if (privateKeyJwtConfig.assertionLifetimeMs < 1_000) {
+    throw new ConfigurationError(`${privateKeyJwtPath}.assertion_lifetime must be at least one second`);
+  }
+  if (authType !== 'PRIVATE_KEY_JWT' && privateKeyJwtValue !== undefined) {
+    throw new ConfigurationError(`${privateKeyJwtPath} is only valid when auth_type is PRIVATE_KEY_JWT`);
+  }
+
+  const chunkingValue = field(config, 'token_cookie_chunking');
+  let tokenCookieChunking: OAuth2TokenCookieChunking | undefined;
+  if (chunkingValue !== undefined) {
+    const chunkingPath = `${path}.token_cookie_chunking`;
+    const chunking = object(chunkingValue, chunkingPath);
+    validateProtoFields(chunking, chunkingPath, 'oauth2TokenCookieChunking');
+    const maxCookieSize = field(chunking, 'max_cookie_size') === undefined ? 4_096 : uintValue(field(chunking, 'max_cookie_size'), `${chunkingPath}.max_cookie_size`, 4_096);
+    const maxChunks = field(chunking, 'max_chunks') === undefined ? 8 : uintValue(field(chunking, 'max_chunks'), `${chunkingPath}.max_chunks`, 16);
+    if (maxCookieSize < 512) throw new ConfigurationError(`${chunkingPath}.max_cookie_size must be at least 512`);
+    if (maxChunks < 2) throw new ConfigurationError(`${chunkingPath}.max_chunks must be at least 2`);
+    tokenCookieChunking = { maxCookieSize, maxChunks };
+  }
+
+  const allowedRedirectDomains = array(field(config, 'allowed_redirect_domains') ?? [], `${path}.allowed_redirect_domains`).map((entry, index) => {
+    const domainPath = `${path}.allowed_redirect_domains[${index}]`;
+    const domain = requiredString(entry, domainPath).toLowerCase();
+    if (domain === '' || /[\s/@?#\\]/.test(domain) || domain.startsWith('[') || domain.endsWith(']')) {
+      throw new ConfigurationError(`${domainPath} must be a host name without a scheme, port, or brackets`);
+    }
+    const host = domain.startsWith('*.') ? domain.slice(2) : domain;
+    if (host === '' || host.startsWith('.') || host.endsWith('.')) throw new ConfigurationError(`${domainPath} must contain a valid host name`);
+    if (host.includes(':') && isIP(host) !== 6) {
+      throw new ConfigurationError(`${domainPath} must be a host name without a port, or an IPv6 literal`);
+    }
+    return domain;
+  });
+  if (new Set(allowedRedirectDomains).size !== allowedRedirectDomains.length) {
+    throw new ConfigurationError(`${path}.allowed_redirect_domains must be unique`);
+  }
+  const retryPolicyValue = field(config, 'retry_policy');
+  const parsedRetryPolicy = retryPolicyValue === undefined ? undefined : parseRetryPolicy(retryPolicyValue, `${path}.retry_policy`);
+  const retryPolicy = parsedRetryPolicy === undefined ? undefined : {
+    ...parsedRetryPolicy,
+    retryOn: parsedRetryPolicy.retryOn.length === 0
+      ? ['5xx', 'gateway-error', 'connect-failure', 'reset']
+      : parsedRetryPolicy.retryOn,
+  };
+  const authScopes = field(config, 'auth_scopes') === undefined
+    ? ['user']
+    : array(field(config, 'auth_scopes'), `${path}.auth_scopes`).map((scope, index) => requiredString(scope, `${path}.auth_scopes[${index}]`));
+  if (endSessionEndpoint !== undefined && !authScopes.includes('openid')) {
+    throw new ConfigurationError(`${path}.end_session_endpoint requires openid in ${path}.auth_scopes`);
+  }
+  const useRefreshValue = field(config, 'use_refresh_token');
+  const originalRequestUriValue = field(config, 'original_request_uri');
+  return {
+    tokenEndpoint: parseOAuth2Endpoint(endpointValue, `${path}.token_endpoint`),
+    ...(retryPolicy === undefined ? {} : { retryPolicy }),
+    authorizationEndpoint,
+    ...(endSessionEndpoint === undefined ? {} : { endSessionEndpoint }),
+    ...(postLogoutRedirectUri === undefined ? {} : { postLogoutRedirectUri }),
+    clientId,
+    ...(tokenSecret === undefined ? {} : { tokenSecret }),
+    hmacSecret,
+    cookieNames,
+    cookieDomain,
+    redirectUri,
+    redirectPathMatcher: parseOAuth2PathMatcher(redirectPathValue, `${path}.redirect_path_matcher`),
+    signoutPath: parseOAuth2PathMatcher(signoutPathValue, `${path}.signout_path`),
+    forwardBearerToken,
+    ...(forwardIdTokenHeader === undefined ? {} : { forwardIdTokenHeader }),
+    preserveAuthorizationHeader,
+    passThroughMatchers: parseHeaderMatches(field(config, 'pass_through_matcher'), `${path}.pass_through_matcher`),
+    authScopes,
+    resources: array(field(config, 'resources') ?? [], `${path}.resources`).map((resource, index) => requiredString(resource, `${path}.resources[${index}]`)),
+    authType,
+    useRefreshToken: useRefreshValue === undefined ? true : parseBooleanWrapper(useRefreshValue, `${path}.use_refresh_token`),
+    defaultExpiresInMs: parseDuration(field(config, 'default_expires_in'), `${path}.default_expires_in`, 0),
+    denyRedirectMatchers: parseHeaderMatches(field(config, 'deny_redirect_matcher'), `${path}.deny_redirect_matcher`),
+    defaultRefreshTokenExpiresInMs: parseDuration(field(config, 'default_refresh_token_expires_in'), `${path}.default_refresh_token_expires_in`, 604_800_000),
+    disableIdTokenSetCookie: booleanValue(field(config, 'disable_id_token_set_cookie'), `${path}.disable_id_token_set_cookie`, false),
+    disableAccessTokenSetCookie: booleanValue(field(config, 'disable_access_token_set_cookie'), `${path}.disable_access_token_set_cookie`, false),
+    disableRefreshTokenSetCookie: booleanValue(field(config, 'disable_refresh_token_set_cookie'), `${path}.disable_refresh_token_set_cookie`, false),
+    cookieConfigs,
+    statPrefix: stringValue(field(config, 'stat_prefix') ?? '', `${path}.stat_prefix`),
+    csrfTokenExpiresInMs: parseDuration(field(config, 'csrf_token_expires_in'), `${path}.csrf_token_expires_in`, 600_000),
+    codeVerifierTokenExpiresInMs: parseDuration(field(config, 'code_verifier_token_expires_in'), `${path}.code_verifier_token_expires_in`, 600_000),
+    disableTokenEncryption: booleanValue(field(config, 'disable_token_encryption'), `${path}.disable_token_encryption`, false),
+    allowFailedMatchers: parseHeaderMatches(field(config, 'allow_failed_matcher'), `${path}.allow_failed_matcher`),
+    ...(originalRequestUriValue === undefined ? {} : { originalRequestUri: requiredString(originalRequestUriValue, `${path}.original_request_uri`) }),
+    allowedRedirectDomains,
+    useAccessTokenExpiryForIdTokenCookie: booleanValue(field(config, 'use_access_token_expiry_for_id_token_cookie'), `${path}.use_access_token_expiry_for_id_token_cookie`, false),
+    privateKeyJwtConfig,
+    ...(tokenCookieChunking === undefined ? {} : { tokenCookieChunking }),
+  };
+}
+
+function parseOAuth2FilterConfig(value: unknown, path: string): OAuth2Config | undefined {
+  const filter = object(value, path);
+  validateProtoFields(filter, path, 'oauth2Filter');
+  const typeUrl = field(filter, '@type') ?? field(filter, 'type_url');
+  if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.http.oauth2.v3.OAuth2') {
+    throw new ConfigurationError(`${path} must identify envoy.extensions.filters.http.oauth2.v3.OAuth2`);
+  }
+  const configValue = field(filter, 'config');
+  return configValue === undefined ? undefined : parseOAuth2Config(configValue, `${path}.config`);
+}
+
+function parseOAuth2PerRouteMessage(value: unknown, path: string): OAuth2PerRouteConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'oauth2PerRoute');
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute') {
+    throw new ConfigurationError(`${path} must identify envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute`);
+  }
+  const nested = field(config, 'config');
+  if (nested === undefined) throw new ConfigurationError(`${path}.config is required`);
+  return { disabled: false, config: parseOAuth2Config(nested, `${path}.config`) };
+}
+
+function parseOAuth2PerRouteConfig(value: unknown, path: string): OAuth2PerRouteConfig | undefined {
+  if (value === undefined) return undefined;
+  const configs = object(value, path);
+  const entries = Object.entries(configs);
+  const unsupported = entries.find(([name]) => !supportedHttpPerFilterConfigNames.has(name));
+  if (unsupported !== undefined) throw new ConfigurationError(`${path}.${unsupported[0]} requires its HTTP filter behavior`);
+  const entry = entries.find(([name]) => name === 'envoy.filters.http.oauth2');
+  if (entry === undefined) return undefined;
+  const configPath = `${path}.${entry[0]}`;
+  const config = object(entry[1], configPath);
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string') throw new ConfigurationError(`${configPath} must identify an OAuth2 per-route configuration`);
+  if (typeUrl.split('/').at(-1) === 'envoy.config.route.v3.FilterConfig') {
+    validateProtoFields(config, configPath, 'filterConfig');
+    const disabled = booleanValue(field(config, 'disabled'), `${configPath}.disabled`, false);
+    booleanValue(field(config, 'is_optional'), `${configPath}.is_optional`, false);
+    if (disabled) return { disabled: true };
+    const nested = field(config, 'config');
+    if (nested === undefined) throw new ConfigurationError(`${configPath}.config is required when the filter is enabled`);
+    return parseOAuth2PerRouteMessage(nested, `${configPath}.config`);
+  }
+  return parseOAuth2PerRouteMessage(config, configPath);
 }
 
 function parseTlsCertificateSecret(value: unknown, path: string): Pick<Extract<EnvoySecretConfig, { kind: 'tls_certificate' }>, 'certificateChain' | 'privateKey'> {
@@ -5830,6 +8320,100 @@ function parseUpstreamTlsContext(value: unknown, path: string): UpstreamTlsConfi
     minVersion,
     maxVersion,
   };
+}
+
+function parseProxyProtocolPassThroughTlvs(
+  value: unknown,
+  path: string,
+): ProxyProtocolPassThroughTlvs | undefined {
+  if (value === undefined) return undefined;
+  const config = object(value, path);
+  validateProtoFields(config, path, 'proxyProtocolPassThroughTlvs');
+  const configuredMatchType = field(config, 'match_type') ?? 'INCLUDE_ALL';
+  const matchIndex = typeof configuredMatchType === 'number'
+    ? integer(configuredMatchType, `${path}.match_type`, 0, 1)
+    : configuredMatchType === 'INCLUDE_ALL' ? 0 : configuredMatchType === 'INCLUDE' ? 1 : -1;
+  if (matchIndex < 0) throw new ConfigurationError(`${path}.match_type must be INCLUDE_ALL or INCLUDE`);
+  const tlvTypes = field(config, 'tlv_type') === undefined
+    ? []
+    : array(field(config, 'tlv_type'), `${path}.tlv_type`).map((type, index) =>
+      uintValue(type, `${path}.tlv_type[${index}]`, 255),
+    );
+  return { matchType: matchIndex === 0 ? 'INCLUDE_ALL' : 'INCLUDE', tlvTypes };
+}
+
+function parseUpstreamProxyProtocolTransport(
+  value: unknown,
+  path: string,
+): { version: 'V1' | 'V2'; addedTlvs?: ProxyProtocolTlvConfig[]; passThroughTlvs?: ProxyProtocolPassThroughTlvs; upstreamTls?: UpstreamTlsConfig; tlsConfigPath?: string } {
+  const transportSocket = object(value, path);
+  validateProtoFields(transportSocket, path, 'transportSocket');
+  if (field(transportSocket, 'name') !== 'envoy.transport_sockets.upstream_proxy_protocol') {
+    throw new ConfigurationError(`${path}.name must be envoy.transport_sockets.upstream_proxy_protocol`);
+  }
+
+  const typedConfigPath = `${path}.typed_config`;
+  const typedConfig = object(field(transportSocket, 'typed_config'), typedConfigPath);
+  validateProtoFields(typedConfig, typedConfigPath, 'upstreamProxyProtocol');
+  const typeUrl = field(typedConfig, '@type') ?? field(typedConfig, 'type_url');
+  if (typeof typeUrl !== 'string'
+    || typeUrl.split('/').at(-1) !== 'envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport') {
+    throw new ConfigurationError(`${typedConfigPath} must identify envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport`);
+  }
+
+  const proxyConfigPath = `${typedConfigPath}.config`;
+  const proxyConfigValue = field(typedConfig, 'config');
+  const proxyConfig = proxyConfigValue === undefined ? {} : object(proxyConfigValue, proxyConfigPath);
+  validateProtoFields(proxyConfig, proxyConfigPath, 'proxyProtocolConfig');
+  const passThroughTlvs = parseProxyProtocolPassThroughTlvs(
+    field(proxyConfig, 'pass_through_tlvs'),
+    `${proxyConfigPath}.pass_through_tlvs`,
+  );
+  const configuredVersion = field(proxyConfig, 'version') ?? 'V1';
+  const versionIndex = typeof configuredVersion === 'number'
+    ? integer(configuredVersion, `${proxyConfigPath}.version`, 0, 1)
+    : configuredVersion === 'V1' ? 0 : configuredVersion === 'V2' ? 1 : -1;
+  if (versionIndex < 0) throw new ConfigurationError(`${proxyConfigPath}.version must be V1 or V2`);
+  const addedTlvsValue = field(proxyConfig, 'added_tlvs');
+  const addedTlvs = addedTlvsValue === undefined
+    ? undefined
+    : array(addedTlvsValue, `${proxyConfigPath}.added_tlvs`).map((entryValue, index) => {
+      const entryPath = `${proxyConfigPath}.added_tlvs[${index}]`;
+      return parseProxyProtocolTlvEntry(entryValue, entryPath);
+    });
+
+  const innerPath = `${typedConfigPath}.transport_socket`;
+  const innerSocket = object(field(typedConfig, 'transport_socket'), innerPath);
+  validateProtoFields(innerSocket, innerPath, 'transportSocket');
+  const innerName = field(innerSocket, 'name');
+  if (innerName === 'envoy.transport_sockets.tls') {
+    return {
+      version: versionIndex === 1 ? 'V2' : 'V1',
+      ...(addedTlvs === undefined ? {} : { addedTlvs }),
+      ...(passThroughTlvs === undefined ? {} : { passThroughTlvs }),
+      upstreamTls: parseUpstreamTlsContext(innerSocket, innerPath),
+      tlsConfigPath: `${innerPath}.typed_config`,
+    };
+  }
+  if (innerName === 'envoy.transport_sockets.raw_buffer') {
+    const rawConfigValue = field(innerSocket, 'typed_config');
+    if (rawConfigValue !== undefined) {
+      const rawConfigPath = `${innerPath}.typed_config`;
+      const rawConfig = object(rawConfigValue, rawConfigPath);
+      validateProtoFields(rawConfig, rawConfigPath, 'rawBuffer');
+      const rawTypeUrl = field(rawConfig, '@type') ?? field(rawConfig, 'type_url');
+      if (typeof rawTypeUrl !== 'string'
+        || rawTypeUrl.split('/').at(-1) !== 'envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer') {
+        throw new ConfigurationError(`${rawConfigPath} must identify envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer`);
+      }
+    }
+    return {
+      version: versionIndex === 1 ? 'V2' : 'V1',
+      ...(addedTlvs === undefined ? {} : { addedTlvs }),
+      ...(passThroughTlvs === undefined ? {} : { passThroughTlvs }),
+    };
+  }
+  throw new ConfigurationError(`${innerPath}.name must identify envoy.transport_sockets.tls or envoy.transport_sockets.raw_buffer`);
 }
 
 function parseHeaderMatches(value: unknown, path: string): HeaderMatch[] {
@@ -6689,6 +9273,81 @@ function parseLocalRateLimitPerFilterConfig(value: unknown, path: string): Local
   };
 }
 
+function parseRateLimitPerRouteMessage(value: unknown, path: string): RateLimitPerRouteConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'rateLimitPerRoute');
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string' || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute') {
+    throw new ConfigurationError(`${path} must identify envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute`);
+  }
+  const vhRateLimitsValue = field(config, 'vh_rate_limits') ?? 'OVERRIDE';
+  const vhRateLimits = typeof vhRateLimitsValue === 'number'
+    ? ({ 0: 'OVERRIDE', 1: 'INCLUDE', 2: 'IGNORE' } as const)[integer(vhRateLimitsValue, `${path}.vh_rate_limits`, 0, 2)]
+    : stringValue(vhRateLimitsValue, `${path}.vh_rate_limits`);
+  if (vhRateLimits !== 'OVERRIDE' && vhRateLimits !== 'INCLUDE' && vhRateLimits !== 'IGNORE') {
+    throw new ConfigurationError(`${path}.vh_rate_limits must be OVERRIDE, INCLUDE, or IGNORE`);
+  }
+  const overrideValue = field(config, 'override_option');
+  if (overrideValue !== undefined) {
+    const overrideNames = ['DEFAULT', 'OVERRIDE_POLICY', 'INCLUDE_POLICY', 'IGNORE_POLICY'];
+    const overrideOption = typeof overrideValue === 'number'
+      ? overrideNames[integer(overrideValue, `${path}.override_option`, 0, 3)]
+      : stringValue(overrideValue, `${path}.override_option`);
+    if (overrideOption !== 'DEFAULT') {
+      throw new ConfigurationError(`${path}.override_option is not implemented by the v1.40.2 HTTP rate-limit filter`);
+    }
+  }
+  const domainValue = field(config, 'domain');
+  const domain = domainValue === undefined ? undefined : requiredString(domainValue, `${path}.domain`);
+  if (domain === '') throw new ConfigurationError(`${path}.domain must be non-empty`);
+  const rateLimits = parseHttpRateLimitPolicies(
+    field(config, 'rate_limits'),
+    `${path}.rate_limits`,
+    true,
+    true,
+    'per-route filter',
+  );
+  for (let index = 0; index < rateLimits.length; index += 1) {
+    if (rateLimits[index]!.actions.some((action) => action.kind === 'dynamic_metadata')) {
+      throw new ConfigurationError(`${path}.rate_limits[${index}] does not support the dynamic_metadata action`);
+    }
+  }
+  return {
+    disabled: false,
+    ...(domain === undefined ? {} : { domain }),
+    vhRateLimits,
+    ...(rateLimits.length === 0 ? {} : { rateLimits }),
+  };
+}
+
+function parseRateLimitPerFilterConfig(value: unknown, path: string): RateLimitPerRouteConfig | undefined {
+  if (value === undefined) return undefined;
+  const configs = object(value, path);
+  const entries = Object.entries(configs);
+  const unsupported = entries.find(([name]) => !supportedHttpPerFilterConfigNames.has(name));
+  if (unsupported !== undefined) {
+    throw new ConfigurationError(`${path}.${unsupported[0]} requires its HTTP filter behavior`);
+  }
+  const entry = entries.find(([name]) => name === 'envoy.filters.http.ratelimit');
+  if (entry === undefined) return undefined;
+  const configPath = `${path}.${entry[0]}`;
+  const config = object(entry[1], configPath);
+  const typeUrl = field(config, '@type') ?? field(config, 'type_url');
+  if (typeof typeUrl !== 'string') {
+    throw new ConfigurationError(`${configPath} requires its HTTP filter behavior`);
+  }
+  if (typeUrl.split('/').at(-1) === 'envoy.config.route.v3.FilterConfig') {
+    validateProtoFields(config, configPath, 'filterConfig');
+    const disabled = booleanValue(field(config, 'disabled'), `${configPath}.disabled`, false);
+    booleanValue(field(config, 'is_optional'), `${configPath}.is_optional`, false);
+    if (disabled) return { disabled: true };
+    const nested = field(config, 'config');
+    if (nested === undefined) throw new ConfigurationError(`${configPath}.config is required when the filter is enabled`);
+    return parseRateLimitPerRouteMessage(nested, `${configPath}.config`);
+  }
+  return parseRateLimitPerRouteMessage(config, configPath);
+}
+
 function parseCompressorPerRouteMessage(value: unknown, path: string): CompressorPerRouteConfig {
   const config = object(value, path);
   validateProtoFields(config, path, 'compressorPerRoute');
@@ -6792,11 +9451,35 @@ function parseWeightedClusters(value: unknown, path: string): { clusters: Weight
       field(config, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
     );
+    const rateLimitPerRouteConfig = parseRateLimitPerFilterConfig(
+      field(config, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
     const rbacPerRouteConfig = parseRbacPerRouteConfig(
       field(config, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
     );
     const jsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(
+      field(config, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const basicAuthPerRouteConfig = parseBasicAuthPerRouteConfig(
+      field(config, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const apiKeyAuthPerRouteConfig = parseApiKeyAuthPerRouteConfig(
+      field(config, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const extAuthzPerRouteConfig = parseExtAuthzPerRouteConfig(
+      field(config, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const jwtAuthnPerRouteConfig = parseJwtAuthnPerRouteConfig(
+      field(config, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const oauth2PerRouteConfig = parseOAuth2PerRouteConfig(
       field(config, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
     );
@@ -6812,12 +9495,18 @@ function parseWeightedClusters(value: unknown, path: string): { clusters: Weight
       weight,
       ...(metadataMatch === undefined ? {} : { metadataMatch }),
       headerMutationLayer: parseHeaderMutationLayer(config, itemPath),
+      ...(basicAuthPerRouteConfig === undefined ? {} : { basicAuthPerRouteConfig }),
+      ...(apiKeyAuthPerRouteConfig === undefined ? {} : { apiKeyAuthPerRouteConfig }),
+      ...(extAuthzPerRouteConfig === undefined ? {} : { extAuthzPerRouteConfig }),
+      ...(jwtAuthnPerRouteConfig === undefined ? {} : { jwtAuthnPerRouteConfig }),
+      ...(oauth2PerRouteConfig === undefined ? {} : { oauth2PerRouteConfig }),
       ...(corsConfig === undefined ? {} : { corsConfig }),
       ...(csrfPerRouteConfig === undefined ? {} : { csrfPerRouteConfig }),
       ...(faultPerRouteConfig === undefined ? {} : { faultPerRouteConfig }),
       ...(bufferPerRouteConfig === undefined ? {} : { bufferPerRouteConfig }),
       ...(bodySizeLimitPerRouteConfig === undefined ? {} : { bodySizeLimitPerRouteConfig }),
       ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
+      ...(rateLimitPerRouteConfig === undefined ? {} : { rateLimitPerRouteConfig }),
       ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
       ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
       ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
@@ -7220,6 +9909,20 @@ function parseHttpFilterChain(value: unknown, path: string): {
       });
       continue;
     }
+    if (name === 'envoy.filters.http.ratelimit') {
+      const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
+      booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
+      const rateLimitConfigValue = field(httpFilter, 'typed_config');
+      if (rateLimitConfigValue === undefined) {
+        throw new ConfigurationError(`${filterPath}.typed_config must identify envoy.extensions.filters.http.ratelimit.v3.RateLimit`);
+      }
+      parsedHttpFilters.push({
+        kind: 'rate_limit',
+        enabled: !disabled,
+        config: parseHttpRateLimitConfig(rateLimitConfigValue, `${filterPath}.typed_config`),
+      });
+      continue;
+    }
     if (name === 'envoy.filters.http.header_mutation') {
       const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
       booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
@@ -7271,6 +9974,76 @@ function parseHttpFilterChain(value: unknown, path: string): {
         kind: 'health_check',
         enabled: !disabled,
         config: parseHttpHealthCheckConfig(healthCheckConfigValue, `${filterPath}.typed_config`),
+      });
+      continue;
+    }
+    if (name === 'envoy.filters.http.basic_auth') {
+      const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
+      booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
+      const basicAuthConfigValue = field(httpFilter, 'typed_config');
+      if (basicAuthConfigValue === undefined) {
+        throw new ConfigurationError(`${filterPath}.typed_config must identify envoy.extensions.filters.http.basic_auth.v3.BasicAuth`);
+      }
+      parsedHttpFilters.push({
+        kind: 'basic_auth',
+        enabled: !disabled,
+        config: parseBasicAuthConfig(basicAuthConfigValue, `${filterPath}.typed_config`, name),
+      });
+      continue;
+    }
+    if (name === 'envoy.filters.http.api_key_auth') {
+      const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
+      booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
+      const apiKeyAuthConfigValue = field(httpFilter, 'typed_config');
+      if (apiKeyAuthConfigValue === undefined) {
+        throw new ConfigurationError(`${filterPath}.typed_config must identify envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth`);
+      }
+      parsedHttpFilters.push({
+        kind: 'api_key_auth',
+        enabled: !disabled,
+        config: parseApiKeyAuthConfig(apiKeyAuthConfigValue, `${filterPath}.typed_config`),
+      });
+      continue;
+    }
+    if (name === 'envoy.filters.http.ext_authz') {
+      const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
+      booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
+      const extAuthzConfigValue = field(httpFilter, 'typed_config');
+      if (extAuthzConfigValue === undefined) {
+        throw new ConfigurationError(`${filterPath}.typed_config must identify envoy.extensions.filters.http.ext_authz.v3.ExtAuthz`);
+      }
+      parsedHttpFilters.push({
+        kind: 'ext_authz',
+        enabled: !disabled,
+        config: parseExtAuthzConfig(extAuthzConfigValue, `${filterPath}.typed_config`),
+      });
+      continue;
+    }
+    if (name === 'envoy.filters.http.jwt_authn') {
+      const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
+      booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
+      const jwtAuthnConfigValue = field(httpFilter, 'typed_config');
+      if (jwtAuthnConfigValue === undefined) {
+        throw new ConfigurationError(`${filterPath}.typed_config must identify envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication`);
+      }
+      parsedHttpFilters.push({
+        kind: 'jwt_authn',
+        enabled: !disabled,
+        config: parseJwtAuthnConfig(jwtAuthnConfigValue, `${filterPath}.typed_config`, name),
+      });
+      continue;
+    }
+    if (name === 'envoy.filters.http.oauth2') {
+      const disabled = booleanValue(field(httpFilter, 'disabled'), `${filterPath}.disabled`, false);
+      booleanValue(field(httpFilter, 'is_optional'), `${filterPath}.is_optional`, false);
+      const oauth2ConfigValue = field(httpFilter, 'typed_config');
+      if (oauth2ConfigValue === undefined) {
+        throw new ConfigurationError(`${filterPath}.typed_config must identify envoy.extensions.filters.http.oauth2.v3.OAuth2`);
+      }
+      parsedHttpFilters.push({
+        kind: 'oauth2',
+        enabled: !disabled,
+        config: parseOAuth2FilterConfig(oauth2ConfigValue, `${filterPath}.typed_config`),
       });
       continue;
     }
@@ -7625,6 +10398,77 @@ function parseUriTemplateRewritePolicy(
   }
 }
 
+function parseHttpRouteMatch(value: unknown, path: string): HttpRouteMatch {
+  const match = object(value, path);
+  validateProtoFields(match, path, 'routeMatch');
+  rejectPresentFields(match, path, ['cookies', 'tls_context']);
+  const pathSpecifier = oneof(match, path, ['prefix', 'path', 'safe_regex', 'connect_matcher', 'path_separated_prefix', 'path_match_policy']);
+  if (!['prefix', 'path', 'path_separated_prefix', 'safe_regex', 'connect_matcher', 'path_match_policy'].includes(pathSpecifier)) {
+    throw new ConfigurationError(`${path}.${pathSpecifier} requires its route match behavior`);
+  }
+  const prefix = field(match, 'prefix');
+  const exactPath = field(match, 'path');
+  const separatedPrefix = field(match, 'path_separated_prefix');
+  const caseSensitive = field(match, 'case_sensitive');
+  if (caseSensitive !== undefined && typeof caseSensitive !== 'boolean') {
+    throw new ConfigurationError(`${path}.case_sensitive must be a boolean`);
+  }
+  const headers = parseHeaderMatches(field(match, 'headers'), `${path}.headers`);
+  const queryParameters = parseQueryParameterMatches(field(match, 'query_parameters'), `${path}.query_parameters`);
+  const dynamicMetadata = parseDynamicMetadataMatchers(field(match, 'dynamic_metadata'), `${path}.dynamic_metadata`);
+  const filterState = parseFilterStateMatchers(field(match, 'filter_state'), `${path}.filter_state`);
+  const runtimeFractionValue = field(match, 'runtime_fraction');
+  const runtimeFraction = runtimeFractionValue === undefined
+    ? undefined
+    : parseRuntimeFraction(runtimeFractionValue, `${path}.runtime_fraction`, true);
+  const grpcValue = field(match, 'grpc');
+  if (grpcValue !== undefined) {
+    const grpcConfig = object(grpcValue, `${path}.grpc`);
+    validateProtoFields(grpcConfig, `${path}.grpc`, 'empty');
+    if (Object.keys(grpcConfig).length > 0) {
+      throw new ConfigurationError(`${path}.grpc does not support configuration fields`);
+    }
+  }
+  const grpc = grpcValue !== undefined;
+  let routeMatch: HttpRouteMatch;
+  if (typeof exactPath === 'string') {
+    routeMatch = { kind: 'path', value: exactPath, caseSensitive: caseSensitive !== false, grpc, headers, queryParameters, dynamicMetadata };
+  } else if (typeof prefix === 'string') {
+    routeMatch = { kind: 'prefix', value: prefix, caseSensitive: caseSensitive !== false, grpc, headers, queryParameters, dynamicMetadata };
+  } else if (typeof separatedPrefix === 'string') {
+    if (!/^[^?#]+[^?#/]$/.test(separatedPrefix)) {
+      throw new ConfigurationError(`${path}.path_separated_prefix must not contain query or fragment characters or end with a slash`);
+    }
+    routeMatch = { kind: 'path_separated_prefix', value: separatedPrefix, caseSensitive: caseSensitive !== false, grpc, headers, queryParameters, dynamicMetadata };
+  } else if (field(match, 'safe_regex') !== undefined) {
+    routeMatch = {
+      kind: 'regex',
+      value: '',
+      regex: parseRegexMatcher(field(match, 'safe_regex'), `${path}.safe_regex`),
+      caseSensitive: true,
+      grpc,
+      headers,
+      queryParameters,
+      dynamicMetadata,
+    };
+  } else if (field(match, 'connect_matcher') !== undefined) {
+    const connectMatcher = object(field(match, 'connect_matcher'), `${path}.connect_matcher`);
+    validateProtoFields(connectMatcher, `${path}.connect_matcher`, 'empty');
+    if (Object.keys(connectMatcher).length > 0) {
+      throw new ConfigurationError(`${path}.connect_matcher does not support configuration fields`);
+    }
+    routeMatch = { kind: 'connect', value: '', caseSensitive: true, grpc, headers, queryParameters, dynamicMetadata };
+  } else if (field(match, 'path_match_policy') !== undefined) {
+    const uriTemplate = parseUriTemplateMatchPolicy(field(match, 'path_match_policy'), `${path}.path_match_policy`);
+    routeMatch = { kind: 'uri_template', value: uriTemplate.template, uriTemplate, caseSensitive: true, grpc, headers, queryParameters, dynamicMetadata };
+  } else {
+    throw new ConfigurationError(`${path} path specifier must be a string`);
+  }
+  if (filterState.length > 0) routeMatch.filterState = filterState;
+  if (runtimeFraction !== undefined) routeMatch.runtimeFraction = runtimeFraction;
+  return routeMatch;
+}
+
 function parseRoute(
   value: unknown,
   path: string,
@@ -7637,76 +10481,11 @@ function parseRoute(
   const routeName = routeNameValue === undefined ? undefined : requiredString(routeNameValue, `${path}.name`);
   const metadata = parseFilterMetadata(field(route, 'metadata'), `${path}.metadata`);
   const routeHeaderMutations = parseHeaderMutationLayer(route, path);
-  const match = object(field(route, 'match'), `${path}.match`);
-  validateProtoFields(match, `${path}.match`, 'routeMatch');
-  rejectPresentFields(match, `${path}.match`, ['cookies', 'tls_context']);
-  const pathSpecifier = oneof(match, `${path}.match`, ['prefix', 'path', 'safe_regex', 'connect_matcher', 'path_separated_prefix', 'path_match_policy']);
-  if (!['prefix', 'path', 'path_separated_prefix', 'safe_regex', 'connect_matcher', 'path_match_policy'].includes(pathSpecifier)) {
-    throw new ConfigurationError(`${path}.match.${pathSpecifier} requires its route match behavior`);
-  }
-  const prefix = field(match, 'prefix');
-  const exactPath = field(match, 'path');
-  const separatedPrefix = field(match, 'path_separated_prefix');
-  const caseSensitive = field(match, 'case_sensitive');
-  if (caseSensitive !== undefined && typeof caseSensitive !== 'boolean') {
-    throw new ConfigurationError(`${path}.match.case_sensitive must be a boolean`);
-  }
-  const headers = parseHeaderMatches(field(match, 'headers'), `${path}.match.headers`);
-  const queryParameters = parseQueryParameterMatches(field(match, 'query_parameters'), `${path}.match.query_parameters`);
-  const dynamicMetadata = parseDynamicMetadataMatchers(field(match, 'dynamic_metadata'), `${path}.match.dynamic_metadata`);
-  const filterState = parseFilterStateMatchers(field(match, 'filter_state'), `${path}.match.filter_state`);
-  const runtimeFractionValue = field(match, 'runtime_fraction');
-  const runtimeFraction = runtimeFractionValue === undefined
-    ? undefined
-    : parseRuntimeFraction(runtimeFractionValue, `${path}.match.runtime_fraction`, true);
-  const grpcValue = field(match, 'grpc');
-  if (grpcValue !== undefined) {
-    const grpc = object(grpcValue, `${path}.match.grpc`);
-    validateProtoFields(grpc, `${path}.match.grpc`, 'empty');
-    if (Object.keys(grpc).length > 0) {
-      throw new ConfigurationError(`${path}.match.grpc does not support configuration fields`);
-    }
-  }
-  const grpc = grpcValue !== undefined;
-  let routeMatch: HttpRouteMatch;
-  if (typeof exactPath === 'string') {
-    routeMatch = { kind: 'path', value: exactPath, caseSensitive: caseSensitive !== false, grpc, headers, queryParameters, dynamicMetadata };
-  } else if (typeof prefix === 'string') {
-    routeMatch = { kind: 'prefix', value: prefix, caseSensitive: caseSensitive !== false, grpc, headers, queryParameters, dynamicMetadata };
-  } else if (typeof separatedPrefix === 'string') {
-    if (!/^[^?#]+[^?#/]$/.test(separatedPrefix)) {
-      throw new ConfigurationError(`${path}.match.path_separated_prefix must not contain query or fragment characters or end with a slash`);
-    }
-    routeMatch = { kind: 'path_separated_prefix', value: separatedPrefix, caseSensitive: caseSensitive !== false, grpc, headers, queryParameters, dynamicMetadata };
-  } else if (field(match, 'safe_regex') !== undefined) {
-    routeMatch = {
-      kind: 'regex',
-      value: '',
-      regex: parseRegexMatcher(field(match, 'safe_regex'), `${path}.match.safe_regex`),
-      caseSensitive: true,
-      grpc,
-      headers,
-      queryParameters,
-      dynamicMetadata,
-    };
-  } else if (field(match, 'connect_matcher') !== undefined) {
-    const connectMatcher = object(field(match, 'connect_matcher'), `${path}.match.connect_matcher`);
-    validateProtoFields(connectMatcher, `${path}.match.connect_matcher`, 'empty');
-    if (Object.keys(connectMatcher).length > 0) {
-      throw new ConfigurationError(`${path}.match.connect_matcher does not support configuration fields`);
-    }
-    routeMatch = { kind: 'connect', value: '', caseSensitive: true, grpc, headers, queryParameters, dynamicMetadata };
-  } else if (field(match, 'path_match_policy') !== undefined) {
-    const uriTemplate = parseUriTemplateMatchPolicy(field(match, 'path_match_policy'), `${path}.match.path_match_policy`);
-    routeMatch = { kind: 'uri_template', value: uriTemplate.template, uriTemplate, caseSensitive: true, grpc, headers, queryParameters, dynamicMetadata };
-  } else {
-    throw new ConfigurationError(`${path}.match path specifier must be a string`);
-  }
-  if (filterState.length > 0) routeMatch.filterState = filterState;
-  if (runtimeFraction !== undefined) routeMatch.runtimeFraction = runtimeFraction;
+  const routeMatch = parseHttpRouteMatch(field(route, 'match'), `${path}.match`);
 
   const action = oneof(route, path, ['route', 'redirect', 'direct_response', 'filter_action', 'non_forwarding_action']);
-  rejectPresentFields(route, path, ['decorator', 'tracing']);
+  const tracing = parseHttpRouteTracing(field(route, 'tracing'), `${path}.tracing`);
+  rejectPresentFields(route, path, ['decorator']);
   const corsConfig = parseCorsPerFilterConfig(field(route, 'typed_per_filter_config'), `${path}.typed_per_filter_config`);
   const csrfPerRouteConfig = parseHttpCsrfPerRouteConfig(field(route, 'typed_per_filter_config'), `${path}.typed_per_filter_config`);
   const faultPerRouteConfig = parseHttpFaultPerRouteConfig(field(route, 'typed_per_filter_config'), `${path}.typed_per_filter_config`);
@@ -7730,11 +10509,35 @@ function parseRoute(
     field(route, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
   );
+  const rateLimitPerRouteConfig = parseRateLimitPerFilterConfig(
+    field(route, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
   const rbacPerRouteConfig = parseRbacPerRouteConfig(
     field(route, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
   );
   const jsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(
+    field(route, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const basicAuthPerRouteConfig = parseBasicAuthPerRouteConfig(
+    field(route, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const apiKeyAuthPerRouteConfig = parseApiKeyAuthPerRouteConfig(
+    field(route, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const extAuthzPerRouteConfig = parseExtAuthzPerRouteConfig(
+    field(route, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const jwtAuthnPerRouteConfig = parseJwtAuthnPerRouteConfig(
+    field(route, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const oauth2PerRouteConfig = parseOAuth2PerRouteConfig(
     field(route, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
   );
@@ -7800,6 +10603,7 @@ function parseRoute(
     return {
       ...(routeName === undefined ? {} : { name: routeName }),
       match: routeMatch,
+      ...(tracing === undefined ? {} : { tracing }),
       ...(metadata === undefined ? {} : { metadata }),
       headerMutationLayers: [routeHeaderMutations],
       ...(faultPerRouteConfig === undefined ? {} : { faultPerRouteConfig }),
@@ -7807,9 +10611,15 @@ function parseRoute(
       ...(bufferPerRouteConfig === undefined ? {} : { bufferPerRouteConfig }),
       ...(bodySizeLimitPerRouteConfig === undefined ? {} : { bodySizeLimitPerRouteConfig }),
       ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
+      ...(rateLimitPerRouteConfig === undefined ? {} : { rateLimitPerRouteConfig }),
       ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
       ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
       ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
+      ...(basicAuthPerRouteConfig === undefined ? {} : { basicAuthPerRouteConfig }),
+      ...(apiKeyAuthPerRouteConfig === undefined ? {} : { apiKeyAuthPerRouteConfig }),
+      ...(extAuthzPerRouteConfig === undefined ? {} : { extAuthzPerRouteConfig }),
+      ...(jwtAuthnPerRouteConfig === undefined ? {} : { jwtAuthnPerRouteConfig }),
+      ...(oauth2PerRouteConfig === undefined ? {} : { oauth2PerRouteConfig }),
       ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
       ...requestBodyBufferLimits,
       action: {
@@ -7852,6 +10662,7 @@ function parseRoute(
     return {
       ...(routeName === undefined ? {} : { name: routeName }),
       match: routeMatch,
+      ...(tracing === undefined ? {} : { tracing }),
       ...(metadata === undefined ? {} : { metadata }),
       action: { kind: 'direct_response', status, body },
       headerMutationLayers: [routeHeaderMutations],
@@ -7860,9 +10671,15 @@ function parseRoute(
       ...(bufferPerRouteConfig === undefined ? {} : { bufferPerRouteConfig }),
       ...(bodySizeLimitPerRouteConfig === undefined ? {} : { bodySizeLimitPerRouteConfig }),
       ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
+      ...(rateLimitPerRouteConfig === undefined ? {} : { rateLimitPerRouteConfig }),
       ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
       ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
       ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
+      ...(basicAuthPerRouteConfig === undefined ? {} : { basicAuthPerRouteConfig }),
+      ...(apiKeyAuthPerRouteConfig === undefined ? {} : { apiKeyAuthPerRouteConfig }),
+      ...(extAuthzPerRouteConfig === undefined ? {} : { extAuthzPerRouteConfig }),
+      ...(jwtAuthnPerRouteConfig === undefined ? {} : { jwtAuthnPerRouteConfig }),
+      ...(oauth2PerRouteConfig === undefined ? {} : { oauth2PerRouteConfig }),
       ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
       ...requestBodyBufferLimits,
     };
@@ -7957,7 +10774,7 @@ function parseRoute(
       throw new ConfigurationError(`${path}.route.${unsupported} requires its routing policy`);
     }
   }
-  const rateLimits = parseHttpRateLimitPolicies(field(routeAction, 'rate_limits'), `${path}.route.rate_limits`);
+  const rateLimits = parseHttpRateLimitPolicies(field(routeAction, 'rate_limits'), `${path}.route.rate_limits`, false, true);
   const includeVhRateLimits = booleanValue(
     field(routeAction, 'include_vh_rate_limits'),
     `${path}.route.include_vh_rate_limits`,
@@ -8009,6 +10826,7 @@ function parseRoute(
   return {
     ...(routeName === undefined ? {} : { name: routeName }),
     match: routeMatch,
+    ...(tracing === undefined ? {} : { tracing }),
     ...(metadata === undefined ? {} : { metadata }),
     ...(metadataMatch === undefined ? {} : { metadataMatch }),
     ...(rateLimits.length === 0 ? {} : { rateLimits }),
@@ -8021,8 +10839,15 @@ function parseRoute(
     ...(bufferPerRouteConfig === undefined ? {} : { bufferPerRouteConfig }),
     ...(bodySizeLimitPerRouteConfig === undefined ? {} : { bodySizeLimitPerRouteConfig }),
     ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
+    ...(rateLimitPerRouteConfig === undefined ? {} : { rateLimitPerRouteConfig }),
+    ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
     ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
     ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
+    ...(basicAuthPerRouteConfig === undefined ? {} : { basicAuthPerRouteConfig }),
+    ...(apiKeyAuthPerRouteConfig === undefined ? {} : { apiKeyAuthPerRouteConfig }),
+    ...(extAuthzPerRouteConfig === undefined ? {} : { extAuthzPerRouteConfig }),
+    ...(jwtAuthnPerRouteConfig === undefined ? {} : { jwtAuthnPerRouteConfig }),
+    ...(oauth2PerRouteConfig === undefined ? {} : { oauth2PerRouteConfig }),
     ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
     ...(legacyCorsPolicy === undefined ? {} : { legacyCorsPolicy }),
     ...requestBodyBufferLimits,
@@ -8096,7 +10921,7 @@ function parseVirtualHosts(
     const hostMirrorPolicies = parseRequestMirrorPolicies(field(host, 'request_mirror_policies'), `${itemPath}.request_mirror_policies`);
     const inheritedMirrorPolicies = hostMirrorPolicies.length === 0 ? globalMirrorPolicies : hostMirrorPolicies;
     rejectPresentFields(host, itemPath, ['matcher', 'retry_policy_typed_config', 'hedge_policy']);
-    const rateLimits = parseHttpRateLimitPolicies(field(host, 'rate_limits'), `${itemPath}.rate_limits`);
+    const rateLimits = parseHttpRateLimitPolicies(field(host, 'rate_limits'), `${itemPath}.rate_limits`, false, true);
     const corsConfig = parseCorsPerFilterConfig(field(host, 'typed_per_filter_config'), `${itemPath}.typed_per_filter_config`);
     const csrfPerRouteConfig = parseHttpCsrfPerRouteConfig(field(host, 'typed_per_filter_config'), `${itemPath}.typed_per_filter_config`);
     const faultPerRouteConfig = parseHttpFaultPerRouteConfig(field(host, 'typed_per_filter_config'), `${itemPath}.typed_per_filter_config`);
@@ -8116,11 +10941,35 @@ function parseVirtualHosts(
       field(host, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
     );
+    const rateLimitPerRouteConfig = parseRateLimitPerFilterConfig(
+      field(host, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
     const rbacPerRouteConfig = parseRbacPerRouteConfig(
       field(host, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
     );
     const jsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(
+      field(host, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const basicAuthPerRouteConfig = parseBasicAuthPerRouteConfig(
+      field(host, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const apiKeyAuthPerRouteConfig = parseApiKeyAuthPerRouteConfig(
+      field(host, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const extAuthzPerRouteConfig = parseExtAuthzPerRouteConfig(
+      field(host, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const jwtAuthnPerRouteConfig = parseJwtAuthnPerRouteConfig(
+      field(host, 'typed_per_filter_config'),
+      `${itemPath}.typed_per_filter_config`,
+    );
+    const oauth2PerRouteConfig = parseOAuth2PerRouteConfig(
       field(host, 'typed_per_filter_config'),
       `${itemPath}.typed_per_filter_config`,
     );
@@ -8196,9 +11045,15 @@ function parseVirtualHosts(
       ...(bufferPerRouteConfig === undefined ? {} : { bufferPerRouteConfig }),
       ...(bodySizeLimitPerRouteConfig === undefined ? {} : { bodySizeLimitPerRouteConfig }),
       ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
+      ...(rateLimitPerRouteConfig === undefined ? {} : { rateLimitPerRouteConfig }),
       ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
       ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
-    ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
+      ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
+      ...(basicAuthPerRouteConfig === undefined ? {} : { basicAuthPerRouteConfig }),
+      ...(apiKeyAuthPerRouteConfig === undefined ? {} : { apiKeyAuthPerRouteConfig }),
+      ...(extAuthzPerRouteConfig === undefined ? {} : { extAuthzPerRouteConfig }),
+      ...(jwtAuthnPerRouteConfig === undefined ? {} : { jwtAuthnPerRouteConfig }),
+      ...(oauth2PerRouteConfig === undefined ? {} : { oauth2PerRouteConfig }),
       ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
       ...(legacyCorsPolicy === undefined ? {} : { legacyCorsPolicy }),
       ...requestBodyBufferLimits,
@@ -8285,11 +11140,35 @@ export function parseXdsRouteConfiguration(
     field(routeConfig, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
   );
+  const rateLimitPerRouteConfig = parseRateLimitPerFilterConfig(
+    field(routeConfig, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
   const rbacPerRouteConfig = parseRbacPerRouteConfig(
     field(routeConfig, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
   );
   const jsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(
+    field(routeConfig, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const basicAuthPerRouteConfig = parseBasicAuthPerRouteConfig(
+    field(routeConfig, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const apiKeyAuthPerRouteConfig = parseApiKeyAuthPerRouteConfig(
+    field(routeConfig, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const extAuthzPerRouteConfig = parseExtAuthzPerRouteConfig(
+    field(routeConfig, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const jwtAuthnPerRouteConfig = parseJwtAuthnPerRouteConfig(
+    field(routeConfig, 'typed_per_filter_config'),
+    `${path}.typed_per_filter_config`,
+  );
+  const oauth2PerRouteConfig = parseOAuth2PerRouteConfig(
     field(routeConfig, 'typed_per_filter_config'),
     `${path}.typed_per_filter_config`,
   );
@@ -8353,7 +11232,12 @@ export function parseXdsRouteConfiguration(
     ...(localRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig }),
     ...(rbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig }),
     ...(compressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig }),
-      ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
+    ...(jsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig }),
+    ...(basicAuthPerRouteConfig === undefined ? {} : { basicAuthPerRouteConfig }),
+    ...(apiKeyAuthPerRouteConfig === undefined ? {} : { apiKeyAuthPerRouteConfig }),
+    ...(extAuthzPerRouteConfig === undefined ? {} : { extAuthzPerRouteConfig }),
+    ...(jwtAuthnPerRouteConfig === undefined ? {} : { jwtAuthnPerRouteConfig }),
+    ...(oauth2PerRouteConfig === undefined ? {} : { oauth2PerRouteConfig }),
     ...(headerMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig }),
   };
 }
@@ -8631,6 +11515,8 @@ interface ParsedHttpRouteConfig {
   statPrefix: string;
   corsFilterEnabled: boolean;
   httpFilters: HttpFilterConfig[];
+  accessLogs?: HttpAccessLog[];
+  tracing?: HttpTracingConfig;
   corsConfig?: CorsPerFilterConfig;
   csrfPerRouteConfig?: HttpCsrfPerRouteConfig;
   faultPerRouteConfig?: HttpFaultConfig;
@@ -8648,6 +11534,7 @@ interface ParsedHttpRouteConfig {
   via: string;
   appendXForwardedPort: boolean;
   useRemoteAddress: boolean;
+  representIpv4RemoteAddressAsIpv4MappedIpv6: boolean;
   skipXffAppend: boolean;
   xffNumTrustedHops: number;
   serverName: string;
@@ -9079,9 +11966,9 @@ function parseHttpFilter(
   rejectPresentFields(
     typedConfig,
     `${path}.typed_config`,
-    ['tracing', 'http3_protocol_options', 'request_id_extension', 'local_reply_config', 'path_normalization_options', 'typed_header_validation_config', 'forward_proto_config', 'access_log_options', 'access_log'],
+    ['http3_protocol_options', 'request_id_extension', 'local_reply_config', 'path_normalization_options', 'typed_header_validation_config', 'forward_proto_config', 'access_log_options'],
   );
-  for (const unsupported of ['stream_flush_timeout', 'delayed_close_timeout', 'access_log_flush_interval', 'flush_access_log_on_new_request', 'represent_ipv4_remote_address_as_ipv4_mapped_ipv6', 'stream_error_on_invalid_http_message', 'proxy_status_config', 'append_local_overload', 'add_proxy_protocol_connection_state', 'record_route_resolution_stats', 'early_header_mutation_extensions', 'original_ip_detection_extensions']) {
+  for (const unsupported of ['stream_flush_timeout', 'delayed_close_timeout', 'access_log_flush_interval', 'flush_access_log_on_new_request', 'stream_error_on_invalid_http_message', 'proxy_status_config', 'append_local_overload', 'add_proxy_protocol_connection_state', 'record_route_resolution_stats', 'early_header_mutation_extensions']) {
     if (hasConfiguredValue(field(typedConfig, unsupported))) {
       throw new ConfigurationError(`${path}.typed_config.${unsupported} requires its HTTP connection manager behavior`);
     }
@@ -9092,6 +11979,11 @@ function parseHttpFilter(
     false,
   );
   const useRemoteAddress = booleanValue(field(typedConfig, 'use_remote_address'), `${path}.typed_config.use_remote_address`, false);
+  const representIpv4RemoteAddressAsIpv4MappedIpv6 = booleanValue(
+    field(typedConfig, 'represent_ipv4_remote_address_as_ipv4_mapped_ipv6'),
+    `${path}.typed_config.represent_ipv4_remote_address_as_ipv4_mapped_ipv6`,
+    false,
+  );
   const proxy100Continue = booleanValue(field(typedConfig, 'proxy_100_continue'), `${path}.typed_config.proxy_100_continue`, false);
   const via = field(typedConfig, 'via') === undefined ? '' : stringValue(field(typedConfig, 'via'), `${path}.typed_config.via`);
   if (/[^\t\x20-\x7E\x80-\xFF]/.test(via) || Buffer.byteLength(via, 'latin1') > 16_384) {
@@ -9124,6 +12016,16 @@ function parseHttpFilter(
   const xffNumTrustedHops = xffNumTrustedHopsValue === undefined
     ? 0
     : integer(xffNumTrustedHopsValue, `${path}.typed_config.xff_num_trusted_hops`, 0, 4_294_967_295);
+  const originalIpDetectionExtensions = parseOriginalIpDetectionExtensions(
+    field(typedConfig, 'original_ip_detection_extensions'),
+    `${path}.typed_config.original_ip_detection_extensions`,
+  );
+  if ((originalIpDetectionExtensions?.length ?? 0) > 0 && useRemoteAddress) {
+    throw new ConfigurationError(`${path}.typed_config.original_ip_detection_extensions cannot be combined with use_remote_address`);
+  }
+  if ((originalIpDetectionExtensions?.length ?? 0) > 0 && xffNumTrustedHops > 0) {
+    throw new ConfigurationError(`${path}.typed_config.original_ip_detection_extensions cannot be combined with xff_num_trusted_hops`);
+  }
   const serverNameValue = field(typedConfig, 'server_name');
   const serverName = serverNameValue === undefined
     ? 'envoy'
@@ -9161,8 +12063,13 @@ function parseHttpFilter(
   const routeConfigBufferPerRouteConfig = parseBufferPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
   const routeConfigBodySizeLimitPerRouteConfig = parseBodySizeLimitPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
   const routeConfigLocalRateLimitPerRouteConfig = parseLocalRateLimitPerFilterConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
+  const routeConfigRateLimitPerRouteConfig = parseRateLimitPerFilterConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
   const routeConfigRbacPerRouteConfig = parseRbacPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
   const routeConfigJsonToMetadataPerRouteConfig = parseJsonToMetadataPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
+  const routeConfigBasicAuthPerRouteConfig = parseBasicAuthPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
+  const routeConfigApiKeyAuthPerRouteConfig = parseApiKeyAuthPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
+  const routeConfigJwtAuthnPerRouteConfig = parseJwtAuthnPerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
+  const routeConfigOAuth2PerRouteConfig = parseOAuth2PerRouteConfig(routeConfigTypedPerFilter, routeConfigTypedPerFilterPath);
   rejectConfiguredFields(
     routeConfig,
     `${path}.typed_config.route_config`,
@@ -9172,6 +12079,14 @@ function parseHttpFilter(
   const parsedHttpFilterChain = parseHttpFilterChain(
     field(typedConfig, 'http_filters'),
     `${path}.typed_config.http_filters`,
+  );
+  const accessLogs = parseHttpAccessLogs(
+    field(typedConfig, 'access_log'),
+    `${path}.typed_config.access_log`,
+  );
+  const tracing = parseHttpTracing(
+    field(typedConfig, 'tracing'),
+    `${path}.typed_config.tracing`,
   );
   const {
     filters: parsedHttpFilters,
@@ -9252,14 +12167,21 @@ function parseHttpFilter(
     statPrefix,
     corsFilterEnabled,
     httpFilters: parsedHttpFilters,
+    ...(accessLogs.length === 0 ? {} : { accessLogs }),
+    ...(tracing === undefined ? {} : { tracing }),
     ...(routeConfigCorsConfig === undefined ? {} : { corsConfig: routeConfigCorsConfig }),
     ...(routeConfigCsrfPerRouteConfig === undefined ? {} : { csrfPerRouteConfig: routeConfigCsrfPerRouteConfig }),
     ...(routeConfigFaultPerRouteConfig === undefined ? {} : { faultPerRouteConfig: routeConfigFaultPerRouteConfig }),
     ...(routeConfigBufferPerRouteConfig === undefined ? {} : { bufferPerRouteConfig: routeConfigBufferPerRouteConfig }),
     ...(routeConfigBodySizeLimitPerRouteConfig === undefined ? {} : { bodySizeLimitPerRouteConfig: routeConfigBodySizeLimitPerRouteConfig }),
     ...(routeConfigLocalRateLimitPerRouteConfig === undefined ? {} : { localRateLimitPerRouteConfig: routeConfigLocalRateLimitPerRouteConfig }),
+    ...(routeConfigRateLimitPerRouteConfig === undefined ? {} : { rateLimitPerRouteConfig: routeConfigRateLimitPerRouteConfig }),
     ...(routeConfigRbacPerRouteConfig === undefined ? {} : { rbacPerRouteConfig: routeConfigRbacPerRouteConfig }),
     ...(routeConfigJsonToMetadataPerRouteConfig === undefined ? {} : { jsonToMetadataPerRouteConfig: routeConfigJsonToMetadataPerRouteConfig }),
+    ...(routeConfigBasicAuthPerRouteConfig === undefined ? {} : { basicAuthPerRouteConfig: routeConfigBasicAuthPerRouteConfig }),
+    ...(routeConfigApiKeyAuthPerRouteConfig === undefined ? {} : { apiKeyAuthPerRouteConfig: routeConfigApiKeyAuthPerRouteConfig }),
+    ...(routeConfigJwtAuthnPerRouteConfig === undefined ? {} : { jwtAuthnPerRouteConfig: routeConfigJwtAuthnPerRouteConfig }),
+    ...(routeConfigOAuth2PerRouteConfig === undefined ? {} : { oauth2PerRouteConfig: routeConfigOAuth2PerRouteConfig }),
     ...(routeConfigCompressorPerRouteConfig === undefined ? {} : { compressorPerRouteConfig: routeConfigCompressorPerRouteConfig }),
     ...(routeConfigHeaderMutationPerRouteConfig === undefined ? {} : { headerMutationPerRouteConfig: routeConfigHeaderMutationPerRouteConfig }),
     upgradeConfigs,
@@ -9272,8 +12194,10 @@ function parseHttpFilter(
     via,
     appendXForwardedPort,
     useRemoteAddress,
+    representIpv4RemoteAddressAsIpv4MappedIpv6,
     skipXffAppend,
     xffNumTrustedHops,
+    ...(originalIpDetectionExtensions === undefined ? {} : { originalIpDetectionExtensions }),
     serverName,
     serverHeaderTransformation: serverTransformations[serverTransformationIndex],
     ...(schemeHeaderTransformation === undefined ? {} : { schemeHeaderTransformation }),
@@ -9330,6 +12254,96 @@ function parseCidrRange(value: unknown, path: string): IpPrefix {
 function parseCidrRanges(value: unknown, path: string): IpPrefix[] {
   if (value === undefined) return [];
   return array(value, path).map((range, index) => parseCidrRange(range, `${path}[${index}]`));
+}
+
+function parseOriginalIpDetectionExtensions(
+  value: unknown,
+  path: string,
+): OriginalIpDetectionExtension[] | undefined {
+  if (value === undefined) return undefined;
+  return array(value, path).map((entry, index) => {
+    const extensionPath = `${path}[${index}]`;
+    const extension = object(entry, extensionPath);
+    validateProtoFields(extension, extensionPath, 'typedExtensionConfig');
+    const name = requiredString(field(extension, 'name'), `${extensionPath}.name`);
+    const typedConfigPath = `${extensionPath}.typed_config`;
+    const typedConfig = object(field(extension, 'typed_config'), typedConfigPath);
+    const typeUrl = field(typedConfig, '@type') ?? field(typedConfig, 'type_url');
+    if (name === 'envoy.http.original_ip_detection.xff') {
+      if (typeof typeUrl !== 'string'
+        || typeUrl.split('/').at(-1) !== 'envoy.extensions.http.original_ip_detection.xff.v3.XffConfig') {
+        throw new ConfigurationError(`${typedConfigPath} must use envoy.extensions.http.original_ip_detection.xff.v3.XffConfig`);
+      }
+      validateProtoFields(typedConfig, typedConfigPath, 'originalIpDetectionXffConfig');
+      const xffNumTrustedHops = integer(
+        field(typedConfig, 'xff_num_trusted_hops') ?? 0,
+        `${typedConfigPath}.xff_num_trusted_hops`,
+        0,
+        4_294_967_295,
+      );
+      const trustedCidrsValue = field(typedConfig, 'xff_trusted_cidrs');
+      let xffTrustedCidrs: IpPrefix[] | undefined;
+      if (trustedCidrsValue !== undefined) {
+        const trustedCidrsPath = `${typedConfigPath}.xff_trusted_cidrs`;
+        const trustedCidrs = object(trustedCidrsValue, trustedCidrsPath);
+        validateProtoFields(trustedCidrs, trustedCidrsPath, 'xffTrustedCidrs');
+        xffTrustedCidrs = parseCidrRanges(
+          field(trustedCidrs, 'cidrs'),
+          `${trustedCidrsPath}.cidrs`,
+        );
+        if (xffNumTrustedHops > 0) {
+          throw new ConfigurationError(`${typedConfigPath} cannot set both xff_num_trusted_hops and xff_trusted_cidrs`);
+        }
+      }
+      const skipXffAppendValue = field(typedConfig, 'skip_xff_append');
+      return {
+        kind: 'xff',
+        xffNumTrustedHops,
+        ...(xffTrustedCidrs === undefined ? {} : { xffTrustedCidrs }),
+        skipXffAppend: skipXffAppendValue === undefined
+          ? true
+          : parseBooleanWrapper(skipXffAppendValue, `${typedConfigPath}.skip_xff_append`),
+      };
+    }
+    if (name === 'envoy.http.original_ip_detection.custom_header') {
+      if (typeof typeUrl !== 'string'
+        || typeUrl.split('/').at(-1) !== 'envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig') {
+        throw new ConfigurationError(`${typedConfigPath} must use envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig`);
+      }
+      validateProtoFields(typedConfig, typedConfigPath, 'originalIpDetectionCustomHeaderConfig');
+      const headerName = requiredString(field(typedConfig, 'header_name'), `${typedConfigPath}.header_name`).toLowerCase();
+      if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(headerName)) {
+        throw new ConfigurationError(`${typedConfigPath}.header_name must be an HTTP header name`);
+      }
+      const allowTrustedValue = field(typedConfig, 'allow_extension_to_set_address_as_trusted');
+      const rejectValue = field(typedConfig, 'reject_with_status');
+      let rejectWithStatus: number | undefined;
+      if (rejectValue !== undefined) {
+        const rejectPath = `${typedConfigPath}.reject_with_status`;
+        const reject = object(rejectValue, rejectPath);
+        validateProtoFields(reject, rejectPath, 'httpStatus');
+        const codeValue = field(reject, 'code') ?? 0;
+        const code = typeof codeValue === 'string'
+          ? httpStatusNames[codeValue]
+          : integer(codeValue, `${rejectPath}.code`, 0, 599);
+        if (code === undefined || !httpStatusCodes.has(code)) {
+          throw new ConfigurationError(`${rejectPath}.code must be a defined Envoy HTTP status code`);
+        }
+        rejectWithStatus = code < 400 || code > 511 ? 403 : code;
+      }
+      return {
+        kind: 'custom_header',
+        headerName,
+        allowExtensionToSetAddressAsTrusted: booleanValue(
+          allowTrustedValue,
+          `${typedConfigPath}.allow_extension_to_set_address_as_trusted`,
+          false,
+        ),
+        ...(rejectWithStatus === undefined ? {} : { rejectWithStatus }),
+      };
+    }
+    throw new ConfigurationError(`${extensionPath}.name uses an unsupported original IP detection extension`);
+  });
 }
 
 function parseFilterChainMatch(value: unknown, path: string): ListenerFilterChainMatch {
@@ -9416,6 +12430,11 @@ function parseTlsInspector(value: unknown, path: string): TlsInspectorConfig | u
     const typedPath = `${filterPath}.typed_config`;
     const typed = object(field(listenerFilter, 'typed_config'), typedPath);
     const typeUrl = field(typed, '@type') ?? field(typed, 'type_url');
+    if (filterName === 'envoy.filters.listener.proxy_protocol'
+      && typeof typeUrl === 'string'
+      && typeUrl.split('/').at(-1) === 'envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol') {
+      continue;
+    }
     if (filterName !== 'envoy.filters.listener.tls_inspector'
       || typeof typeUrl !== 'string'
       || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector') {
@@ -9450,6 +12469,81 @@ function parseTlsInspector(value: unknown, path: string): TlsInspectorConfig | u
   return tlsInspector;
 }
 
+function parseProxyProtocolListenerFilter(value: unknown, path: string): ProxyProtocolListenerFilterConfig | undefined {
+  if (value === undefined) return undefined;
+  const listenerFilters = array(value, path);
+  let result: ProxyProtocolListenerFilterConfig | undefined;
+  for (let index = 0; index < listenerFilters.length; index += 1) {
+    const filterPath = `${path}[${index}]`;
+    const listenerFilter = object(listenerFilters[index], filterPath);
+    validateProtoFields(listenerFilter, filterPath, 'listenerFilter');
+    const filterName = field(listenerFilter, 'name');
+    const configType = oneof(listenerFilter, filterPath, ['config', 'config_discovery', 'typed_config']);
+    if (configType === 'config_discovery') {
+      throw new ConfigurationError(`${filterPath}.config_discovery requires extension discovery`);
+    }
+    if (configType === 'config') {
+      throw new ConfigurationError(`${filterPath}.config requires typed listener-filter configuration`);
+    }
+    const typedPath = `${filterPath}.typed_config`;
+    const typed = object(field(listenerFilter, 'typed_config'), typedPath);
+    const typeUrl = field(typed, '@type') ?? field(typed, 'type_url');
+    if (filterName !== 'envoy.filters.listener.proxy_protocol'
+      || typeof typeUrl !== 'string'
+      || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol') {
+      continue;
+    }
+    if (result !== undefined) throw new ConfigurationError(`${path} can contain one PROXY protocol listener filter`);
+    validateProtoFields(typed, typedPath, 'listenerProxyProtocol');
+    const rulesValue = field(typed, 'rules');
+    if (rulesValue !== undefined && array(rulesValue, `${typedPath}.rules`).length > 0) {
+      throw new ConfigurationError(`${typedPath}.rules requires listener PROXY protocol metadata rules`);
+    }
+    if (field(typed, 'stat_prefix') !== undefined) {
+      const statPrefix = stringValue(field(typed, 'stat_prefix'), `${typedPath}.stat_prefix`);
+      if (statPrefix.length > 0) throw new ConfigurationError(`${typedPath}.stat_prefix requires listener PROXY protocol statistics`);
+    }
+    const disallowedVersionsValue = field(typed, 'disallowed_versions');
+    const disallowedVersions: Array<'V1' | 'V2'> = disallowedVersionsValue === undefined
+      ? []
+      : array(disallowedVersionsValue, `${typedPath}.disallowed_versions`).map((version, versionIndex) => {
+        const versionPath = `${typedPath}.disallowed_versions[${versionIndex}]`;
+        const versionIndexValue = typeof version === 'number'
+          ? integer(version, versionPath, 0, 1)
+          : version === 'V1' ? 0 : version === 'V2' ? 1 : -1;
+        if (versionIndexValue < 0) throw new ConfigurationError(`${versionPath} must be V1 or V2`);
+        return versionIndexValue === 0 ? 'V1' : 'V2';
+      });
+    if (new Set(disallowedVersions).size !== disallowedVersions.length) {
+      throw new ConfigurationError(`${typedPath}.disallowed_versions cannot contain duplicates`);
+    }
+    if (disallowedVersions.length === 2) {
+      throw new ConfigurationError(`${typedPath}.disallowed_versions must allow at least one PROXY protocol version`);
+    }
+    const tlvLocation = field(typed, 'tlv_location');
+    if (tlvLocation !== undefined) {
+      const locationIndex = typeof tlvLocation === 'number'
+        ? integer(tlvLocation, `${typedPath}.tlv_location`, 0, 1)
+        : tlvLocation === 'DYNAMIC_METADATA' ? 0 : tlvLocation === 'FILTER_STATE' ? 1 : -1;
+      if (locationIndex < 0) throw new ConfigurationError(`${typedPath}.tlv_location must be DYNAMIC_METADATA or FILTER_STATE`);
+    }
+    const passThroughTlvs = parseProxyProtocolPassThroughTlvs(
+      field(typed, 'pass_through_tlvs'),
+      `${typedPath}.pass_through_tlvs`,
+    );
+    result = {
+      allowRequestsWithoutProxyProtocol: booleanValue(
+        field(typed, 'allow_requests_without_proxy_protocol'),
+        `${typedPath}.allow_requests_without_proxy_protocol`,
+        false,
+      ),
+      disallowedVersions,
+      ...(passThroughTlvs === undefined ? {} : { passThroughTlvs }),
+    };
+  }
+  return result;
+}
+
 function parseTcpProxyHashPolicy(value: unknown, path: string): TcpProxyHashPolicy | undefined {
   if (value === undefined) return undefined;
   const policies = array(value, path);
@@ -9472,6 +12566,32 @@ function parseTcpProxyHashPolicy(value: unknown, path: string): TcpProxyHashPoli
     kind: 'filter_state',
     key: requiredString(field(filterState, 'key'), `${policyPath}.filter_state.key`),
   };
+}
+
+function parseTcpProxyTlvs(value: unknown, path: string): ProxyProtocolTlvConfig[] | undefined {
+  if (value === undefined) return undefined;
+  const tlvs = array(value, path).map((entryValue, index) => {
+    const entryPath = `${path}[${index}]`;
+    return parseProxyProtocolTlvEntry(entryValue, entryPath);
+  });
+  return tlvs.length === 0 ? undefined : tlvs;
+}
+
+function parseTcpProxyTlvMergePolicy(value: unknown, path: string): TcpProxyTlvMergePolicy | undefined {
+  if (value === undefined) return undefined;
+  const policies: readonly TcpProxyTlvMergePolicy[] = [
+    'ADD_IF_ABSENT',
+    'OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD',
+    'APPEND_IF_EXISTS_OR_ADD',
+  ];
+  const index = typeof value === 'number'
+    ? integer(value, path, 0, policies.length - 1)
+    : policies.indexOf(value as TcpProxyTlvMergePolicy);
+  if (index < 0 || index >= policies.length) {
+    throw new ConfigurationError(`${path} must be ADD_IF_ABSENT, OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD, or APPEND_IF_EXISTS_OR_ADD`);
+  }
+  const policy = policies[index];
+  return policy === 'ADD_IF_ABSENT' ? undefined : policy;
 }
 
 function parseUdpSocketConfig(value: unknown, path: string): number {
@@ -9661,6 +12781,151 @@ function parseUdpMatcherPredicate(value: unknown, path: string): UdpMatcherPredi
   return { kind: selected === 'or_matcher' ? 'or' : 'and', predicates };
 }
 
+function parseUdpSessionFilter(value: unknown, path: string): UdpSessionFilterConfig {
+  const filter = object(value, path);
+  validateProtoFields(filter, path, 'udpSessionFilter');
+  const name = requiredString(field(filter, 'name'), `${path}.name`);
+  if (name !== 'envoy.filters.udp.session.http_capsule') {
+    throw new ConfigurationError(`${path}.name uses an unsupported UDP session filter ${name}`);
+  }
+  const configType = oneof(filter, path, ['typed_config', 'config_discovery']);
+  if (configType === 'config_discovery') {
+    throw new ConfigurationError(`${path}.config_discovery requires UDP session-filter discovery`);
+  }
+  const typedPath = `${path}.typed_config`;
+  const typed = object(field(filter, configType), typedPath);
+  const typeUrl = field(typed, '@type') ?? field(typed, 'type_url');
+  if (typeof typeUrl !== 'string'
+    || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig') {
+    throw new ConfigurationError(`${typedPath} must identify the HTTP capsule UDP session-filter configuration`);
+  }
+  validateProtoFields(typed, typedPath, 'udpHttpCapsuleFilterConfig');
+  return { kind: 'http_capsule' };
+}
+
+function parseUdpTunnelingConfig(value: unknown, path: string): UdpTunnelingConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'udpTunnelingConfig');
+  const proxyHost = requiredString(field(config, 'proxy_host'), `${path}.proxy_host`);
+  const targetHost = requiredString(field(config, 'target_host'), `${path}.target_host`);
+  validateHeaderMutationFormatter(proxyHost, `${path}.proxy_host`);
+  validateHeaderMutationFormatter(targetHost, `${path}.target_host`);
+  const proxyPortValue = field(config, 'proxy_port');
+  const proxyPort = proxyPortValue === undefined
+    ? undefined
+    : integer(parseUInt32Wrapper(proxyPortValue, `${path}.proxy_port`), `${path}.proxy_port`, 1, 65_535);
+  const defaultTargetPort = integer(
+    uintValue(field(config, 'default_target_port') ?? 0, `${path}.default_target_port`, 65_535),
+    `${path}.default_target_port`,
+    1,
+    65_535,
+  );
+  const usePost = booleanValue(field(config, 'use_post'), `${path}.use_post`, false);
+  const configuredPostPath = field(config, 'post_path');
+  const postPath = configuredPostPath === undefined || configuredPostPath === ''
+    ? '/'
+    : requiredString(configuredPostPath, `${path}.post_path`);
+  if (!usePost && configuredPostPath !== undefined && configuredPostPath !== '') {
+    throw new ConfigurationError(`${path}.post_path requires use_post to be true`);
+  }
+  if (!postPath.startsWith('/')) throw new ConfigurationError(`${path}.post_path must start with '/'`);
+
+  const retryOptionsValue = field(config, 'retry_options');
+  let maxConnectAttempts = 1;
+  let retryBaseIntervalMs: number | undefined;
+  let retryMaxIntervalMs: number | undefined;
+  if (retryOptionsValue !== undefined) {
+    const retryPath = `${path}.retry_options`;
+    const retryOptions = object(retryOptionsValue, retryPath);
+    validateProtoFields(retryOptions, retryPath, 'udpTunnelingRetryOptions');
+    const maxConnectAttemptsValue = field(retryOptions, 'max_connect_attempts');
+    if (maxConnectAttemptsValue !== undefined) {
+      maxConnectAttempts = parseUInt32Wrapper(maxConnectAttemptsValue, `${retryPath}.max_connect_attempts`);
+      if (maxConnectAttempts === 0) {
+        throw new ConfigurationError(`${retryPath}.max_connect_attempts must be greater than zero`);
+      }
+    }
+    const backoffValue = field(retryOptions, 'backoff_options');
+    if (backoffValue !== undefined) {
+      const backoffPath = `${retryPath}.backoff_options`;
+      const backoff = object(backoffValue, backoffPath);
+      validateProtoFields(backoff, backoffPath, 'backoffStrategy');
+      const baseIntervalValue = field(backoff, 'base_interval');
+      if (baseIntervalValue === undefined) {
+        throw new ConfigurationError(`${backoffPath}.base_interval is required`);
+      }
+      retryBaseIntervalMs = parseDuration(baseIntervalValue, `${backoffPath}.base_interval`, 0);
+      if (retryBaseIntervalMs === 0) {
+        throw new ConfigurationError(`${backoffPath}.base_interval must be greater than zero`);
+      }
+      retryMaxIntervalMs = parseDuration(
+        field(backoff, 'max_interval'),
+        `${backoffPath}.max_interval`,
+        Math.min(Number.MAX_SAFE_INTEGER, retryBaseIntervalMs * 10),
+      );
+      if (retryMaxIntervalMs < retryBaseIntervalMs) {
+        throw new ConfigurationError(`${backoffPath}.max_interval must be greater than or equal to base_interval`);
+      }
+    }
+  }
+
+  const bufferOptionsValue = field(config, 'buffer_options');
+  const bufferEnabled = bufferOptionsValue !== undefined;
+  let maxBufferedDatagrams = 1024;
+  let maxBufferedBytes = 16_384;
+  if (bufferOptionsValue !== undefined) {
+    const bufferPath = `${path}.buffer_options`;
+    const bufferOptions = object(bufferOptionsValue, bufferPath);
+    validateProtoFields(bufferOptions, bufferPath, 'udpTunnelingBufferOptions');
+    const maxDatagramsValue = field(bufferOptions, 'max_buffered_datagrams');
+    if (maxDatagramsValue !== undefined) {
+      maxBufferedDatagrams = parseUInt32Wrapper(maxDatagramsValue, `${bufferPath}.max_buffered_datagrams`);
+    }
+    const maxBytesValue = field(bufferOptions, 'max_buffered_bytes');
+    if (maxBytesValue !== undefined) {
+      const parsed = BigInt(parseUInt64Wrapper(maxBytesValue, `${bufferPath}.max_buffered_bytes`));
+      maxBufferedBytes = parsed > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(parsed);
+    }
+  }
+
+  const headersToAdd = parseHeaderAdditions(field(config, 'headers_to_add'), `${path}.headers_to_add`, true);
+  for (const [index, header] of headersToAdd.entries()) {
+    if (header.name === 'host' || header.name.startsWith(':')) {
+      throw new ConfigurationError(`${path}.headers_to_add[${index}].header.key cannot override Host or pseudo-headers`);
+    }
+  }
+  const formattersValue = field(config, 'formatters');
+  if (formattersValue !== undefined && array(formattersValue, `${path}.formatters`).length > 0) {
+    throw new ConfigurationError(`${path}.formatters requires custom UDP tunnel formatter support`);
+  }
+
+  return {
+    proxyHost,
+    ...(proxyPort === undefined ? {} : { proxyPort }),
+    targetHost,
+    defaultTargetPort,
+    usePost,
+    postPath,
+    maxConnectAttempts,
+    ...(retryBaseIntervalMs === undefined ? {} : { retryBaseIntervalMs }),
+    ...(retryMaxIntervalMs === undefined ? {} : { retryMaxIntervalMs }),
+    bufferEnabled,
+    maxBufferedDatagrams,
+    maxBufferedBytes,
+    propagateResponseHeaders: booleanValue(
+      field(config, 'propagate_response_headers'),
+      `${path}.propagate_response_headers`,
+      false,
+    ),
+    propagateResponseTrailers: booleanValue(
+      field(config, 'propagate_response_trailers'),
+      `${path}.propagate_response_trailers`,
+      false,
+    ),
+    headersToAdd,
+  };
+}
+
 function parseUdpProxyListenerFilter(value: unknown, path: string): UdpProxyConfig {
   if (value === undefined) {
     throw new ConfigurationError(`${path} must contain one UDP proxy listener filter`);
@@ -9717,15 +12982,41 @@ function parseUdpProxyListenerFilter(value: unknown, path: string): UdpProxyConf
     }
   }
   const originalSourceIp = booleanValue(field(typed, 'use_original_src_ip'), `${typedPath}.use_original_src_ip`, false);
-  if (originalSourceIp) throw new ConfigurationError(`${typedPath}.use_original_src_ip requires transparent UDP socket support`);
   const sessionFiltersValue = field(typed, 'session_filters');
-  if (sessionFiltersValue !== undefined && array(sessionFiltersValue, `${typedPath}.session_filters`).length > 0) {
-    throw new ConfigurationError(`${typedPath}.session_filters requires UDP session-filter support`);
-  }
-  for (const name of ['access_log', 'proxy_access_log', 'tunneling_config', 'access_log_options'] as const) {
+  const sessionFilters = sessionFiltersValue === undefined
+    ? []
+    : array(sessionFiltersValue, `${typedPath}.session_filters`).map((entry, index) =>
+      parseUdpSessionFilter(entry, `${typedPath}.session_filters[${index}]`));
+  const tunnelingConfigValue = field(typed, 'tunneling_config');
+  const tunnelingConfig = tunnelingConfigValue === undefined
+    ? undefined
+    : parseUdpTunnelingConfig(tunnelingConfigValue, `${typedPath}.tunneling_config`);
+  for (const name of ['proxy_access_log'] as const) {
     if (hasConfiguredValue(field(typed, name))) {
       throw new ConfigurationError(`${typedPath}.${name} requires its UDP proxy behavior`);
     }
+  }
+  const accessLogs = parseUdpAccessLogs(field(typed, 'access_log'), `${typedPath}.access_log`);
+  const accessLogOptionsValue = field(typed, 'access_log_options');
+  let accessLogFlushIntervalMs: number | undefined;
+  let flushAccessLogOnTunnelConnected = false;
+  if (accessLogOptionsValue !== undefined) {
+    const accessLogOptionsPath = `${typedPath}.access_log_options`;
+    const accessLogOptions = object(accessLogOptionsValue, accessLogOptionsPath);
+    validateProtoFields(accessLogOptions, accessLogOptionsPath, 'udpAccessLogOptions');
+    const flushOnTunnelConnected = booleanValue(
+      field(accessLogOptions, 'flush_access_log_on_tunnel_connected'),
+      `${accessLogOptionsPath}.flush_access_log_on_tunnel_connected`,
+      false,
+    );
+    if (flushOnTunnelConnected && tunnelingConfig === undefined) {
+      throw new ConfigurationError(`${accessLogOptionsPath}.flush_access_log_on_tunnel_connected requires UDP tunneling behavior`);
+    }
+    flushAccessLogOnTunnelConnected = flushOnTunnelConnected;
+    accessLogFlushIntervalMs = parseUdpAccessLogFlushInterval(
+      field(accessLogOptions, 'access_log_flush_interval'),
+      `${accessLogOptionsPath}.access_log_flush_interval`,
+    );
   }
   const idleTimeoutMs = parseDuration(field(typed, 'idle_timeout'), `${typedPath}.idle_timeout`, 60_000);
   const usePerPacketLoadBalancing = booleanValue(
@@ -9733,12 +13024,24 @@ function parseUdpProxyListenerFilter(value: unknown, path: string): UdpProxyConf
     `${typedPath}.use_per_packet_load_balancing`,
     false,
   );
+  if (usePerPacketLoadBalancing && sessionFilters.length > 0) {
+    throw new ConfigurationError(`${typedPath} cannot combine use_per_packet_load_balancing with session_filters`);
+  }
+  if (usePerPacketLoadBalancing && tunnelingConfig !== undefined) {
+    throw new ConfigurationError(`${typedPath} cannot combine use_per_packet_load_balancing with tunneling_config`);
+  }
   return {
     statPrefix: requiredString(field(typed, 'stat_prefix'), `${typedPath}.stat_prefix`),
     ...(cluster === undefined ? {} : { cluster }),
     ...(matcher === undefined ? {} : { matcher }),
     idleTimeoutMs,
+    useOriginalSrcIp: originalSourceIp,
     usePerPacketLoadBalancing,
+    flushAccessLogOnTunnelConnected,
+    sessionFilters,
+    ...(tunnelingConfig === undefined ? {} : { tunnelingConfig }),
+    ...(accessLogs.length === 0 ? {} : { accessLogs }),
+    ...(accessLogFlushIntervalMs === undefined ? {} : { accessLogFlushIntervalMs }),
     upstreamMaxRxDatagramSize: parseUdpSocketConfig(
       field(typed, 'upstream_socket_config'),
       `${typedPath}.upstream_socket_config`,
@@ -9830,7 +13133,7 @@ function parseFilterChain(
   if (tcpClusterSpecifier !== 'cluster') {
     throw new ConfigurationError(`${selected.path}.typed_config.weighted_clusters requires weighted cluster routing`);
   }
-  for (const unsupported of ['on_demand', 'idle_timeout', 'downstream_idle_timeout', 'upstream_idle_timeout', 'access_log', 'max_connect_attempts', 'backoff_options', 'tunneling_config', 'max_downstream_connection_duration', 'max_downstream_connection_duration_jitter_percentage', 'access_log_flush_interval', 'flush_access_log_on_connected', 'access_log_options', 'proxy_protocol_tlvs', 'proxy_protocol_tlv_merge_policy', 'check_drain_close', 'clusters', 'max_early_data_bytes', 'upstream_connect_mode']) {
+  for (const unsupported of ['on_demand', 'idle_timeout', 'downstream_idle_timeout', 'upstream_idle_timeout', 'access_log', 'max_connect_attempts', 'backoff_options', 'tunneling_config', 'max_downstream_connection_duration', 'max_downstream_connection_duration_jitter_percentage', 'access_log_flush_interval', 'flush_access_log_on_connected', 'access_log_options', 'check_drain_close', 'clusters', 'max_early_data_bytes', 'upstream_connect_mode']) {
     if (hasConfiguredValue(field(selected.config, unsupported))) {
       throw new ConfigurationError(`${selected.path}.typed_config.${unsupported} requires its TCP proxy behavior`);
     }
@@ -9843,6 +13146,14 @@ function parseFilterChain(
     field(selected.config, 'metadata_match'),
     `${selected.path}.typed_config.metadata_match`,
   );
+  const proxyProtocolTlvs = parseTcpProxyTlvs(
+    field(selected.config, 'proxy_protocol_tlvs'),
+    `${selected.path}.typed_config.proxy_protocol_tlvs`,
+  );
+  const proxyProtocolTlvMergePolicy = parseTcpProxyTlvMergePolicy(
+    field(selected.config, 'proxy_protocol_tlv_merge_policy'),
+    `${selected.path}.typed_config.proxy_protocol_tlv_merge_policy`,
+  );
   return {
     name,
     address,
@@ -9853,6 +13164,8 @@ function parseFilterChain(
     cluster: requiredString(field(selected.config, 'cluster'), `${selected.path}.typed_config.cluster`),
     ...(metadataMatch === undefined ? {} : { metadataMatch }),
     ...(hashPolicy === undefined ? {} : { hashPolicy }),
+    ...(proxyProtocolTlvs === undefined ? {} : { proxyProtocolTlvs }),
+    ...(proxyProtocolTlvMergePolicy === undefined ? {} : { proxyProtocolTlvMergePolicy }),
   };
 }
 
@@ -9973,7 +13286,18 @@ function parseListener(
     throw new ConfigurationError(`${path}.udp_listener_config requires its listener behavior`);
   }
 
-  const tlsInspector = parseTlsInspector(field(listener, 'listener_filters'), `${path}.listener_filters`);
+  const listenerFilterValue = field(listener, 'listener_filters');
+  const listenerFilterPath = `${path}.listener_filters`;
+  const tlsInspector = parseTlsInspector(listenerFilterValue, listenerFilterPath);
+  const proxyProtocol = parseProxyProtocolListenerFilter(listenerFilterValue, listenerFilterPath);
+  if (proxyProtocol !== undefined) {
+    const filters = array(listenerFilterValue, listenerFilterPath);
+    const proxyIndex = filters.findIndex((entry, index) => field(object(entry, `${listenerFilterPath}[${index}]`), 'name') === 'envoy.filters.listener.proxy_protocol');
+    const inspectorIndex = filters.findIndex((entry, index) => field(object(entry, `${listenerFilterPath}[${index}]`), 'name') === 'envoy.filters.listener.tls_inspector');
+    if (inspectorIndex >= 0 && proxyIndex > inspectorIndex) {
+      throw new ConfigurationError(`${listenerFilterPath} must place the PROXY protocol filter before the TLS inspector`);
+    }
+  }
   const listenerFilters = {
     timeoutMs: parseDuration(field(listener, 'listener_filters_timeout'), `${path}.listener_filters_timeout`, 15_000),
     continueOnTimeout: booleanValue(
@@ -10040,6 +13364,7 @@ function parseListener(
     filterChains,
     ...(defaultFilterChain === undefined ? {} : { defaultFilterChain }),
     ...(tlsInspector === undefined ? {} : { tlsInspector }),
+    ...(proxyProtocol === undefined ? {} : { proxyProtocol }),
     listenerFilters,
   };
 }
@@ -11146,6 +14471,42 @@ function parseFilterMetadata(value: unknown, path: string): FilterMetadata | und
   ]));
 }
 
+export function endpointProxyProtocolAddedTlvsFromMetadata(
+  value: unknown,
+  path = 'metadata',
+): ProxyProtocolTlv[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  const metadata = object(value, path);
+  validateProtoFields(metadata, path, 'metadata');
+  const typedMetadataValue = field(metadata, 'typed_filter_metadata');
+  if (typedMetadataValue === undefined) return undefined;
+  const typedMetadata = object(typedMetadataValue, `${path}.typed_filter_metadata`);
+  const proxyProtocolValue = field(typedMetadata, 'envoy.transport_sockets.proxy_protocol');
+  if (proxyProtocolValue === undefined) return undefined;
+  const proxyProtocolPath = `${path}.typed_filter_metadata.envoy.transport_sockets.proxy_protocol`;
+  const proxyProtocol = object(proxyProtocolValue, proxyProtocolPath);
+  const typeUrl = field(proxyProtocol, '@type') ?? field(proxyProtocol, 'type_url');
+  if (typeof typeUrl !== 'string'
+    || typeUrl.split('/').at(-1) !== 'envoy.config.core.v3.PerHostConfig') {
+    throw new ConfigurationError(`${proxyProtocolPath} must identify envoy.config.core.v3.PerHostConfig`);
+  }
+  validateProtoFields(proxyProtocol, proxyProtocolPath, 'proxyProtocolPerHostConfig');
+  const values = field(proxyProtocol, 'added_tlvs');
+  if (values === undefined) return undefined;
+  const addedTlvs = array(values, `${proxyProtocolPath}.added_tlvs`).map((entryValue, index) => {
+    const entryPath = `${proxyProtocolPath}.added_tlvs[${index}]`;
+    const entry = object(entryValue, entryPath);
+    validateProtoFields(entry, entryPath, 'proxyProtocolTlvEntry');
+    return {
+      type: uintValue(field(entry, 'type'), `${entryPath}.type`, 255),
+      value: field(entry, 'value') === undefined
+        ? Buffer.alloc(0)
+        : decodeBase64(field(entry, 'value'), `${entryPath}.value`),
+    };
+  });
+  return addedTlvs.length === 0 ? undefined : addedTlvs;
+}
+
 function lbMetadataFromCoreMetadata(value: unknown, path: string): Record<string, unknown> | undefined {
   if (value === undefined || value === null) return undefined;
   const metadata = object(value, path);
@@ -11806,14 +15167,33 @@ function parseCluster(value: unknown, index: number, pathPrefix = 'static_resour
     throw new ConfigurationError(`${path}.protocol_selection USE_DOWNSTREAM_PROTOCOL requires downstream protocol selection for upstream pools`);
   }
   const transportSocketValue = field(cluster, 'transport_socket');
-  const upstreamTls = transportSocketValue === undefined
-    ? undefined
-    : parseUpstreamTlsContext(transportSocketValue, `${path}.transport_socket`);
+  const transportSocketPath = `${path}.transport_socket`;
+  let upstreamTls: UpstreamTlsConfig | undefined;
+  let upstreamProxyProtocol: UpstreamProxyProtocolConfig | undefined;
+  let upstreamTlsConfigPath = `${transportSocketPath}.typed_config`;
+  if (transportSocketValue !== undefined) {
+    const transportSocket = object(transportSocketValue, transportSocketPath);
+    const transportSocketName = field(transportSocket, 'name');
+    if (transportSocketName === 'envoy.transport_sockets.tls') {
+      upstreamTls = parseUpstreamTlsContext(transportSocket, transportSocketPath);
+    } else if (transportSocketName === 'envoy.transport_sockets.upstream_proxy_protocol') {
+      const parsed = parseUpstreamProxyProtocolTransport(transportSocket, transportSocketPath);
+      upstreamProxyProtocol = {
+        version: parsed.version,
+        ...(parsed.addedTlvs === undefined ? {} : { addedTlvs: parsed.addedTlvs }),
+        ...(parsed.passThroughTlvs === undefined ? {} : { passThroughTlvs: parsed.passThroughTlvs }),
+      };
+      upstreamTls = parsed.upstreamTls;
+      upstreamTlsConfigPath = parsed.tlsConfigPath ?? `${transportSocketPath}.typed_config.transport_socket.typed_config`;
+    } else {
+      throw new ConfigurationError(`${transportSocketPath}.name must identify envoy.transport_sockets.tls or envoy.transport_sockets.upstream_proxy_protocol`);
+    }
+  }
   if (clusterHttpProtocol.upstreamProtocol === 'HTTP2'
     && upstreamTls !== undefined
     && upstreamTls.alpnProtocols.length > 0
     && !upstreamTls.alpnProtocols.includes('h2')) {
-    throw new ConfigurationError(`${path}.transport_socket.typed_config.common_tls_context.alpn_protocols must include h2 for an HTTP/2 cluster`);
+    throw new ConfigurationError(`${upstreamTlsConfigPath}.common_tls_context.alpn_protocols must include h2 for an HTTP/2 cluster`);
   }
   const healthChecks = parseActiveHealthChecks(
     field(cluster, 'health_checks'),
@@ -11976,6 +15356,10 @@ function parseCluster(value: unknown, index: number, pathPrefix = 'static_resour
       rejectConfiguredFields(lbEndpoint, endpointPath, ['endpoint_name']);
       const endpointMetadataValue = field(lbEndpoint, 'metadata');
       const endpointMetadata = parseFilterMetadata(endpointMetadataValue, `${endpointPath}.metadata`);
+      const proxyProtocolAddedTlvs = endpointProxyProtocolAddedTlvsFromMetadata(
+        endpointMetadataValue,
+        `${endpointPath}.metadata`,
+      );
       const endpointHashKey = endpointHashKeyFromMetadata(endpointMetadataValue, `${endpointPath}.metadata`);
       const endpointLbMetadata = lbMetadataFromCoreMetadata(endpointMetadataValue, `${endpointPath}.metadata`);
       const healthStatus = parseEndpointHealthStatus(field(lbEndpoint, 'health_status'), `${endpointPath}.health_status`);
@@ -11998,6 +15382,7 @@ function parseCluster(value: unknown, index: number, pathPrefix = 'static_resour
         weight,
         healthStatus,
         ...(endpointMetadata === undefined ? {} : { metadata: endpointMetadata }),
+        ...(proxyProtocolAddedTlvs === undefined ? {} : { proxyProtocolAddedTlvs }),
         ...(endpointHashKey === undefined ? {} : { hashKey: endpointHashKey }),
         ...(endpointLbMetadata === undefined ? {} : { lbMetadata: endpointLbMetadata }),
         ...(priority === 0 ? {} : { priority }),
@@ -12182,6 +15567,7 @@ function parseCluster(value: unknown, index: number, pathPrefix = 'static_resour
       ? {}
       : { maxRequestsPerConnection: clusterHttpProtocol.maxRequestsPerConnection }),
     ...(upstreamTls === undefined ? {} : { upstreamTls }),
+    ...(upstreamProxyProtocol === undefined ? {} : { upstreamProxyProtocol }),
     healthChecks,
     ...(outlierDetection === undefined ? {} : { outlierDetection }),
     circuitBreakerMaxConnections: circuitBreakerLimits.maxConnections,
@@ -12254,6 +15640,164 @@ export function validateClusterReferences(
   for (const cluster of clusters) visit(cluster.name, []);
 }
 
+export function validateJwtRemoteJwksClusterReferences(
+  listeners: readonly ProxyListener[],
+  clusters: readonly Cluster[],
+  allowMissing = false,
+): void {
+  const clusterNames = new Set(clusters.map((cluster) => cluster.name));
+  for (const listener of listeners) {
+    const chains: HttpListener[] = [];
+    if (listener.mode === 'http') chains.push(listener);
+    for (const chain of listener.filterChains ?? []) {
+      if (chain.mode === 'http') chains.push(chain);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') chains.push(listener.defaultFilterChain);
+    for (const chain of chains) {
+      const filters = [
+        ...(chain.httpFilters ?? []),
+        ...chain.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? []),
+      ];
+      for (const filter of filters) {
+        if (filter.kind !== 'jwt_authn' || !filter.enabled) continue;
+        for (const provider of Object.values(filter.config.providers)) {
+          const remoteJwks = provider.remoteJwks;
+          if (remoteJwks === undefined || clusterNames.has(remoteJwks.httpUri.cluster) || allowMissing) continue;
+          throw new ConfigurationError(
+            `listener ${listener.name} JWT remote_jwks references unknown cluster ${remoteJwks.httpUri.cluster}`,
+          );
+        }
+      }
+    }
+  }
+}
+
+export function validateExtAuthzClusterReferences(
+  listeners: readonly ProxyListener[],
+  clusters: readonly Cluster[],
+  allowMissing = false,
+): void {
+  const clustersByName = new Map(clusters.map((cluster) => [cluster.name, cluster]));
+  for (const listener of listeners) {
+    const chains: HttpListener[] = [];
+    if (listener.mode === 'http') chains.push(listener);
+    for (const chain of listener.filterChains ?? []) {
+      if (chain.mode === 'http') chains.push(chain);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') chains.push(listener.defaultFilterChain);
+    for (const chain of chains) {
+      const filters = [
+        ...(chain.httpFilters ?? []),
+        ...chain.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? []),
+      ];
+      for (const filter of filters) {
+        if (filter.kind !== 'ext_authz' || !filter.enabled) continue;
+        const cluster = clustersByName.get(filter.config.service.cluster);
+        if (cluster === undefined) {
+          if (allowMissing) continue;
+          throw new ConfigurationError(
+            `listener ${listener.name} external authorization references unknown cluster ${filter.config.service.cluster}`,
+          );
+        }
+        if (filter.config.service.kind === 'grpc' && cluster.upstreamProtocol !== 'HTTP2') {
+          throw new ConfigurationError(
+            `listener ${listener.name} external authorization gRPC service cluster ${cluster.name} must use HTTP/2`,
+          );
+        }
+      }
+    }
+  }
+}
+
+export function validateOAuth2ClusterReferences(
+  listeners: readonly ProxyListener[],
+  clusters: readonly Cluster[],
+  allowMissing = false,
+): void {
+  const clusterNames = new Set(clusters.map((cluster) => cluster.name));
+  for (const listener of listeners) {
+    const chains: HttpListener[] = [];
+    if (listener.mode === 'http') chains.push(listener);
+    for (const chain of listener.filterChains ?? []) {
+      if (chain.mode === 'http') chains.push(chain);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') chains.push(listener.defaultFilterChain);
+    for (const chain of chains) {
+      for (const config of oauth2ConfigsInHttpListener(chain)) {
+        const cluster = config.tokenEndpoint.cluster;
+        if (clusterNames.has(cluster) || allowMissing) continue;
+        throw new ConfigurationError(`listener ${listener.name} OAuth2 token_endpoint references unknown cluster ${cluster}`);
+      }
+    }
+  }
+}
+
+export function validateHttpRateLimitClusterReferences(
+  listeners: readonly ProxyListener[],
+  clusters: readonly Cluster[],
+  allowMissing = false,
+): void {
+  const clustersByName = new Map(clusters.map((cluster) => [cluster.name, cluster]));
+  for (const listener of listeners) {
+    const chains: HttpListener[] = [];
+    if (listener.mode === 'http') chains.push(listener);
+    for (const chain of listener.filterChains ?? []) {
+      if (chain.mode === 'http') chains.push(chain);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') chains.push(listener.defaultFilterChain);
+    for (const chain of chains) {
+      const filterSets = [
+        chain.httpFilters ?? [],
+        ...chain.upgradeConfigs.map((upgrade) => upgrade.filters ?? []),
+      ];
+      const filters = filterSets.flat();
+      for (const filter of filters) {
+        if (filter.kind !== 'rate_limit' || !filter.enabled) continue;
+        const cluster = clustersByName.get(filter.config.serviceCluster);
+        if (cluster === undefined) {
+          if (allowMissing) continue;
+          throw new ConfigurationError(
+            `listener ${listener.name} rate-limit service references unknown cluster ${filter.config.serviceCluster}`,
+          );
+        }
+        if (cluster.upstreamProtocol !== 'HTTP2') {
+          throw new ConfigurationError(
+            `listener ${listener.name} rate-limit service cluster ${cluster.name} must use HTTP/2`,
+          );
+        }
+      }
+    }
+  }
+}
+
+export function validateHttpTracingClusterReferences(
+  listeners: readonly ProxyListener[],
+  clusters: readonly Cluster[],
+  allowMissing = false,
+): void {
+  const clustersByName = new Map(clusters.map((cluster) => [cluster.name, cluster]));
+  for (const listener of listeners) {
+    const chains: HttpListener[] = [];
+    if (listener.mode === 'http') chains.push(listener);
+    for (const chain of listener.filterChains ?? []) {
+      if (chain.mode === 'http') chains.push(chain);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') chains.push(listener.defaultFilterChain);
+    for (const chain of chains) {
+      const clusterName = chain.tracing?.provider?.serviceCluster;
+      if (clusterName === undefined) continue;
+      const cluster = clustersByName.get(clusterName);
+      if (cluster === undefined) {
+        if (allowMissing) continue;
+        throw new ConfigurationError(`listener ${listener.name} tracing provider references unknown cluster ${clusterName}`);
+      }
+      if (chain.tracing?.provider?.kind === 'opentelemetry' && cluster.upstreamProtocol !== 'HTTP2') {
+        throw new ConfigurationError(`listener ${listener.name} tracing provider cluster ${cluster.name} must use HTTP/2`);
+      }
+    }
+  }
+}
+
 export function validateUdpProxyClusters(
   clusters: readonly Cluster[],
   listeners: readonly ProxyListener[],
@@ -12289,11 +15833,17 @@ export function validateUdpProxyClusters(
         if (allowMissing) return;
         throw new ConfigurationError(`listener ${listener.name} references unknown cluster ${clusterName}`);
       }
-      if (cluster.upstreamTls !== undefined) {
-        throw new ConfigurationError(`listener ${listener.name} UDP proxy cluster ${clusterName} requires datagram transport without upstream TLS`);
-      }
-      if (cluster.endpoints.some((endpoint) => endpoint.kind !== 'socket_address')) {
-        throw new ConfigurationError(`listener ${listener.name} UDP proxy cluster ${clusterName} requires socket-address endpoints`);
+      if (listener.udpProxy.tunnelingConfig !== undefined) {
+        if (cluster.upstreamProtocol !== 'HTTP2') {
+          throw new ConfigurationError(`listener ${listener.name} UDP tunnel cluster ${clusterName} must use HTTP/2`);
+        }
+      } else {
+        if (cluster.upstreamTls !== undefined) {
+          throw new ConfigurationError(`listener ${listener.name} UDP proxy cluster ${clusterName} requires datagram transport without upstream TLS`);
+        }
+        if (cluster.endpoints.some((endpoint) => endpoint.kind !== 'socket_address')) {
+          throw new ConfigurationError(`listener ${listener.name} UDP proxy cluster ${clusterName} requires socket-address endpoints`);
+        }
       }
       if (cluster.discoveryType === 'AGGREGATE') {
         for (const childName of cluster.aggregateChildren ?? []) inspect(childName);
@@ -12395,6 +15945,59 @@ function tlsConfigurationsInListener(listener: ProxyListener): Array<DownstreamT
   return chains.map((chain) => chain.tls);
 }
 
+function oauth2ConfigsInHttpListener(listener: HttpListener): OAuth2Config[] {
+  const configs: OAuth2Config[] = [];
+  const addPerRoute = (perRoute: OAuth2PerRouteConfig | undefined): void => {
+    if (perRoute?.disabled === false) configs.push(perRoute.config);
+  };
+  const addRoutes = (virtualHosts: readonly VirtualHost[]): void => {
+    for (const virtualHost of virtualHosts) {
+      addPerRoute(virtualHost.oauth2PerRouteConfig);
+      for (const route of virtualHost.routes) {
+        addPerRoute(route.oauth2PerRouteConfig);
+        if (route.action.kind === 'weighted_clusters') {
+          for (const cluster of route.action.clusters) addPerRoute(cluster.oauth2PerRouteConfig);
+        }
+      }
+    }
+  };
+  addPerRoute(listener.oauth2PerRouteConfig);
+  addRoutes(listener.virtualHosts);
+  for (const scope of listener.scopedRoutes?.scopes ?? []) {
+    if (scope.routeConfiguration === undefined) continue;
+    addPerRoute(scope.routeConfiguration.oauth2PerRouteConfig);
+    addRoutes(scope.routeConfiguration.virtualHosts);
+  }
+  const filters = [
+    ...(listener.httpFilters ?? []),
+    ...listener.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? []),
+  ];
+  for (const filter of filters) {
+    if (filter.kind === 'oauth2' && filter.enabled && filter.config !== undefined) configs.push(filter.config);
+  }
+  return configs;
+}
+
+export function oauth2SecretReferences(listeners: readonly ProxyListener[]): SdsSecretReference[] {
+  const references: SdsSecretReference[] = [];
+  for (const listener of listeners) {
+    if (listener.mode === 'udp') continue;
+    const chains = [
+      listener,
+      ...(listener.filterChains ?? []),
+      ...(listener.defaultFilterChain === undefined ? [] : [listener.defaultFilterChain]),
+    ];
+    for (const chain of chains) {
+      if (chain.mode !== 'http') continue;
+      for (const config of oauth2ConfigsInHttpListener(chain)) {
+        references.push(config.hmacSecret);
+        if (config.tokenSecret !== undefined) references.push(config.tokenSecret);
+      }
+    }
+  }
+  return references;
+}
+
 function tlsSecretReferences(
   clusters: readonly Cluster[],
   listeners: readonly ProxyListener[],
@@ -12428,6 +16031,10 @@ function tlsSecretReferences(
         if (filter.kind === 'credential_injector' && filter.enabled) {
           references.push(filter.config.credential.secret);
         }
+      }
+      for (const config of oauth2ConfigsInHttpListener(chain)) {
+        if (config.tokenSecret !== undefined) references.push(config.tokenSecret);
+        references.push(config.hmacSecret);
       }
     }
   }
@@ -12478,6 +16085,22 @@ function validateStaticTlsSecretReferences(
         const secret = staticSecrets.get(reference.name);
         if (secret?.kind === 'generic_secret' && secret.secret === undefined) {
           throw new ConfigurationError(`static SDS secret ${reference.name} must contain generic_secret.secret`);
+        }
+      }
+      for (const config of oauth2ConfigsInHttpListener(chain)) {
+        validate(config.hmacSecret, 'generic_secret');
+        validate(config.tokenSecret, 'generic_secret');
+        for (const reference of [config.hmacSecret, config.tokenSecret]) {
+          if (reference?.source !== 'static') continue;
+          const secret = staticSecrets.get(reference.name);
+          if (secret?.kind !== 'generic_secret') continue;
+          const supportsMultipleValues = reference === config.tokenSecret && config.authType === 'PRIVATE_KEY_JWT';
+          if (!supportsMultipleValues && secret.secret === undefined) {
+            throw new ConfigurationError(`static SDS secret ${reference.name} must contain generic_secret.secret`);
+          }
+          if (supportsMultipleValues && secret.secret === undefined && secret.secrets?.private_key === undefined) {
+            throw new ConfigurationError(`static SDS secret ${reference.name} must contain generic_secret.secret or generic_secret.secrets.private_key`);
+          }
         }
       }
     }
@@ -12896,8 +16519,6 @@ export function normalizeBootstrap(value: unknown): ProxyConfig {
   if (listeners.length === 0 && xdsAds?.ldsInitialFetchTimeoutMs === undefined) {
     throw new ConfigurationError('static_resources.listeners must contain a listener unless bootstrap.dynamic_resources.lds_config is configured');
   }
-  if (clusters.length === 0) throw new ConfigurationError('static_resources.clusters must contain a cluster');
-
   const listenerNames = new Set<string>();
   for (const listener of listeners) {
     if (listenerNames.has(listener.name)) throw new ConfigurationError(`listener name ${listener.name} is duplicated`);
@@ -12908,6 +16529,31 @@ export function normalizeBootstrap(value: unknown): ProxyConfig {
     if (clusterNames.has(cluster.name)) throw new ConfigurationError(`cluster name ${cluster.name} is duplicated`);
     clusterNames.add(cluster.name);
   }
+  validateJwtRemoteJwksClusterReferences(
+    listeners,
+    clusters,
+    xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+  );
+  validateExtAuthzClusterReferences(
+    listeners,
+    clusters,
+    xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+  );
+  validateOAuth2ClusterReferences(
+    listeners,
+    clusters,
+    xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+  );
+  validateHttpRateLimitClusterReferences(
+    listeners,
+    clusters,
+    xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+  );
+  validateHttpTracingClusterReferences(
+    listeners,
+    clusters,
+    xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+  );
   for (const listener of listeners) {
     if (listener.mode === 'tcp') {
       if (!clusterNames.has(listener.cluster) && xdsAds?.cdsInitialFetchTimeoutMs === undefined) {

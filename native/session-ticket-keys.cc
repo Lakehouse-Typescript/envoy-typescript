@@ -8,15 +8,21 @@
 
 #if defined(__linux__)
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6/ip6_tables.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include <array>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace {
@@ -211,9 +217,263 @@ void get_original_destination(const FunctionCallbackInfo<Value>& args) {
   args.GetReturnValue().Set(v8::Null(isolate));
 }
 
+std::string string_value(Isolate* isolate, Local<Value> value) {
+  v8::String::Utf8Value utf8(isolate, value);
+  if (*utf8 == nullptr) return {};
+  return std::string(*utf8, static_cast<size_t>(utf8.length()));
+}
+
+int udp_address_family(Isolate* isolate, Local<Value> value) {
+  if (!value->IsString()) return -1;
+  const std::string family = string_value(isolate, value);
+  if (family == "udp4") return 4;
+  if (family == "udp6") return 6;
+  return -1;
+}
+
+bool enable_transparent_udp_socket(int file_descriptor, int family) {
+#if defined(__linux__)
+  const int enabled = 1;
+  if (family == 4) {
+#ifdef IP_TRANSPARENT
+    return setsockopt(file_descriptor, IPPROTO_IP, IP_TRANSPARENT, &enabled, sizeof(enabled)) == 0;
+#else
+    errno = EOPNOTSUPP;
+    return false;
+#endif
+  }
+  if (family == 6) {
+#ifdef IPV6_TRANSPARENT
+    return setsockopt(file_descriptor, IPPROTO_IPV6, IPV6_TRANSPARENT, &enabled, sizeof(enabled)) == 0;
+#else
+    errno = EOPNOTSUPP;
+    return false;
+#endif
+  }
+#else
+  static_cast<void>(file_descriptor);
+  static_cast<void>(family);
+  errno = EOPNOTSUPP;
+#endif
+  return false;
+}
+
+void supports_transparent_udp_source(const FunctionCallbackInfo<Value>& args) {
+  Isolate* isolate = args.GetIsolate();
+  if (args.Length() != 1) {
+    throw_type_error(isolate, "supportsTransparentUdpSource requires an address family");
+    return;
+  }
+  const int family = udp_address_family(isolate, args[0]);
+  if (family == -1) {
+    throw_type_error(isolate, "the transparent UDP address family must be udp4 or udp6");
+    return;
+  }
+
+#if defined(__linux__)
+  const int socket_family = family == 4 ? AF_INET : AF_INET6;
+  const int file_descriptor = socket(socket_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (file_descriptor < 0) {
+    args.GetReturnValue().Set(Boolean::New(isolate, false));
+    return;
+  }
+  const bool supported = enable_transparent_udp_socket(file_descriptor, family);
+  close(file_descriptor);
+  args.GetReturnValue().Set(Boolean::New(isolate, supported));
+#else
+  args.GetReturnValue().Set(Boolean::New(isolate, false));
+#endif
+}
+
+void create_transparent_udp_socket(const FunctionCallbackInfo<Value>& args) {
+  Isolate* isolate = args.GetIsolate();
+  if (args.Length() != 1) {
+    throw_type_error(isolate, "createTransparentUdpSocket requires an address family");
+    return;
+  }
+  const int family = udp_address_family(isolate, args[0]);
+  if (family == -1) {
+    throw_type_error(isolate, "the transparent UDP address family must be udp4 or udp6");
+    return;
+  }
+
+#if defined(__linux__)
+  const int socket_family = family == 4 ? AF_INET : AF_INET6;
+  const int file_descriptor = socket(socket_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (file_descriptor < 0) {
+    const std::string message = std::string("could not create transparent UDP socket: ") + strerror(errno);
+    isolate->ThrowException(Exception::Error(
+        String::NewFromUtf8(isolate, message.c_str()).ToLocalChecked()));
+    return;
+  }
+  if (!enable_transparent_udp_socket(file_descriptor, family)) {
+    const int socket_error = errno;
+    close(file_descriptor);
+    const std::string message = std::string("could not enable transparent UDP source binding: ")
+        + strerror(socket_error);
+    isolate->ThrowException(Exception::Error(
+        String::NewFromUtf8(isolate, message.c_str()).ToLocalChecked()));
+    return;
+  }
+
+  int bind_result = -1;
+  if (family == 4) {
+    sockaddr_in local_address{};
+    local_address.sin_family = AF_INET;
+    local_address.sin_addr.s_addr = htonl(INADDR_ANY);
+    local_address.sin_port = 0;
+    bind_result = bind(file_descriptor, reinterpret_cast<const sockaddr*>(&local_address), sizeof(local_address));
+  } else {
+    sockaddr_in6 local_address{};
+    local_address.sin6_family = AF_INET6;
+    local_address.sin6_addr = in6addr_any;
+    local_address.sin6_port = 0;
+    bind_result = bind(file_descriptor, reinterpret_cast<const sockaddr*>(&local_address), sizeof(local_address));
+  }
+  if (bind_result != 0) {
+    const int socket_error = errno;
+    close(file_descriptor);
+    const std::string message = std::string("could not bind transparent UDP socket: ") + strerror(socket_error);
+    isolate->ThrowException(Exception::Error(
+        String::NewFromUtf8(isolate, message.c_str()).ToLocalChecked()));
+    return;
+  }
+  args.GetReturnValue().Set(v8::Integer::New(isolate, file_descriptor));
+#else
+  isolate->ThrowException(Exception::Error(
+      String::NewFromUtf8Literal(isolate, "transparent UDP source binding requires Linux support")));
+#endif
+}
+
+#if defined(__linux__)
+bool parse_ipv6_address(const std::string& value, in6_addr& address, uint32_t& scope_id) {
+  const size_t scope_separator = value.find('%');
+  const std::string address_text = value.substr(0, scope_separator);
+  if (inet_pton(AF_INET6, address_text.c_str(), &address) != 1) return false;
+  if (scope_separator == std::string::npos) return true;
+
+  const std::string scope = value.substr(scope_separator + 1);
+  if (scope.empty()) return false;
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long numeric_scope = strtoul(scope.c_str(), &end, 10);
+  if (errno == 0 && end != scope.c_str() && *end == '\0' && numeric_scope <= UINT32_MAX) {
+    scope_id = static_cast<uint32_t>(numeric_scope);
+    return true;
+  }
+  scope_id = if_nametoindex(scope.c_str());
+  return scope_id != 0;
+}
+
+void send_udp_datagram_with_source(const FunctionCallbackInfo<Value>& args) {
+  Isolate* isolate = args.GetIsolate();
+  Local<Context> context = isolate->GetCurrentContext();
+  if (args.Length() != 5 || !args[0]->IsInt32() || !node::Buffer::HasInstance(args[1])
+      || !args[2]->IsString() || !args[3]->IsUint32() || !args[4]->IsString()) {
+    throw_type_error(isolate,
+        "sendUdpDatagramWithSource requires a file descriptor, buffer, destination IP, port, and source IP");
+    return;
+  }
+  const int file_descriptor = args[0]->Int32Value(context).FromMaybe(-1);
+  const uint32_t port = args[3]->Uint32Value(context).FromMaybe(0);
+  if (file_descriptor < 0 || port > 65'535) {
+    isolate->ThrowException(Exception::RangeError(
+        String::NewFromUtf8Literal(isolate, "transparent UDP datagram destination is out of range")));
+    return;
+  }
+  const std::string destination_text = string_value(isolate, args[2]);
+  const std::string source_text = string_value(isolate, args[4]);
+  const auto* payload = reinterpret_cast<const char*>(node::Buffer::Data(args[1]));
+  const size_t payload_length = node::Buffer::Length(args[1]);
+  iovec payload_slice{};
+  payload_slice.iov_base = const_cast<char*>(payload);
+  payload_slice.iov_len = payload_length;
+  msghdr message{};
+  message.msg_iov = &payload_slice;
+  message.msg_iovlen = 1;
+
+  sockaddr_storage destination{};
+  socklen_t destination_length = 0;
+  char control[CMSG_SPACE(sizeof(in6_pktinfo))] = {};
+  message.msg_control = control;
+  message.msg_controllen = sizeof(control);
+  cmsghdr* control_header = CMSG_FIRSTHDR(&message);
+
+  in_addr destination_v4{};
+  in_addr source_v4{};
+  in6_addr destination_v6{};
+  in6_addr source_v6{};
+  uint32_t destination_scope_id = 0;
+  uint32_t source_scope_id = 0;
+  const bool valid_v4 = inet_pton(AF_INET, destination_text.c_str(), &destination_v4) == 1
+      && inet_pton(AF_INET, source_text.c_str(), &source_v4) == 1;
+  const bool valid_v6 = parse_ipv6_address(destination_text, destination_v6, destination_scope_id)
+      && parse_ipv6_address(source_text, source_v6, source_scope_id);
+  if (valid_v4) {
+    auto* address = reinterpret_cast<sockaddr_in*>(&destination);
+    address->sin_family = AF_INET;
+    address->sin_port = htons(static_cast<uint16_t>(port));
+    address->sin_addr = destination_v4;
+    destination_length = sizeof(*address);
+    if (control_header == nullptr) {
+      isolate->ThrowException(Exception::Error(
+          String::NewFromUtf8Literal(isolate, "transparent UDP control buffer is unavailable")));
+      return;
+    }
+    message.msg_controllen = CMSG_SPACE(sizeof(in_pktinfo));
+    control_header->cmsg_level = IPPROTO_IP;
+    control_header->cmsg_type = IP_PKTINFO;
+    control_header->cmsg_len = CMSG_LEN(sizeof(in_pktinfo));
+    in_pktinfo packet_info{};
+    packet_info.ipi_spec_dst = source_v4;
+    std::memcpy(CMSG_DATA(control_header), &packet_info, sizeof(packet_info));
+  } else if (valid_v6) {
+    auto* address = reinterpret_cast<sockaddr_in6*>(&destination);
+    address->sin6_family = AF_INET6;
+    address->sin6_port = htons(static_cast<uint16_t>(port));
+    address->sin6_addr = destination_v6;
+    address->sin6_scope_id = destination_scope_id;
+    destination_length = sizeof(*address);
+    if (control_header == nullptr) {
+      isolate->ThrowException(Exception::Error(
+          String::NewFromUtf8Literal(isolate, "transparent UDP control buffer is unavailable")));
+      return;
+    }
+    control_header->cmsg_level = IPPROTO_IPV6;
+    control_header->cmsg_type = IPV6_PKTINFO;
+    control_header->cmsg_len = CMSG_LEN(sizeof(in6_pktinfo));
+    in6_pktinfo packet_info{};
+    packet_info.ipi6_addr = source_v6;
+    packet_info.ipi6_ifindex = 0;
+    std::memcpy(CMSG_DATA(control_header), &packet_info, sizeof(packet_info));
+  } else {
+    isolate->ThrowException(Exception::TypeError(
+        String::NewFromUtf8Literal(isolate,
+            "transparent UDP source and destination IP addresses must have the same family")));
+    return;
+  }
+  message.msg_name = &destination;
+  message.msg_namelen = destination_length;
+
+  const ssize_t sent = sendmsg(file_descriptor, &message, MSG_DONTWAIT);
+  if (sent < 0) {
+    const std::string error_message = std::string("transparent UDP sendmsg failed: ") + strerror(errno);
+    isolate->ThrowException(Exception::Error(
+        String::NewFromUtf8(isolate, error_message.c_str()).ToLocalChecked()));
+    return;
+  }
+  args.GetReturnValue().Set(v8::Integer::New(isolate, static_cast<int>(sent)));
+}
+#endif
+
 void initialize(Local<Object> exports, Local<Value>, Local<Context>, void*) {
   NODE_SET_METHOD(exports, "attach", attach_ticket_keys);
   NODE_SET_METHOD(exports, "getOriginalDestination", get_original_destination);
+  NODE_SET_METHOD(exports, "supportsTransparentUdpSource", supports_transparent_udp_source);
+  NODE_SET_METHOD(exports, "createTransparentUdpSocket", create_transparent_udp_socket);
+#if defined(__linux__)
+  NODE_SET_METHOD(exports, "sendUdpDatagramWithSource", send_udp_datagram_with_source);
+#endif
 }
 
 }

@@ -102,7 +102,102 @@ matcher:
 
 Runtime network inputs include source and destination IP and port, direct source IP, source type, and transport protocol. UDP matcher actions use the `envoy.extensions.filters.udp.udp_proxy.v3.Route` type URL.
 
+## HTTP capsule filters and tunneling
+
+The static `envoy.filters.udp.session.http_capsule` filter encodes downstream UDP datagrams as HTTP Datagram capsules and decodes upstream capsules back into UDP datagrams. Session filters run in their configured order for each UDP session.
+
+Configure `tunneling_config` to send UDP sessions through an HTTP/2 proxy using the CONNECT-UDP protocol. The selected upstream cluster uses HTTP/2, and each UDP session receives its own extended CONNECT stream on the shared upstream HTTP/2 connection.
+
+```yaml
+session_filters:
+  - name: envoy.filters.udp.session.http_capsule
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig
+tunneling_config:
+  proxy_host: masque.example.test
+  proxy_port: 8443
+  target_host: dns.example.test
+  default_target_port: 53
+  retry_options:
+    max_connect_attempts: 3
+    backoff_options:
+      base_interval: 0.1s
+      max_interval: 1s
+  buffer_options:
+    max_buffered_datagrams: 512
+    max_buffered_bytes: 65536
+  headers_to_add:
+    - header:
+        key: x-downstream-address
+        value: '%DOWNSTREAM_REMOTE_ADDRESS%'
+access_log_options:
+  flush_access_log_on_tunnel_connected: true
+```
+
+Enable HTTP/2 on the selected cluster with the common HTTP protocol extension.
+
+```yaml
+typed_extension_protocol_options:
+  envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+    "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+    explicit_http_config:
+      http2_protocol_options:
+        allow_connect: true
+```
+
+Tunnel request headers support the built-in formatter operators. `proxy_host` sets the proxy authority, while `target_host` and `default_target_port` form the CONNECT-UDP target path. `buffer_options` enables bounded buffering during connection setup and HTTP/2 backpressure. Its defaults are 1024 datagrams and 16 KiB when the block is present. `use_post: true` selects POST tunneling and defaults `post_path` to `/`.
+
+Set `propagate_response_headers` or `propagate_response_trailers` to expose the upstream response maps to the session filter chain. The filter-state keys are `envoy.udp_proxy.propagate_response_headers` and `envoy.udp_proxy.propagate_response_trailers`.
+
+The HTTP capsule filter can also be used with a UDP datagram upstream when capsule framing is useful for that service.
+
 Session identity uses the remote address family, IP address, and port within a listener socket. For a wildcard listener, the listener socket is the local-address scope used for session identity.
+
+## Original source address
+
+Set `use_original_src_ip: true` to preserve the downstream source IP on
+upstream datagrams.
+
+```yaml
+use_original_src_ip: true
+```
+
+This setting uses Linux transparent UDP sockets and requires `CAP_NET_ADMIN` for
+the proxy process. The upstream source port is ephemeral, and each datagram uses
+the downstream peer IP as its source address. Configure return-path routing so
+upstream replies to the preserved address reach the proxy.
+
+## File access logging
+
+The UDP proxy writes one final access log for each session when its idle timeout
+expires or the listener closes. Configure one or more file access logs with text
+or JSON formats. Common values include the session start time and duration, the
+downstream remote and local addresses, the number of bytes received from the
+client, the number of bytes sent to the client, the selected cluster, and the
+selected upstream host.
+
+```yaml
+access_log:
+  - name: envoy.access_loggers.file
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+      path: /var/log/envoy/udp-sessions.log
+      log_format:
+        text_format_source:
+          inline_string: '%START_TIME% %DOWNSTREAM_REMOTE_ADDRESS% %UPSTREAM_CLUSTER% %UPSTREAM_HOST% received=%BYTES_RECEIVED% sent=%BYTES_SENT% duration_ms=%DURATION%\n'
+```
+
+Set `access_log_options.access_log_flush_interval` to add periodic records for
+long-lived sessions. Each record reports byte totals accumulated since the
+session began, and the session receives a final record when it closes.
+
+```yaml
+access_log_options:
+  access_log_flush_interval: 10s
+```
+
+Text and JSON formats use the configured access-log formatter values. JSON
+format values are rendered as strings.
 
 ## Circuit breakers and statistics
 

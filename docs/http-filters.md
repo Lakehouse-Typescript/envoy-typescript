@@ -17,6 +17,7 @@ On this page
 - [Request body buffering](#request-body-buffering)
 - [Body Size Limit](#body-size-limit)
 - [HTTP fault injection](#http-fault-injection)
+- [Global rate limits](#global-rate-limits)
 - [Local rate limits](#local-rate-limits)
 - [gRPC HTTP/1 Bridge](#grpc-http1-bridge)
 - [gRPC-Web](#grpc-web)
@@ -31,6 +32,11 @@ On this page
 - [HTTP RBAC](#http-rbac)
 - [Health checks](#health-checks)
 - [Header mutation](#header-mutation)
+- [External authorization](#external-authorization)
+- [API Key Auth](#api-key-auth)
+- [Basic Auth](#basic-auth)
+- [JWT AuthN](#jwt-authn)
+- [OAuth2](#oauth2)
 - [Query parameters](#query-parameters)
 - [Trailers](#trailers)
 - [Formatter operators](#formatter-operators)
@@ -42,10 +48,11 @@ requests. Response filters run in reverse order, following Envoy's encoder
 lifecycle. The router is the final filter in the chain.
 
 The current filter set includes the gRPC HTTP/1 Bridge, gRPC-Web, gRPC Stats,
-Header-to-Metadata, JSON-to-Metadata, Set-Metadata, Set-Filter-State, IP Tagging, credential injection, CSRF
+Header-to-Metadata, JSON-to-Metadata, Set-Metadata, Set-Filter-State, IP Tagging,
+external authorization, API Key Auth, Basic Auth, credential injection, CSRF
 protection, CDN Loop, health checks, CORS, request and response compression and
 decompression, request buffering and size limits, HTTP fault injection, local
-rate limits, and header mutation. See
+and global rate limits, OAuth2, and header mutation. See
 [CORS configuration](cors.md) for scoped policies, origin checks, and preflight
 responses.
 
@@ -94,6 +101,409 @@ Add the injector to the HCM `http_filters` list before the router.
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 ```
+
+## External authorization
+
+The external authorization filter calls an authorization service before the
+request reaches the router. Services can use HTTP or Envoy gRPC through a
+configured upstream cluster.
+
+```yaml
+- name: envoy.filters.http.ext_authz
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    http_service:
+      server_uri:
+        uri: http://authz.example.test/check
+        cluster: authz
+        timeout: 500ms
+      path_prefix: /authorize
+      authorization_request:
+        headers_to_add:
+          - key: x-auth-source
+            value: gateway
+      authorization_response:
+        allowed_upstream_headers:
+          patterns: [{ exact: x-authenticated-user }]
+        allowed_client_headers:
+          patterns: [{ exact: www-authenticate }]
+    allowed_headers:
+      patterns: [{ exact: x-tenant }]
+    disallowed_headers:
+      patterns: [{ exact: x-private-token }]
+    with_request_body:
+      max_request_bytes: 8192
+      allow_partial_message: true
+    status_on_error:
+      code: 503
+    failure_mode_allow: false
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+```
+
+An HTTP service response with status `200` allows the request. Configured
+upstream response headers are applied before routing, while selected client
+headers can be returned on a denied response. The HTTP service receives the
+original request method and path, its authority, selected headers, and the
+buffered body when `with_request_body` is configured. Partial-body checks
+include `x-envoy-auth-partial-body` with a `true` or `false` value.
+An allow response can include `x-envoy-auth-headers-to-remove` to remove named
+request headers before the request is forwarded upstream.
+
+Set `clear_route_cache: true` to select a route again after successful
+authorization response mutations. With an empty `clear_route_cache_headers`
+list, any request-header set, append, or removal carried in the authorization
+response refreshes route selection. Populate the list to refresh only when one
+of its headers changes, and list every request header used in route matching.
+Query parameter updates and removals also refresh route selection when
+route-cache clearing is enabled.
+
+Set `failure_mode_allow` to allow a request to continue through an authorization
+service error. `failure_mode_allow_header_add` adds
+`x-envoy-auth-failure-mode-allowed: true` when this path is used. `status_on_error`
+sets the local response status when a check fails closed.
+
+For gRPC authorization, configure `grpc_service.envoy_grpc.cluster_name` to an
+HTTP/2 cluster. The filter sends an Envoy `Authorization.Check` request and
+applies request-header mutations, response headers, header removals, dynamic
+metadata, query-parameter updates and removals, and allowed or denied response
+bodies from the CheckResponse. Set `with_request_body.pack_as_bytes` to send raw
+body bytes instead of a UTF-8 string.
+
+`metadata_context_namespaces` forwards selected dynamic-metadata namespaces to
+gRPC checks. `route_metadata_context_namespaces` forwards matching metadata from
+the selected route. `ExtAuthzPerRoute.check_settings.context_extensions` adds
+string context values to a check. Context keys from route, virtual-host,
+route-configuration, listener, and weighted-cluster scopes merge with more
+specific values taking precedence. Per-route settings can also choose request
+body buffering behavior or disable the check for a route.
+
+The filter records `ok`, `denied`, `error`, `failure_mode_allowed`, and `latency`
+statistics under `http.<stat_prefix>.ext_authz` and an optional
+`stat_prefix` suffix.
+
+## API Key Auth
+
+API Key Auth authenticates a configured key from an HTTP header, query parameter,
+or cookie and associates it with a client identity. Envoy v1.40.2 marks this API
+as work-in-progress. The implementation supports credential and key-source
+configuration, route-scoped overrides, client allowlists, and forwarding the
+authenticated client identity upstream.
+
+```yaml
+- name: envoy.filters.http.api_key_auth
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth
+    credentials:
+      - key: example-api-key
+        client: mobile-app
+    key_sources:
+      - header: x-api-key
+      - query: api_key
+      - cookie: api_key
+    forwarding:
+      header: x-authenticated-client
+      hide_credentials: true
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+```
+
+Within a key source, Envoy checks the header before the query parameter and the
+query parameter before the cookie. Repeated key-source entries are checked in
+their configured order. A header value beginning with `Bearer ` has that prefix
+removed before credential lookup. Query parameters and cookie values are read
+from their first matching value.
+
+`forwarding.header` adds the matched credential's client identity to the request
+before forwarding. `hide_credentials: true` removes every configured header,
+query parameter, and cookie key source from the request. Query removal safely
+handles requests without a path, including pathless CONNECT requests.
+
+`ApiKeyAuthPerRoute` can replace nonempty credentials and key-source lists,
+restrict authenticated clients with `allowed_clients`, and override forwarding
+settings at weighted-cluster, route, virtual-host, and route-configuration
+scopes. An Envoy `FilterConfig.disabled` wrapper disables API Key Auth for its
+route scope. Empty route credential or source lists inherit the filter-level
+lists, while a present forwarding message replaces filter-level forwarding.
+
+Missing key sources, missing credentials, missing keys, and unknown keys return
+401. A client outside a nonempty route allowlist returns 403. The filter records
+`allowed`, `unauthorized`, and `forbidden` counters under
+`http.<stat_prefix>.api_key_auth`. Configuration dumps redact credential keys
+while preserving client identities.
+
+## Basic Auth
+
+The Basic Auth filter validates HTTP Basic credentials against an htpasswd data
+source using Envoy's `{SHA}` format. User files can be supplied inline, from a
+file, or from a process environment variable.
+
+```yaml
+- name: envoy.filters.http.basic_auth
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth
+    users:
+      inline_string: |-
+        alice:{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=
+    forward_username_header: x-authenticated-user
+    emit_dynamic_metadata: true
+    realm: gateway
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+```
+
+The filter reads `Authorization` by default. Set `authentication_header` to use
+another header. A valid credential can add the authenticated username to
+`forward_username_header` and publish `username` dynamic metadata under the
+configured filter name. Later filters and dynamic metadata route matchers can
+use that value.
+
+`allow_missing: true` lets requests without Basic credentials continue through
+the filter chain. Basic credentials remain fully validated when present. This
+supports combining Basic Auth with other authentication filters and a later
+policy filter.
+
+Set `realm` for a stable `WWW-Authenticate` challenge. A per-route realm takes
+precedence over the filter realm. When both are empty, the challenge uses the
+original request URI, truncated to 256 characters. Quotation marks and
+backslashes in configured realms are escaped for the challenge value.
+
+`BasicAuthPerRoute` can replace the users and realm at weighted-cluster, route,
+virtual-host, and route-configuration scopes. Envoy's `FilterConfig.disabled`
+wrapper disables the filter at its route scope. The filter records successful
+and denied authentication under `http.<stat_prefix>.basic_auth.allowed` and
+`http.<stat_prefix>.basic_auth.denied`.
+
+## JWT AuthN
+
+The JWT AuthN filter verifies signed tokens against provider JWKS data sources.
+JWKS can be supplied inline, from a file, or through an environment variable.
+The filter supports RSA, RSA-PSS, ECDSA, EdDSA, and HMAC signatures, configured
+issuer and audience checks, expiration and not-before checks, and per-provider
+token extraction from headers, query parameters, and cookies. Providers can also
+load JWKS through a configured HTTP cluster.
+
+```yaml
+- name: envoy.filters.http.jwt_authn
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+    providers:
+      api:
+        issuer: https://issuer.example.test
+        audiences: [api.example.test]
+        local_jwks:
+          inline_string: '{"keys":[{"kty":"RSA","kid":"api-key","use":"sig","alg":"RS256","n":"...","e":"AQAB"}]}'
+        from_headers:
+          - name: authorization
+            value_prefix: "Bearer "
+        forward_payload_header: x-jwt-payload
+        payload_in_metadata: verified_claims
+        require_expiration: true
+      remote_api:
+        issuer: https://remote-issuer.example.test
+        remote_jwks:
+          http_uri:
+            uri: https://keys.example.test/.well-known/jwks.json
+            cluster: jwks_cluster
+            timeout: 2s
+          cache_duration: 300s
+          async_fetch:
+            fast_listener: true
+    rules:
+      - match:
+          prefix: /api
+        requires:
+          provider_name: api
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+```
+
+When no extraction locations are configured, the filter checks the Bearer
+`Authorization` header and the `access_token` query parameter. A successful
+verification publishes the configured payload under
+`envoy.filters.http.jwt_authn` dynamic metadata, adds the base64url payload to
+`forward_payload_header` when configured, and forwards or removes the source
+token according to `forward`. `pad_forward_payload_header` adds base64 padding
+to the forwarded payload value.
+
+`claim_to_headers` copies verified payload claims into request headers. Scalar
+claims are written as text, while arrays and objects are serialized to JSON and
+base64-encoded. `claim_name` uses dot-separated object keys. `claim_path` selects
+literal key names, including names that contain dots. These headers are available
+to later filters and route matching.
+
+`header_in_metadata` publishes the verified JWT header under the configured key
+in `envoy.filters.http.jwt_authn` dynamic metadata. Route matching and later
+filters can inspect values such as `alg` and `kid`.
+
+`subjects` applies an Envoy string matcher to the JWT `sub` claim. Exact,
+prefix, suffix, contains, and safe-regex matchers are available, with
+case-insensitive matching supported for the non-regex forms.
+
+`normalize_payload_in_metadata.space_delimited_claims` converts selected string
+claims such as `scope: "email profile"` into string lists in the published
+payload metadata. This makes those values available to dynamic-metadata route
+matchers that inspect lists.
+
+`provider_name` requirements can be combined with `provider_and_audiences`,
+`requires_any`, and `requires_all`. An empty requirement allows a matched rule
+to continue without JWT verification. `allow_missing` accepts requests with no
+token and verifies tokens when present. `allow_missing_or_failed` publishes
+verified payloads while allowing missing or invalid tokens. `bypass_cors_preflight`
+lets CORS preflight requests continue through the filter chain. The default
+clock skew is 60 seconds. `max_lifetime` limits how long a valid token can
+remain active.
+
+`jwt_cache_config` enables a per-provider LRU cache for successfully verified
+tokens. `jwt_cache_size` defaults to 100 entries. `jwt_max_token_size` defaults
+to 4096 bytes, with tokens at the configured limit eligible for caching. Cached
+tokens continue to receive current time and audience checks on each request.
+
+`remote_jwks.http_uri` routes JWKS retrieval through its named cluster, including
+the cluster's endpoint selection and upstream TLS settings. The HTTP URI includes
+the scheme, authority, and JWKS path, and `timeout` bounds a retrieval.
+`cache_duration` defaults to ten minutes. On-demand mode fetches the first JWKS
+when a matching request arrives and reuses it through the configured cache
+duration. `async_fetch` enables startup fetching and background refresh. Its
+default `fast_listener: false` activates the listener after the initial fetch
+result, while `fast_listener: true` allows listener activation during the fetch.
+`retry_policy` applies to on-demand and background retrievals, and
+`failed_refetch_duration` sets the retry interval after a background fetch error.
+
+Configure the referenced cluster alongside the listener resources.
+
+```yaml
+name: jwks_cluster
+type: STRICT_DNS
+connect_timeout: 1s
+lb_policy: ROUND_ROBIN
+load_assignment:
+  cluster_name: jwks_cluster
+  endpoints:
+    - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: keys.example.test
+                port_value: 443
+transport_socket:
+  name: envoy.transport_sockets.tls
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+```
+
+`JwtAuthentication.requirement_map` names reusable requirements for route
+overrides. `PerRouteConfig` can select a named requirement or disable the filter
+at route-configuration, virtual-host, route, or weighted-cluster scope. A
+failure returns HTTP 401, or HTTP 403 for a disallowed audience. Set
+`strip_failure_response` to return the status without response details. The
+filter records successful and denied requests under
+`http.<stat_prefix>.jwt_authn.ok` and `http.<stat_prefix>.jwt_authn.denied`.
+
+## OAuth2
+
+The OAuth2 filter runs an authorization-code flow with PKCE. It redirects an
+unauthenticated request to the authorization endpoint, validates the callback
+state, and exchanges the authorization code through a configured token-endpoint
+cluster.
+
+```yaml
+secrets:
+- name: oauth-client-secret
+  generic_secret:
+    secret:
+      inline_string: client-secret
+- name: oauth-cookie-hmac
+  generic_secret:
+    secret:
+      inline_string: cookie-signing-secret
+```
+
+Add the filter before the router. The token endpoint cluster must be declared in
+the listener resources and can use the cluster's upstream TLS settings.
+
+```yaml
+- name: envoy.filters.http.oauth2
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2
+    config:
+      token_endpoint:
+        uri: https://identity.example.test/oauth/token
+        cluster: identity
+        timeout: 2s
+      authorization_endpoint: https://identity.example.test/oauth/authorize
+      credentials:
+        client_id: edge-client
+        token_secret:
+          name: oauth-client-secret
+        hmac_secret:
+          name: oauth-cookie-hmac
+        cookie_domain: api.example.test
+      redirect_uri: https://api.example.test/oauth/callback
+      redirect_path_matcher:
+        path:
+          prefix: /oauth/callback
+      signout_path:
+        path:
+          exact: /logout
+      forward_bearer_token: true
+      forward_id_token:
+        header: x-id-token
+      auth_scopes: [openid, profile]
+      use_refresh_token: { value: true }
+      allowed_redirect_domains: [api.example.test]
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+```
+
+The filter adds CSRF state and an S256 PKCE challenge to the authorization
+redirect. On a valid callback it exchanges the code with the configured client
+authentication method, stores signed token cookies, and redirects to the saved
+request URL. Client authentication supports URL-encoded body credentials, HTTP
+Basic authentication, TLS client authentication, and `PRIVATE_KEY_JWT` signing.
+The token and HMAC secrets can use generic SDS data sources.
+
+`forward_bearer_token` writes the access token to the request's `Authorization`
+header. `forward_id_token.header` can forward the ID token to a named header.
+`preserve_authorization_header` keeps the incoming authorization value when the
+filter does not forward an access token. These settings provide explicit
+ownership of the request authorization header.
+
+Token cookies use Secure and HttpOnly attributes, with configurable path,
+SameSite, and partitioned-cookie settings. The default runtime behavior writes
+AES-CBC-compatible cookies and accepts CBC and GCM cookies for a rolling
+migration. Set `envoy.reloadable_features.oauth2_use_gcm_encryption` to `true`
+after all instances can read GCM cookies. Then set
+`envoy.reloadable_features.oauth2_legacy_cbc_decrypt_compat` to `false` after
+legacy cookies have drained. GCM cookies use authenticated encryption. Token
+cookie chunking can set maximum cookie size and chunk count, and signout clears
+the single-cookie, count, and chunk names received by the filter.
+
+The token endpoint can use `retry_policy` for response conditions, transport
+failures, per-try timeouts, backoff, and retriable request-header matching.
+Refresh-token grants update the token cookies on the upstream response. Set
+`end_session_endpoint` to build an OpenID Connect logout redirect. A
+`post_logout_redirect_uri` can be a URI template or explicitly disabled.
+
+`pass_through_matcher` lets selected requests continue through the filter.
+`allow_failed_matcher` forwards selected requests after authentication failure
+with `x-envoy-oauth-status: failed` and
+`x-envoy-oauth-failure-reason: unauthorized`. `deny_redirect_matcher` returns
+HTTP 401 for selected unauthenticated requests. `allowed_redirect_domains`
+restricts the host used for saved request and redirect URIs, while an empty list
+allows all hosts.
+
+`OAuth2PerRoute` replaces the complete filter configuration at
+route-configuration, virtual-host, route, or weighted-cluster scope. Envoy's
+`FilterConfig.disabled` wrapper disables the filter at the corresponding scope.
+The filter records authorization, callback, refresh, signout, pass-through, and
+cookie outcomes under `http.<stat_prefix>.oauth2` and an optional `stat_prefix`
+suffix. Configuration dumps redact OAuth2 SDS secret values.
 
 ## CSRF protection
 
@@ -267,12 +677,19 @@ before HTTP filters run. The connection manager fills `user-agent` from
 `x-envoy-downstream-service-cluster` to that cluster. When
 `bootstrap.node.id` has a value, the connection manager sets
 `x-envoy-downstream-service-node` to the node ID. The setting defaults to
-`false`. With `use_remote_address: true`, matching peers in
-Peers matching `internal_address_config.cidr_ranges` and Unix-socket peers
-selected by `internal_address_config.unix_sockets` are marked with
-`x-envoy-internal` and retain their incoming service-node value. Edge requests
-have incoming service-cluster and service-node values cleared before the
-configured identity is applied.
+`false`. With `use_remote_address: true`, a peer matching
+`internal_address_config.cidr_ranges` or an accepted Unix-socket peer selected
+by `internal_address_config.unix_sockets` is marked with `x-envoy-internal` and
+retains its incoming service-node value.
+
+An explicitly configured empty `internal_address_config.cidr_ranges` uses
+Envoy's built-in internal address set, which covers RFC1918 IPv4 ranges,
+`fd00::/8`, `127.0.0.1`, and `::1`. Configured CIDRs define the IP set when one
+or more ranges are provided. With `use_remote_address: false`, a valid single
+address in `x-forwarded-for` is checked when `xff_num_trusted_hops` is zero.
+Set `internal_address_config` to enable internal-address classification. Edge
+requests have incoming service-cluster and service-node values cleared before
+the configured identity is applied.
 
 ```yaml
 node:
@@ -1118,6 +1535,87 @@ route_config:
           - request_headers: { header_name: x-user-id, descriptor_key: user_id }
 ```
 
+## Global rate limits
+
+The global HTTP rate-limit filter calls an Envoy v3 `RateLimitService` over an
+HTTP/2 cluster before continuing a request. Configure the cluster with HTTP/2
+and point `rate_limit_service.grpc_service.envoy_grpc.cluster_name` to it. The
+request carries the selected domain and ordered descriptor entries. A route can
+generate descriptors from headers, query parameters, metadata, addresses, or
+the built-in HTTP matching inputs.
+
+Route and virtual-host `rate_limits` policies are selected by the filter's
+`stage`. A route policy takes precedence over the virtual-host policy by
+default. Set `vh_rate_limits: INCLUDE` to send both policy sets or `IGNORE` to
+use route policies alone. The filter-level `rate_limits` field supplies a
+shared policy set. A typed per-route `RateLimitPerRoute.rate_limits` list takes
+precedence and can set a per-route domain.
+
+The filter uses `filter_enabled` to sample service checks and `filter_enforced`
+to sample over-limit enforcement. Both default to 100 percent. Set
+`request_type` to `internal`, `external`, or `both` to choose which requests are
+checked. The service call timeout defaults to 20 ms, and a value of zero
+disables the timeout. Service errors follow `failure_mode_deny`, which defaults
+to allowing the request. Configure `status_on_error` to choose the local status
+for denied service errors. A service over-limit decision defaults to HTTP 429.
+For gRPC requests, `rate_limited_as_resource_exhausted: true` returns HTTP 200
+with `grpc-status: 8`.
+By default, every over-limit decision adds `x-envoy-ratelimited: true`, including
+shadow-mode decisions that continue upstream. Set
+`disable_x_envoy_ratelimited_header: true` to disable that header.
+
+Descriptor policies can set a static `limit` override or read it from dynamic
+metadata. A typed per-route policy can also set a fixed or formatted
+`hits_addend`, including a negative addend that refunds usage. Setting the
+filter state value `envoy.ratelimit.hits_addend` supplies the request-wide
+addend. Set `x_ratelimit_option` on a policy to inherit the filter setting,
+disable the draft-03 headers, or enable them for that descriptor.
+Filter-level and typed per-route policies support fixed and formatted hit
+addends. Generic route and virtual-host policies produce one-token descriptors.
+
+The filter can emit response headers from the rate-limit service and dynamic
+metadata in `envoy.filters.http.ratelimit`, which is the default metadata
+namespace. `enable_x_ratelimit_headers: DRAFT_VERSION_03` emits
+`x-ratelimit-limit`, `x-ratelimit-remaining`, and `x-ratelimit-reset` from the
+service response. `enable_retry_after_header: true` adds a delay-seconds
+`retry-after` header on enforced HTTP 429 replies when the service provides an
+over-limit reset time. Filter-level `response_headers_to_add` are applied to
+enforced rate-limit replies. The counters use the form
+`http.<listener_stat_prefix>.ratelimit.<optional_stat_prefix>.*`.
+
+Set `apply_on_stream_done: true` on a typed per-route policy to send a
+fire-and-forget service check after the response finishes. This supports
+response-derived descriptors and formatted addends such as `%RESP(x-usage)%`.
+The resulting decision is used for later requests.
+
+```yaml
+http_filters:
+- name: envoy.filters.http.ratelimit
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit
+    domain: api
+    rate_limit_service:
+      grpc_service:
+        envoy_grpc:
+          cluster_name: ratelimit
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+route_config:
+  virtual_hosts:
+  - name: api
+    domains: [api.example.test]
+    routes:
+    - match: { prefix: /api }
+      route:
+        cluster: backend
+        rate_limits:
+        - actions:
+          - request_headers:
+              header_name: x-tenant
+              descriptor_key: tenant
+```
+
 ## Health checks
 
 The HTTP health-check filter matches requests with Envoy header matchers before
@@ -1329,7 +1827,28 @@ address, and a positive hop count selects that numbered address from the right
 side of XFF. With `use_remote_address` disabled, zero trusted hops selects the
 last XFF address, and a positive hop count selects the next address beyond the
 configured trusted hops. An XFF list without enough addresses uses the direct
-socket address.
+socket address. `original_ip_detection_extensions` can select the built-in XFF
+detector with trusted CIDRs or hop counts, and the custom-header detector. The
+extensions run in order until one finds an address. XFF trusted CIDRs are
+checked from right to left, and only the configured proxy ranges are skipped.
+The custom-header detector can allow its selected address to participate in
+internal-address checks and can return a configured status when the header is
+missing or invalid. The extension list works with `use_remote_address: false`
+and `xff_num_trusted_hops: 0`. The XFF detector skips XFF appending by default.
+
+An explicitly configured empty `internal_address_config.cidr_ranges` uses
+Envoy's built-in internal address set, which covers RFC1918 IPv4 ranges,
+`fd00::/8`, `127.0.0.1`, and `::1`. Configured CIDRs define the IP set when one
+or more ranges are provided. With `use_remote_address: false`, a valid single
+address selected by the original IP detector is checked for internal status
+when the detector marks it trusted. With `use_remote_address` enabled, the selected IP address is
+written to `x-envoy-external-address` for external requests, and internal
+requests retain the incoming value. With `use_remote_address` disabled, the
+connection manager forwards the incoming value unchanged. When
+`append_x_forwarded_port` is enabled, the listener port fills a missing
+`x-forwarded-port`. With `use_remote_address` enabled and zero trusted hops, it
+also replaces an incoming value, while a positive trusted-hop count preserves
+the incoming value.
 The direct downstream connection operators expose socket addresses and ports
 through `%DOWNSTREAM_DIRECT_REMOTE_ADDRESS%`,
 `%DOWNSTREAM_DIRECT_LOCAL_ADDRESS%`, `%DOWNSTREAM_DIRECT_REMOTE_PORT%`, and

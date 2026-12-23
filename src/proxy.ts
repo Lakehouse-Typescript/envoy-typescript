@@ -1,7 +1,7 @@
 import { constants as cryptoConstants, createHash, getFips, randomBytes, randomInt, randomUUID, X509Certificate } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns';
 import type { EventEmitter } from 'node:events';
-import { chmod, readFile } from 'node:fs/promises';
+import { appendFile, chmod, readFile } from 'node:fs/promises';
 import { Agent, createServer as createHttpServer, request as httpRequest, ServerResponse, STATUS_CODES, type ClientRequest, type ClientRequestArgs, type IncomingHttpHeaders, type IncomingMessage, type Server as HttpServer } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { connect as connectHttp2, createServer as createHttp2Server, createSecureServer as createHttp2SecureServer, constants as http2Constants, type ClientHttp2Session, type ClientHttp2Stream, type Http2ServerRequest, type Http2ServerResponse, type ServerHttp2Session, type ServerHttp2Stream } from 'node:http2';
@@ -15,14 +15,59 @@ import { Socket as DgramSocket, createSocket as createUdpSocket, type RemoteInfo
 import { networkInterfaces } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { selectRandomSubsetEndpointIndices } from './random-subsetting.js';
+import {
+  UDP_PROXY_PROPAGATE_RESPONSE_HEADERS_FILTER_STATE_KEY,
+  UDP_PROXY_PROPAGATE_RESPONSE_TRAILERS_FILTER_STATE_KEY,
+  UdpSessionFilterChain,
+} from './udp-session-filter-chain.js';
+import { udpTunnelRetryDelayMs } from './udp-tunnel-retry.js';
 import { countCdnLoopOccurrences } from './cdn-loop.js';
+import { authenticateApiKey } from './api-key-auth.js';
+import type { ApiKeyAuthPerRouteConfig } from './config.js';
 
 const processLoadBalancingClientIdentity = randomUUID();
-import { bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost, validateClusterReferences, validateEndpointHealthCheckCompatibility, validateUdpProxyClusters, type ActiveHealthCheck, type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy, type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig, type CorsPolicy, type DownstreamTlsConfig, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig, type FilterMetadata, type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher, type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate, type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig, type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer, type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig, type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig, type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener, type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy, type HttpRoute, type HttpUpgradeConfig, type JsonToMetadataPerRouteConfig, type ListenerFilterChainMatch, type ListenerFilterSettings, type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress, type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain, type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation, type RequestMirrorHeaderMutation, type RequestMirrorPolicy, type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference, type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy, type TlsDataSource, type TlsTrustChainVerification, type UdpListener, type UdpMatcher, type UdpMatcherContext, type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type UpstreamTlsConfig, type VirtualHost, type WeightedCluster, type XdsResourceLocator } from './config.js';
+import { bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, oauth2SecretReferences, parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost, validateClusterReferences, validateEndpointHealthCheckCompatibility, validateExtAuthzClusterReferences, validateHttpRateLimitClusterReferences, validateHttpTracingClusterReferences, validateJwtRemoteJwksClusterReferences, validateOAuth2ClusterReferences, validateUdpProxyClusters, type ActiveHealthCheck, type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy, type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig, type CorsPolicy, type DownstreamTlsConfig, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig, type ExtAuthzConfig, type ExtAuthzPerRouteConfig, type FilterMetadata, type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher, type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate, type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig, type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer, type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig, type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig, type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener, type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction, type HttpRateLimitConfig, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy, type HttpRoute, type HttpRouteTracingConfig, type HttpTracingConfig, type HttpTracingCustomTag, type HttpUpgradeConfig, type JsonToMetadataPerRouteConfig, type JwtProviderConfig, type ListenerFilterChainMatch, type ListenerFilterSettings, type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress, type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain, type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation, type RateLimitPerRouteConfig, type RequestMirrorHeaderMutation, type RequestMirrorPolicy, type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference, type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy, type TlsDataSource, type TlsTrustChainVerification, type UdpListener, type UdpMatcher, type UdpMatcherContext, type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type UpstreamTlsConfig, type VirtualHost, type WeightedCluster, type XdsResourceLocator } from './config.js';
+import type { HttpAccessLog, HttpRateLimitLimitOverride, ProxyProtocolPassThroughTlvs, ProxyProtocolTlv, ProxyProtocolTlvConfig, UpstreamProxyProtocolConfig } from './config.js';
 import { applyHeaderToMetadataRules } from './header-to-metadata.js';
 import { applyJsonToMetadataRules, jsonToMetadataContentTypeAllowed } from './json-to-metadata.js';
+import { basicAuthFailureMessage, checkBasicAuthCredentials, escapeBasicAuthRealm, loadBasicAuthUsers } from './basic-auth.js';
+import type { BasicAuthConfig, BasicAuthPerRouteConfig, OAuth2Config, OAuth2PerRouteConfig } from './config.js';
+import { extractJwtTokens, JwtTokenCache, loadJwtJwks, parseJwtJwks, verifyJwtToken, type JwtVerificationResult, type ParsedJwks } from './jwt-authn.js';
+import type { JwtAuthnConfig, JwtAuthnPerRouteConfig, JwtRequirement } from './config.js';
 import { injectGenericCredential } from './credential-injector.js';
 import { applyIpTagging } from './ip-tagging.js';
+import { decodeExtAuthzCheckResponse, encodeExtAuthzCheckRequest, type ExtAuthzCheckResponse, type ExtAuthzResponseHeader } from './ext-authz.js';
+import { decodeRateLimitGrpcResponse, encodeRateLimitRequest, type RateLimitRequestDescriptor, type RateLimitServiceResponse } from './rate-limit.js';
+import {
+  buildOAuth2DeleteCookie,
+  buildOAuth2SetCookie,
+  buildOAuth2TokenRequest,
+  decodeOAuth2State,
+  decryptOAuth2Token,
+  encodeOAuth2State,
+  encryptOAuth2Token,
+  generateOAuth2CsrfToken,
+  jwtExpirationSeconds,
+  matchOAuth2CookieHmac,
+  oauth2AuthTypeRequiresSecret,
+  oauth2CookieConfig,
+  oauth2CookieHmac,
+  oauth2CsrfCookieMatches,
+  oauth2HostAllowed,
+  parseOAuth2Cookies,
+  parseOAuth2TokenResponse,
+  readOAuth2TokenCookie,
+  removeOAuth2TokenCookie,
+  serializeOAuth2Cookies,
+  validateOAuth2CsrfToken,
+  validateOAuth2CookieHmac,
+  writeOAuth2TokenCookies,
+  type OAuth2ClientCredentials,
+  type OAuth2Cookies,
+  type OAuth2State,
+  type OAuth2TokenGrant,
+  type OAuth2TokenResponse,
+} from './oauth2.js';
 import { applySetMetadata, applySetTypedMetadata } from './set-metadata.js';
 import type { HttpFaultFraction } from './config.js';
 import { applyHttpRbac, resolveHttpRbacMatcherInputValue, type HttpRbacRequestContext } from './rbac.js';
@@ -35,8 +80,10 @@ import { ConfigDumpError, createConfigDump, type ConfigDumpResourceSnapshot } fr
 import { generateRouteHash, type GeneratedHashCookie, type RouteHashResult } from './hash-policy.js';
 import { HistogramRegistry, histogramJsonRecord, histogramPrometheus, histogramText, type HistogramBucketMode } from './histogram.js';
 import { inspectClientHello, type ClientHelloInfo } from './client-hello.js';
+import { readProxyProtocolHeader } from './proxy-protocol.js';
 import { inspectHttp2Preface } from './http2-preface.js';
-import { ipAddressIsLoopback, ipAddressMatchesPrefix, ipAddressesEqual, ipAddressWithoutPort } from './ip.js';
+import { ipAddressBytes, ipAddressIsEnvoyInternal, ipAddressIsLoopback, ipAddressMatchesPrefix, ipAddressesEqual, ipAddressWithoutPort, ipv4AddressFromMappedIpv6 } from './ip.js';
+import { createTransparentUdpSocket, sendUdpDatagramWithSource, supportsTransparentUdpSource } from './transparent-udp.js';
 import { compileSafeRegex, rewriteWithSafeRegex, safeRegexMatches } from './regex.js';
 import { OutlierDetector } from './outlier-detection.js';
 import { GrpcFrameCounter, GrpcStatsState, grpcMethodName, grpcStatsMetricPrefix, isConnectStreamingContentType, isGrpcContentType, type GrpcStatsFilterState } from './grpc-stats.js';
@@ -44,6 +91,8 @@ import { calculateOrcaEndpointUtilization, calculateOrcaEndpointWeight, decodeOr
 import { computeLoadAwareLocalityWeights, localityIdentityKey, type LoadAwareLocalityWeightState } from './load-aware-locality.js';
 import { runtimeBoolean, runtimeFractionPerMillion, runtimeInteger, runtimeSnapshot } from './runtime.js';
 import { rewriteUriTemplatePath } from './uri-template.js';
+import { b3TraceHeaders, createChildHttpTraceContext, createHttpTraceContext, datadogTraceHeaders, datadogTraceState, encodeDatadogTraceExportRequest, encodeOtlpTraceExportRequest, encodeZipkinTraceExportRequest, parseB3TraceContext, parseDatadogTraceContext, parseTraceParent, parseTraceState, traceParentHeader, traceSamplingValue, type HttpTraceContext, type HttpTraceSpanDetails } from './tracing.js';
+import { createXRayTraceId, encodeXRayDaemonMessage, parseXRaySamplingManifest, parseXRayTraceContext, XRaySamplingStrategy, xRayTraceHeader } from './xray.js';
 import { certificateDnsNamePatterns, certificateMatchesPins, certificateMatchesSubjectAltNames, certificateSubjectAltNames, dnsNameMatches } from './tls-validation.js';
 import { installDownstreamSessionTicketKeys } from './tls-ticket-keys.js';
 import {
@@ -83,6 +132,18 @@ import {
 type ProxyHttpRequest = IncomingMessage | Http2ServerRequest;
 type ProxyHttpResponse = ServerResponse | Http2ServerResponse;
 type UpstreamRequest = ClientRequest | ClientHttp2Stream | QueuedHttp2UpstreamRequest;
+interface HttpUpstreamTraceOptions {
+  listener: HttpListener;
+  request: ProxyHttpRequest;
+  requestHeaders: IncomingHttpHeaders;
+  routeName?: string;
+  routeTracing?: HttpRouteTracingConfig;
+  filterContext?: CorsRequestContext;
+  retryCount: number;
+  tunnel?: boolean;
+  recordDownstreamResponse?: (statusCode: number, headers: IncomingHttpHeaders) => void;
+  isDownstreamClosed?: () => boolean;
+}
 type HttpBodyTransform =
   | { kind: 'body_size_limit'; maxRequestBytes: string }
   | { kind: 'compress'; config: GzipCompressorConfig }
@@ -92,8 +153,15 @@ type HttpBodyTransform =
   | { kind: 'grpc_frame_strip' }
   | { kind: 'grpc_web_text_decode' }
   | { kind: 'grpc_web_text_encode' };
+interface BufferedRequestBodyContinuation {
+  source: Readable;
+  remainder: Buffer;
+  error?: Error;
+  errorHandler?: (error: Error) => void;
+  cancel: () => void;
+}
 type BufferRequestBodyResult =
-  | { kind: 'buffered'; body: Buffer }
+  | { kind: 'buffered'; body: Buffer; partial?: boolean; continuation?: BufferedRequestBodyContinuation }
   | { kind: 'too_large'; source?: 'buffer' | 'body_size_limit'; message?: string }
   | { kind: 'transform_error'; error: Error }
   | { kind: 'aborted' };
@@ -131,6 +199,10 @@ type Http2ClientResponse = ClientHttp2Stream & {
   readonly aborted: boolean;
 };
 type UpstreamResponse = IncomingMessage | Http2ClientResponse;
+type HttpTraceResponse = {
+  statusCode?: number;
+  getHeaders?: () => Record<string, string | number | string[] | undefined>;
+};
 
 class HttpStreamIdleTimeout {
   private timer?: NodeJS.Timeout;
@@ -691,6 +763,38 @@ function createUpstreamHttp1Agent(
   const agent: Agent = tlsOptions === undefined
     ? new Agent(options)
     : new HttpsAgent({ ...tlsOptions, ...options });
+  if (cluster.upstreamProxyProtocol !== undefined) {
+    agent.createConnection = (requestOptions) => {
+      const proxyOptions = requestOptions as ClientRequestArgs & {
+        envoyProxyProtocolAddresses?: ProxyProtocolAddressTuple;
+        envoyProxyProtocolAddedTlvs?: readonly ProxyProtocolTlv[];
+        envoyProxyProtocolReceivedTlvs?: readonly ProxyProtocolTlv[];
+        envoyProxyProtocolFormatterContext?: HeaderMutationFormatterContext;
+        servername?: string;
+        ALPNProtocols?: string[];
+      };
+      return connectUpstreamProxyProtocolSocket(
+        {
+          ...(typeof proxyOptions.host === 'string' ? { host: proxyOptions.host } : {}),
+          ...(typeof proxyOptions.hostname === 'string' ? { hostname: proxyOptions.hostname } : {}),
+          ...(typeof proxyOptions.port === 'number' ? { port: proxyOptions.port } : {}),
+          ...(typeof proxyOptions.path === 'string' ? { path: proxyOptions.path } : {}),
+          ...(typeof proxyOptions.socketPath === 'string' ? { socketPath: proxyOptions.socketPath } : {}),
+          ...(typeof proxyOptions.family === 'number' ? { family: proxyOptions.family } : {}),
+          ...(typeof proxyOptions.localAddress === 'string' ? { localAddress: proxyOptions.localAddress } : {}),
+          ...(proxyOptions.lookup === undefined ? {} : { lookup: proxyOptions.lookup as LookupFunction }),
+          ...(typeof proxyOptions.servername === 'string' ? { servername: proxyOptions.servername } : {}),
+          ...(Array.isArray(proxyOptions.ALPNProtocols) ? { ALPNProtocols: proxyOptions.ALPNProtocols as string[] } : {}),
+        },
+        tlsOptions,
+        cluster.upstreamProxyProtocol!,
+        proxyOptions.envoyProxyProtocolAddresses,
+        proxyOptions.envoyProxyProtocolAddedTlvs,
+        proxyOptions.envoyProxyProtocolReceivedTlvs,
+        proxyOptions.envoyProxyProtocolFormatterContext,
+      );
+    };
+  }
   if (tlsOptions !== undefined && verifyTlsPeerCertificate !== undefined) {
     addTlsPeerCertificateValidator(agent, verifyTlsPeerCertificate);
   }
@@ -705,10 +809,26 @@ function createUpstreamHttp1Agent(
     const agentOptions = requestOptions as ClientRequestArgs & {
       envoyHostConnectionKey?: string;
       envoyRequestPoolGeneration?: number;
+      envoyProxyProtocolAddresses?: ProxyProtocolAddressTuple;
+      envoyProxyProtocolAddedTlvs?: readonly ProxyProtocolTlv[];
+      envoyProxyProtocolReceivedTlvs?: readonly ProxyProtocolTlv[];
+      envoyProxyProtocolFormatterContext?: HeaderMutationFormatterContext;
     };
     const hostConnectionKey = agentOptions.envoyHostConnectionKey;
     const name = getAgentName(requestOptions);
-    const hostName = hostConnectionKey === undefined ? name : `${name}\u0000${hostConnectionKey}`;
+    const endpointName = hostConnectionKey === undefined ? name : `${name}\u0000${hostConnectionKey}`;
+    const hostName = cluster.upstreamProxyProtocol === undefined
+      ? endpointName
+      : `${endpointName}\u0000proxy-protocol:${proxyProtocolAddressKey(
+        agentOptions.envoyProxyProtocolAddresses,
+        proxyProtocolAddedTlvs(
+          cluster.upstreamProxyProtocol.addedTlvs,
+          agentOptions.envoyProxyProtocolAddedTlvs,
+          agentOptions.envoyProxyProtocolReceivedTlvs,
+          cluster.upstreamProxyProtocol.passThroughTlvs,
+          agentOptions.envoyProxyProtocolFormatterContext,
+        ),
+      )}`;
     return agentOptions.envoyRequestPoolGeneration === undefined
       ? hostName
       : `${hostName}\u0000request-generation:${agentOptions.envoyRequestPoolGeneration}`;
@@ -950,6 +1070,25 @@ interface ClusterRuntime {
   retired: boolean;
 }
 
+interface RemoteJwtJwksCacheEntry {
+  key: string;
+  remoteJwks: NonNullable<JwtProviderConfig['remoteJwks']>;
+  clusterRuntimes: Map<string, ClusterRuntime>;
+  jwks?: ParsedJwks;
+  expiresAt: number;
+  pending?: Promise<ParsedJwks>;
+  refreshTimer?: NodeJS.Timeout;
+  currentRequest?: UpstreamRequest;
+  cancelled: boolean;
+}
+
+interface RemoteJwtJwksCacheStage {
+  previous: Map<string, RemoteJwtJwksCacheEntry>;
+  desired: Map<string, RemoteJwtJwksCacheEntry>;
+  added: RemoteJwtJwksCacheEntry[];
+  clusterRuntimes: Map<string, ClusterRuntime>;
+}
+
 function endpointHostConnectionKey(runtime: ClusterRuntime, endpointIndex: number): string {
   return runtime.outlierEndpointKeys[endpointIndex]
     ?? activeHealthEndpointIdentity(runtime.config.endpoints[endpointIndex]);
@@ -1079,6 +1218,7 @@ interface Http2UpstreamSession {
   session: ClientHttp2Session;
   endpointIndex: number;
   priority: 'DEFAULT' | 'HIGH';
+  allowConnect: boolean;
   poolKey: string;
   hostConnectionKey: string;
   ready: boolean;
@@ -1092,6 +1232,9 @@ interface Http2UpstreamSession {
 interface PendingHttp2UpstreamRequest {
   request: QueuedHttp2UpstreamRequest;
   endpointIndex: number;
+  proxyProtocolAddresses?: ProxyProtocolAddressTuple;
+  proxyProtocolTlvs?: ProxyProtocolTlv[];
+  proxyProtocolFormatterContext?: HeaderMutationFormatterContext;
   method: string;
   path: string;
   headers: IncomingHttpHeaders;
@@ -1106,6 +1249,8 @@ interface PendingHttp2UpstreamRequest {
 interface PendingTcpUpstreamConnection {
   downstream: Socket;
   endpointKey: string;
+  proxyProtocolTlvs?: ProxyProtocolTlv[];
+  proxyProtocolFormatterContext?: HeaderMutationFormatterContext;
 }
 
 type PriorityHostAvailability = 'HEALTHY' | 'DEGRADED' | 'ALL';
@@ -1200,6 +1345,9 @@ interface CorsRequestContext {
   compressorRemoveAcceptEncodingHeader?: boolean;
   requestBodyTransforms?: HttpBodyTransform[];
   bufferedRequestBody?: Buffer;
+  bufferedRequestBodyPartial?: boolean;
+  bufferedRequestBodyContinuation?: BufferedRequestBodyContinuation;
+  extAuthzResponseHeaders?: ReadonlyMap<ExtAuthzConfig, ExtAuthzResponseHeader[]>;
   bufferedRequestDecompressionMetrics?: DecompressionByteTotals[];
   responseBodyTransforms?: HttpBodyTransform[];
   faultReleaseHookAttached?: boolean;
@@ -1220,6 +1368,9 @@ interface CorsRequestContext {
   localRateLimitResponseFilter?: Extract<HttpFilterConfig, { kind: 'local_rate_limit' }>;
   localRateLimitRetryAfterSeconds?: number;
   localRateLimitBucketContexts?: Map<Extract<HttpFilterConfig, { kind: 'local_rate_limit' }>, LocalRateLimitBucketContext>;
+  rateLimitResponseContexts?: Map<Extract<HttpFilterConfig, { kind: 'rate_limit' }>, HttpRateLimitResponseContext>;
+  oauth2ResponseCookies?: Map<HttpFilterConfig, string[]>;
+  rateLimitStreamDoneChecks?: Array<(responseHeaders: IncomingHttpHeaders, responseCode?: number) => void>;
 }
 
 interface GrpcStatsFilterSnapshot {
@@ -1241,6 +1392,8 @@ interface GrpcStatsRequestState {
   responseBodySeen: boolean;
   responseFramesEnabled: boolean;
   upstreamRequestFinishedAt?: number;
+  upstreamResponseFinishedAt?: number;
+  upstreamLatencyRecorded?: boolean;
 }
 
 function initializeGrpcStatsRequests(context: CorsRequestContext | undefined, clusterName: string): void {
@@ -1313,8 +1466,25 @@ function finishGrpcStatsRequestBody(context: CorsRequestContext | undefined): vo
 }
 
 function noteGrpcStatsUpstreamRequestFinished(context: CorsRequestContext | undefined): void {
+  if (context?.grpcStatsRequests === undefined) return;
   const finishedAt = performance.now();
-  for (const state of context?.grpcStatsRequests ?? []) state.upstreamRequestFinishedAt = finishedAt;
+  for (const state of context.grpcStatsRequests) {
+    state.upstreamRequestFinishedAt = finishedAt;
+    recordGrpcStatsUpstreamLatency(context, state);
+  }
+}
+
+function recordGrpcStatsUpstreamLatency(context: CorsRequestContext, state: GrpcStatsRequestState): void {
+  if (!state.config.enableUpstreamStats
+    || state.upstreamLatencyRecorded === true
+    || state.upstreamRequestFinishedAt === undefined
+    || state.upstreamResponseFinishedAt === undefined
+    || context.recordHistogram === undefined) return;
+  state.upstreamLatencyRecorded = true;
+  context.recordHistogram(
+    `${state.metricPrefix}upstream_rq_time`,
+    Math.max(0, state.upstreamResponseFinishedAt - state.upstreamRequestFinishedAt),
+  );
 }
 
 function chargeGrpcStatsOutcome(context: CorsRequestContext, state: GrpcStatsRequestState, success: boolean): void {
@@ -1360,6 +1530,7 @@ function finishGrpcStatsResponse(context: CorsRequestContext | undefined, respon
   if (context?.grpcStatsRequests === undefined) return;
   const trailers = copyTrailerFields(response.trailers ?? {});
   const grpcStatus = firstHeaderValue(trailers, 'grpc-status');
+  const responseFinishedAt = performance.now();
   for (const state of context.grpcStatsRequests) {
     if (state.kind === 'connect_unary') {
       if (state.responseBodySeen) {
@@ -1371,12 +1542,8 @@ function finishGrpcStatsResponse(context: CorsRequestContext | undefined, respon
     } else {
       chargeGrpcStatsOutcome(context, state, state.responseCounter.connectSuccess);
     }
-    if (state.config.enableUpstreamStats && state.upstreamRequestFinishedAt !== undefined) {
-      context.recordHistogram?.(
-        `${state.metricPrefix}upstream_rq_time`,
-        Math.max(0, performance.now() - state.upstreamRequestFinishedAt),
-      );
-    }
+    state.upstreamResponseFinishedAt = responseFinishedAt;
+    recordGrpcStatsUpstreamLatency(context, state);
   }
 }
 
@@ -1405,18 +1572,158 @@ interface FormatterDownstreamAddress {
   port?: number;
 }
 
+interface ProxyProtocolAddressTuple {
+  sourceAddress: string;
+  sourcePort: number;
+  destinationAddress: string;
+  destinationPort: number;
+}
+
+interface InboundProxyProtocolState {
+  addresses?: ProxyProtocolAddressTuple;
+  tlvs: ProxyProtocolTlv[];
+  directSourceAddress?: string;
+  directSourcePort?: number;
+}
+
+const inboundProxyProtocolStates = new WeakMap<object, InboundProxyProtocolState>();
+
+function proxyProtocolPhysicalConnectionKey(
+  socket: Pick<Socket, 'localAddress' | 'localPort' | 'remoteAddress' | 'remotePort'>,
+): string {
+  return JSON.stringify([socket.remoteAddress, socket.remotePort, socket.localAddress, socket.localPort]);
+}
+
+function applyInboundProxyProtocolState(socket: Socket, state: InboundProxyProtocolState): void {
+  inboundProxyProtocolStates.set(socket, state);
+  const addresses = state.addresses;
+  if (addresses === undefined) return;
+  Object.defineProperty(socket, 'remoteAddress', { configurable: true, value: addresses.sourceAddress });
+  Object.defineProperty(socket, 'remotePort', { configurable: true, value: addresses.sourcePort });
+  Object.defineProperty(socket, 'localAddress', { configurable: true, value: addresses.destinationAddress });
+  Object.defineProperty(socket, 'localPort', { configurable: true, value: addresses.destinationPort });
+}
+
+function listenerProxyProtocolTlvs(
+  tlvs: readonly ProxyProtocolTlv[],
+  passThrough: ProxyProtocolPassThroughTlvs | undefined,
+): ProxyProtocolTlv[] {
+  if (passThrough === undefined) return [];
+  if (passThrough.matchType === 'INCLUDE_ALL') return tlvs.map((tlv) => ({ type: tlv.type, value: Buffer.from(tlv.value) }));
+  const includedTypes = new Set(passThrough.tlvTypes);
+  return tlvs.filter((tlv) => includedTypes.has(tlv.type)).map((tlv) => ({ type: tlv.type, value: Buffer.from(tlv.value) }));
+}
+
 interface CorsDecodeResult {
   context?: CorsRequestContext;
+  routeSelection?: {
+    virtualHost?: VirtualHost;
+    route?: HttpRoute;
+    weightedCluster?: WeightedCluster;
+  };
   preflightResponseHeaders?: IncomingHttpHeaders;
   healthCheckReply?: HealthCheckFilterReply;
   localRateLimitReply?: { status: number; body: Buffer };
+  rateLimitReply?: HttpRateLimitFilterReply;
   faultReply?: HttpFaultReply;
   faultCancelled?: boolean;
   rbacDenied?: boolean;
   credentialDenied?: boolean;
+  basicAuthReply?: BasicAuthReply;
+  apiKeyAuthReply?: { status: 401 | 403; body: Buffer };
+  jwtAuthReply?: JwtAuthReply;
+  extAuthzReply?: ExtAuthzFilterReply;
+  oauth2Reply?: OAuth2FilterReply;
   csrfDenied?: boolean;
   cdnLoopReply?: { status: number; body: Buffer };
 }
+
+interface BasicAuthReply {
+  body: Buffer;
+  challenge: string;
+}
+
+interface ExtAuthzFilterReply {
+  status: number;
+  body: Buffer;
+  headers: IncomingHttpHeaders;
+}
+
+interface OAuth2FilterReply {
+  status: number;
+  body: Buffer;
+  headers: IncomingHttpHeaders;
+}
+
+interface OAuth2FilterEvaluation {
+  headers: IncomingHttpHeaders;
+  reply?: OAuth2FilterReply;
+  responseCookies?: string[];
+}
+
+interface OAuth2SecretValues {
+  secret?: Buffer;
+  entries: ReadonlyMap<string, Buffer>;
+}
+
+type OAuth2TokenAttemptFailureKind = 'transport' | 'per_try_timeout' | 'total_timeout' | 'cancelled';
+
+type OAuth2TokenAttemptFailure = Error & { oauth2RetryKind: OAuth2TokenAttemptFailureKind };
+
+interface OAuth2TokenEndpointResponse {
+  status: number;
+  headers: IncomingHttpHeaders;
+  body: Buffer;
+}
+
+function oauth2TokenAttemptFailure(message: string, kind: OAuth2TokenAttemptFailureKind): OAuth2TokenAttemptFailure {
+  return Object.assign(new Error(message), { oauth2RetryKind: kind });
+}
+
+function oauth2TokenAttemptFailureKind(error: unknown): OAuth2TokenAttemptFailureKind | undefined {
+  if (!(error instanceof Error) || !('oauth2RetryKind' in error)) return undefined;
+  const kind = (error as OAuth2TokenAttemptFailure).oauth2RetryKind;
+  return kind;
+}
+
+interface HttpRateLimitResponseContext {
+  config: HttpRateLimitConfig;
+  serviceResponse?: RateLimitServiceResponse;
+  descriptorXRateLimitOptions?: Array<HttpRateLimitPolicy['xRateLimitOption']>;
+  enforcedOverLimit: boolean;
+  retryAfterSeconds?: number;
+}
+
+interface HttpRateLimitFilterReply {
+  status: number;
+  body: Buffer;
+  grpcStatus?: number;
+}
+
+interface JwtAuthReply {
+  status: 401 | 403;
+  body: Buffer;
+  challenge?: string;
+}
+
+interface VerifiedJwtForProvider {
+  provider: JwtAuthnConfig['providers'][string];
+  jwt: Extract<JwtVerificationResult, { kind: 'allowed' }>['jwt'];
+}
+
+type JwtJwksResolver = ((provider: JwtProviderConfig) => Promise<ParsedJwks>) & {
+  tokenCacheFor?: (provider: JwtProviderConfig) => JwtTokenCache | undefined;
+};
+
+async function loadConfiguredJwtProviderJwks(provider: JwtProviderConfig): Promise<ParsedJwks> {
+  if (provider.localJwks === undefined) throw new Error('JWT remote JWKS requires a proxy cluster runtime');
+  return loadJwtJwks(provider.localJwks);
+}
+
+type JwtAuthEvaluation =
+  | { kind: 'allowed'; verified: VerifiedJwtForProvider[] }
+  | { kind: 'missing' }
+  | { kind: 'invalid'; detail: string; audienceFailure?: boolean };
 
 interface HttpFaultReply {
   status: number;
@@ -1472,6 +1779,8 @@ interface HttpLocalRateLimitRequestDescriptor {
   entries: HttpRateLimitDescriptorEntry[];
   hitsAddend?: number;
   isNegativeHits: boolean;
+  limit?: RateLimitRequestDescriptor['limit'];
+  xRateLimitOption?: HttpRateLimitPolicy['xRateLimitOption'];
 }
 
 function localRateLimitDescriptorMatches(
@@ -1510,6 +1819,41 @@ function rateLimitRequestHeaderValue(
   return firstHeaderValue(effectiveHeaders, headerName) ?? firstHeaderValue(request.headers, headerName);
 }
 
+function rateLimitUnitFromMetadata(value: unknown): NonNullable<RateLimitRequestDescriptor['limit']>['unit'] | undefined {
+  const units = ['UNKNOWN', 'SECOND', 'MINUTE', 'HOUR', 'DAY', 'MONTH', 'YEAR'] as const;
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < units.length) {
+    return units[value];
+  }
+  return typeof value === 'string' && units.includes(value as typeof units[number])
+    ? value as typeof units[number]
+    : undefined;
+}
+
+function resolveRateLimitLimitOverride(
+  limit: HttpRateLimitLimitOverride | undefined,
+  dynamicMetadata: ReadonlyMap<string, Record<string, unknown>>,
+): NonNullable<RateLimitRequestDescriptor['limit']> | undefined {
+  if (limit === undefined) return undefined;
+  if (limit.kind === 'static') {
+    return { requestsPerUnit: limit.requestsPerUnit, unit: limit.unit };
+  }
+  const value = metadataValueAtPath(dynamicMetadata.get(limit.metadataKey.namespace), limit.metadataKey.path);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const metadata = value as Record<string, unknown>;
+  const requestsPerUnit = metadata.requests_per_unit;
+  const unit = rateLimitUnitFromMetadata(metadata.unit);
+  if (typeof requestsPerUnit !== 'number' || !Number.isInteger(requestsPerUnit)
+    || requestsPerUnit < 0 || requestsPerUnit > 0xffff_ffff || unit === undefined) return undefined;
+  return { requestsPerUnit, unit };
+}
+
+function rateLimitRequestHitsAddend(filterState: ReadonlyMap<string, string>): number | undefined {
+  const value = filterState.get('envoy.ratelimit.hits_addend');
+  if (value === undefined || !/^\d+$/.test(value)) return undefined;
+  const parsed = BigInt(value);
+  return parsed > 0xffff_ffffn ? undefined : Number(parsed);
+}
+
 function populateRateLimitDescriptor(
   policy: HttpRateLimitPolicy,
   request: ProxyHttpRequest,
@@ -1520,6 +1864,8 @@ function populateRateLimitDescriptor(
   dynamicMetadata: ReadonlyMap<string, Record<string, unknown>>,
   metadataContext: Pick<HeaderMutationFormatterContext, 'routeMetadata' | 'virtualHostMetadata' | 'listenerMetadata' | 'listenerFilterChainMetadata' | 'clusterMetadata'>,
   sourceClusterName: string,
+  responseHeaders?: IncomingHttpHeaders,
+  responseCode?: number,
 ): HttpLocalRateLimitRequestDescriptor | undefined {
   const entries: HttpRateLimitDescriptorEntry[] = [];
   const requestPath = firstHeaderValue(effectiveHeaders, ':path') ?? request.url ?? '/';
@@ -1691,9 +2037,11 @@ function populateRateLimitDescriptor(
         const formattedValue = formatHeaderMutationTemplate(action.descriptorValue, {
           request,
           requestHeaders: effectiveHeaders,
+          ...(responseHeaders === undefined ? {} : { responseHeaders }),
           dynamicMetadata,
           ...metadataContext,
           routeName: route?.name,
+          ...(responseCode === undefined ? {} : { responseCode }),
           downstreamRemote,
           target: 'request_headers',
         });
@@ -1707,17 +2055,29 @@ function populateRateLimitDescriptor(
     if (result.kind === 'skip') return undefined;
     if (result.kind === 'append') entries.push(result.entry);
   }
+  const limit = resolveRateLimitLimitOverride(policy.limit, dynamicMetadata);
+  const descriptorPolicyFields = {
+    ...(limit === undefined ? {} : { limit }),
+    ...(policy.xRateLimitOption === undefined ? {} : { xRateLimitOption: policy.xRateLimitOption }),
+  };
   const hitsAddend = policy.hitsAddend;
-  if (hitsAddend === undefined) return { entries, isNegativeHits: false };
+  if (hitsAddend === undefined) return { entries, isNegativeHits: false, ...descriptorPolicyFields };
   if (hitsAddend.kind === 'number') {
-    return { entries, hitsAddend: hitsAddend.value, isNegativeHits: hitsAddend.isNegativeHits };
+    return {
+      entries,
+      hitsAddend: hitsAddend.value,
+      isNegativeHits: hitsAddend.isNegativeHits,
+      ...descriptorPolicyFields,
+    };
   }
   const formattedValue = formatHeaderMutationTemplate(hitsAddend.value, {
     request,
     requestHeaders: effectiveHeaders,
+    ...(responseHeaders === undefined ? {} : { responseHeaders }),
     dynamicMetadata,
     ...metadataContext,
     routeName: route?.name,
+    ...(responseCode === undefined ? {} : { responseCode }),
     downstreamRemote,
     target: 'request_headers',
   }).trim();
@@ -1728,7 +2088,84 @@ function populateRateLimitDescriptor(
     entries,
     hitsAddend: Math.trunc(parsedHitsAddend),
     isNegativeHits: hitsAddend.isNegativeHits,
+    ...descriptorPolicyFields,
   };
+}
+
+interface SelectedHttpRateLimitPolicies {
+  policies: HttpRateLimitPolicy[];
+  filterConfigLevel: boolean;
+}
+
+function selectHttpRateLimitPolicies(
+  config: HttpRateLimitConfig,
+  perRouteConfig: RateLimitPerRouteConfig | undefined,
+  route: HttpRoute | undefined,
+  virtualHost: VirtualHost | undefined,
+): SelectedHttpRateLimitPolicies {
+  if (perRouteConfig?.rateLimits !== undefined && perRouteConfig.rateLimits.length > 0) {
+    return { policies: perRouteConfig.rateLimits, filterConfigLevel: false };
+  }
+  if (config.rateLimits.length > 0) return { policies: config.rateLimits, filterConfigLevel: true };
+  const routePolicies = route?.rateLimits ?? [];
+  const virtualHostPolicies = virtualHost?.rateLimits ?? [];
+  const vhRateLimits = route?.includeVhRateLimits === true
+    ? 'INCLUDE'
+    : perRouteConfig?.vhRateLimits ?? 'OVERRIDE';
+  const policies = routePolicies.filter((policy) => policy.stage === config.stage);
+  if (vhRateLimits === 'INCLUDE' || (vhRateLimits === 'OVERRIDE' && routePolicies.length === 0)) {
+    policies.push(...virtualHostPolicies.filter((policy) => policy.stage === config.stage));
+  }
+  return { policies, filterConfigLevel: false };
+}
+
+function populateHttpRateLimitRequestDescriptors(
+  selected: SelectedHttpRateLimitPolicies,
+  config: HttpRateLimitConfig,
+  applyOnStreamDone: boolean,
+  request: ProxyHttpRequest,
+  effectiveHeaders: IncomingHttpHeaders,
+  route: HttpRoute | undefined,
+  weightedCluster: WeightedCluster | undefined,
+  downstreamRemote: FormatterDownstreamAddress,
+  dynamicMetadata: ReadonlyMap<string, Record<string, unknown>>,
+  metadataContext: Pick<HeaderMutationFormatterContext, 'routeMetadata' | 'virtualHostMetadata' | 'listenerMetadata' | 'listenerFilterChainMetadata' | 'clusterMetadata'>,
+  sourceClusterName: string,
+  runtimeLayers: readonly RuntimeLayerConfig[],
+  filterState: ReadonlyMap<string, string>,
+  responseHeaders?: IncomingHttpHeaders,
+  responseCode?: number,
+): { descriptors: HttpLocalRateLimitRequestDescriptor[]; hitsAddend?: number } {
+  const descriptors: HttpLocalRateLimitRequestDescriptor[] = [];
+  for (const policy of selected.policies) {
+    if ((policy.applyOnStreamDone === true) !== applyOnStreamDone) continue;
+    if (!selected.filterConfigLevel && policy.stage !== config.stage) continue;
+    if (policy.disableKey !== undefined) {
+      const fraction = runtimeFractionPerMillion(
+        runtimeLayers,
+        `ratelimit.${policy.disableKey}.http_filter_enabled`,
+        1_000_000,
+      );
+      if (!corsFractionIncludes(fraction)) continue;
+    }
+    const descriptor = populateRateLimitDescriptor(
+      policy,
+      request,
+      effectiveHeaders,
+      route,
+      weightedCluster,
+      downstreamRemote,
+      dynamicMetadata,
+      metadataContext,
+      sourceClusterName,
+      responseHeaders,
+      responseCode,
+    );
+    if (descriptor === undefined || descriptor.entries.length === 0) continue;
+    descriptors.push(descriptor);
+  }
+  const hitsAddend = rateLimitRequestHitsAddend(filterState);
+  return { descriptors, ...(hitsAddend === undefined ? {} : { hitsAddend }) };
 }
 
 function populateLocalRateLimitRequestDescriptors(
@@ -1942,6 +2379,44 @@ function createClusterDnsLookup(family: DnsLookupFamily): LookupFunction {
   };
 }
 
+function resolveUdpEndpointAddress(
+  runtime: ClusterRuntime,
+  host: string,
+  callback: (error: NodeJS.ErrnoException | null, address?: string) => void,
+): void {
+  if (isIP(host) !== 0) {
+    callback(null, host);
+    return;
+  }
+  const lookup: LookupFunction = runtime.lookup ?? dnsLookup;
+  lookup(host, { all: false, family: 0 }, (error, address) => {
+    if (error !== null) {
+      callback(error);
+      return;
+    }
+    const resolvedAddress = typeof address === 'string' ? address : address[0]?.address;
+    if (resolvedAddress === undefined || isIP(resolvedAddress) === 0) {
+      callback(Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' }));
+      return;
+    }
+    callback(null, resolvedAddress);
+  });
+}
+
+function normalizedUdpRemoteInfo(remote: RemoteInfo): RemoteInfo {
+  if (remote.family !== 'IPv6') return remote;
+  const address = ipv4AddressFromMappedIpv6(remote.address);
+  return address === undefined ? remote : { ...remote, address, family: 'IPv4' };
+}
+
+function udpAddressForSocket(address: string, socket: DgramSocket): string {
+  if (isIP(address) !== 4) return address;
+  const boundAddress = socket.address();
+  return typeof boundAddress !== 'string' && isIP(boundAddress.address) === 6
+    ? `::ffff:${address}`
+    : address;
+}
+
 function dnsEndpointIdentity(endpoint: Endpoint): string {
   return endpointAddressIdentity(endpoint);
 }
@@ -1962,6 +2437,300 @@ function runtimeEndpointKeys(endpoints: Endpoint[]): string[] {
 
 function endpointIsHealthyForSlowStart(status: EndpointHealthStatus): boolean {
   return status === 'UNKNOWN' || status === 'HEALTHY';
+}
+
+function normalizedProxyProtocolIpAddress(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const address = value.split('%', 1)[0];
+  return address !== undefined && isIP(address) !== 0 ? address : undefined;
+}
+
+function proxyProtocolAddressesForSocket(socket: Pick<Socket, 'localAddress' | 'localPort' | 'remoteAddress' | 'remotePort'>): ProxyProtocolAddressTuple | undefined {
+  const sourceAddress = normalizedProxyProtocolIpAddress(socket.remoteAddress);
+  const destinationAddress = normalizedProxyProtocolIpAddress(socket.localAddress);
+  if (sourceAddress === undefined || destinationAddress === undefined) return undefined;
+  return {
+    sourceAddress,
+    sourcePort: socket.remotePort ?? 0,
+    destinationAddress,
+    destinationPort: socket.localPort ?? 0,
+  };
+}
+
+function proxyProtocolAddressesForUpstreamSocket(
+  socket: Pick<Socket, 'localAddress' | 'localPort' | 'remoteAddress' | 'remotePort'>,
+): ProxyProtocolAddressTuple | undefined {
+  const sourceAddress = normalizedProxyProtocolIpAddress(socket.localAddress);
+  const destinationAddress = normalizedProxyProtocolIpAddress(socket.remoteAddress);
+  if (sourceAddress === undefined || destinationAddress === undefined) return undefined;
+  return {
+    sourceAddress,
+    sourcePort: socket.localPort ?? 0,
+    destinationAddress,
+    destinationPort: socket.remotePort ?? 0,
+  };
+}
+
+function proxyProtocolAddressKey(addresses: ProxyProtocolAddressTuple | undefined, tlvs: readonly ProxyProtocolTlv[] = []): string {
+  return JSON.stringify([
+    addresses === undefined
+      ? 'local'
+      : [addresses.sourceAddress, addresses.sourcePort, addresses.destinationAddress, addresses.destinationPort],
+    tlvs.map((tlv) => [tlv.type, tlv.value.toString('base64')]),
+  ]);
+}
+
+function upstreamProxyProtocolFormatterContext(
+  cluster: Cluster,
+  endpoint: Endpoint,
+  overrides: HeaderMutationFormatterContext = {},
+): HeaderMutationFormatterContext {
+  return {
+    ...overrides,
+    clusterMetadata: overrides.clusterMetadata ?? cluster.metadata,
+    upstreamHostMetadata: overrides.upstreamHostMetadata ?? endpoint.metadata,
+    upstreamCluster: overrides.upstreamCluster ?? cluster.name,
+    upstreamHost: overrides.upstreamHost ?? displayNetworkAddress(endpoint),
+    startTime: overrides.startTime ?? new Date().toISOString(),
+    missingValueFallback: overrides.missingValueFallback ?? '-',
+  };
+}
+
+function proxyProtocolAddedTlvs(
+  configured: readonly ProxyProtocolTlvConfig[] | undefined,
+  endpoint: readonly ProxyProtocolTlv[] | undefined,
+  received: readonly ProxyProtocolTlv[] | undefined = undefined,
+  passThrough: ProxyProtocolPassThroughTlvs | undefined = undefined,
+  formatterContext: HeaderMutationFormatterContext = { missingValueFallback: '-' },
+): ProxyProtocolTlv[] {
+  const result: ProxyProtocolTlv[] = [];
+  const configuredTypes = new Set<number>();
+  const resolvedConfigured = resolveProxyProtocolTlvs(configured, formatterContext, true);
+  const selectedReceived = passThrough === undefined
+    ? []
+    : passThrough.matchType === 'INCLUDE_ALL'
+    ? received ?? []
+    : (received ?? []).filter((tlv) => passThrough.tlvTypes.includes(tlv.type));
+
+  const appendConfiguredLevel = (tlvs: readonly ProxyProtocolTlv[] | undefined): void => {
+    const levelTypes = new Set<number>();
+    for (const tlv of tlvs ?? []) {
+      if (configuredTypes.has(tlv.type)) continue;
+      result.push(tlv);
+      levelTypes.add(tlv.type);
+    }
+    for (const type of levelTypes) configuredTypes.add(type);
+  };
+  appendConfiguredLevel(endpoint);
+  appendConfiguredLevel(resolvedConfigured);
+  for (const tlv of selectedReceived) {
+    if (!configuredTypes.has(tlv.type)) result.push(tlv);
+  }
+  return result;
+}
+
+function encodeProxyProtocolHeader(
+  version: UpstreamProxyProtocolConfig['version'],
+  addresses: ProxyProtocolAddressTuple | undefined,
+  socket?: Pick<Socket, 'localAddress' | 'localPort' | 'remoteAddress' | 'remotePort'>,
+  addedTlvs: readonly ProxyProtocolTlv[] = [],
+): Buffer {
+  const tuple = addresses ?? (version === 'V1' && socket !== undefined
+    ? proxyProtocolAddressesForUpstreamSocket(socket)
+    : undefined);
+  const sourceAddress = normalizedProxyProtocolIpAddress(tuple?.sourceAddress);
+  const destinationAddress = normalizedProxyProtocolIpAddress(tuple?.destinationAddress);
+  const sourceFamily = sourceAddress === undefined ? 0 : isIP(sourceAddress);
+  const destinationFamily = destinationAddress === undefined ? 0 : isIP(destinationAddress);
+  const sameFamily = sourceFamily !== 0 && sourceFamily === destinationFamily;
+  if (version === 'V1') {
+    if (!sameFamily) return Buffer.from('PROXY UNKNOWN\r\n');
+    const family = sourceFamily === 6 ? 'TCP6' : 'TCP4';
+    return Buffer.from(
+      `PROXY ${family} ${sourceAddress} ${destinationAddress} ${tuple?.sourcePort ?? 0} ${tuple?.destinationPort ?? 0}\r\n`,
+    );
+  }
+  const signature = Buffer.from([0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a]);
+  if (!sameFamily) return Buffer.concat([signature, Buffer.from([0x20, 0x00, 0x00, 0x00])]);
+  const sourceBytes = ipAddressBytes(sourceAddress!);
+  const destinationBytes = ipAddressBytes(destinationAddress!);
+  if (sourceBytes === undefined || destinationBytes === undefined) {
+    return Buffer.concat([signature, Buffer.from([0x20, 0x00, 0x00, 0x00])]);
+  }
+  const addressPayload = Buffer.alloc(sourceFamily === 6 ? 36 : 12);
+  sourceBytes.copy(addressPayload, 0);
+  destinationBytes.copy(addressPayload, sourceBytes.length);
+  addressPayload.writeUInt16BE(tuple?.sourcePort ?? 0, sourceBytes.length + destinationBytes.length);
+  addressPayload.writeUInt16BE(tuple?.destinationPort ?? 0, sourceBytes.length + destinationBytes.length + 2);
+  const encodedTlvs: Buffer[] = [];
+  let tlvBytes = 0;
+  const maximumTlvBytes = 65_535 - addressPayload.length;
+  for (const tlv of addedTlvs) {
+    if (tlv.value.length > 65_535) continue;
+    const encodedLength = 3 + tlv.value.length;
+    if (tlvBytes + encodedLength > maximumTlvBytes) continue;
+    const encoded = Buffer.allocUnsafe(encodedLength);
+    encoded[0] = tlv.type;
+    encoded.writeUInt16BE(tlv.value.length, 1);
+    tlv.value.copy(encoded, 3);
+    encodedTlvs.push(encoded);
+    tlvBytes += encodedLength;
+  }
+  const header = Buffer.alloc(4);
+  header[0] = 0x21;
+  header[1] = sourceFamily === 6 ? 0x21 : 0x11;
+  header.writeUInt16BE(addressPayload.length + tlvBytes, 2);
+  return Buffer.concat([signature, header, addressPayload, ...encodedTlvs]);
+}
+
+function proxyProtocolAddressesForHttpRequest(
+  request: ProxyHttpRequest,
+  listener: HttpListener,
+): ProxyProtocolAddressTuple | undefined {
+  const socket = requestSocket(request);
+  const remote = formatterDownstreamRemoteAddress(request, listener);
+  const sourceAddress = normalizedProxyProtocolIpAddress(remote.address ?? socket.remoteAddress);
+  const destinationAddress = normalizedProxyProtocolIpAddress(socket.localAddress);
+  if (sourceAddress === undefined || destinationAddress === undefined) return undefined;
+  return {
+    sourceAddress,
+    sourcePort: remote.port ?? socket.remotePort ?? 0,
+    destinationAddress,
+    destinationPort: socket.localPort ?? 0,
+  };
+}
+
+function proxyProtocolTlvsForSocket(socket: object): ProxyProtocolTlv[] | undefined {
+  return inboundProxyProtocolStates.get(socket)?.tlvs;
+}
+
+function tcpProxyProtocolTlvsForConnection(
+  listener: Extract<ProxyListener, { mode: 'tcp' }>,
+  socket: object,
+  formatterContext: HeaderMutationFormatterContext = { missingValueFallback: '-' },
+): ProxyProtocolTlv[] | undefined {
+  const configured = resolveProxyProtocolTlvs(listener.proxyProtocolTlvs, formatterContext);
+  const existingState = inboundProxyProtocolStates.get(socket);
+  if (existingState === undefined) return configured.length === 0 ? undefined : [...configured];
+
+  const policy = listener.proxyProtocolTlvMergePolicy ?? 'ADD_IF_ABSENT';
+  if (policy === 'ADD_IF_ABSENT') return existingState.tlvs;
+  if (policy === 'APPEND_IF_EXISTS_OR_ADD') return [...existingState.tlvs, ...configured];
+
+  const configuredTypes = new Set(configured.map((tlv) => tlv.type));
+  return [
+    ...configured,
+    ...existingState.tlvs.filter((tlv) => !configuredTypes.has(tlv.type)),
+  ];
+}
+
+function proxyProtocolTlvsForHttpRequest(request: ProxyHttpRequest): ProxyProtocolTlv[] | undefined {
+  return proxyProtocolTlvsForSocket(requestSocket(request));
+}
+
+function connectUpstreamProxyProtocolSocket(
+  options: {
+    host?: string;
+    hostname?: string;
+    port?: number;
+    path?: string;
+    socketPath?: string;
+    family?: number;
+    localAddress?: string;
+    lookup?: LookupFunction;
+    servername?: string;
+    ALPNProtocols?: string[];
+  },
+  tlsOptions: ConnectionOptions | undefined,
+  proxyProtocol: UpstreamProxyProtocolConfig,
+  addresses?: ProxyProtocolAddressTuple,
+  endpointAddedTlvs?: readonly ProxyProtocolTlv[],
+  receivedTlvs?: readonly ProxyProtocolTlv[],
+  formatterContext: HeaderMutationFormatterContext = { missingValueFallback: '-' },
+): Socket | TLSSocket {
+  const path = options.path ?? options.socketPath;
+  const rawSocket = path === undefined
+    ? connectTcp({
+      host: options.host ?? options.hostname ?? 'localhost',
+      port: options.port ?? 0,
+      ...(options.family === undefined ? {} : { family: options.family }),
+      ...(options.localAddress === undefined ? {} : { localAddress: options.localAddress }),
+      ...(options.lookup === undefined ? {} : { lookup: options.lookup }),
+    })
+    : connectTcp({ path });
+  const header = proxyProtocol.version === 'V2' || addresses !== undefined
+    ? encodeProxyProtocolHeader(
+      proxyProtocol.version,
+      addresses,
+      undefined,
+      proxyProtocolAddedTlvs(
+        proxyProtocol.addedTlvs,
+        endpointAddedTlvs,
+        receivedTlvs,
+        proxyProtocol.passThroughTlvs,
+        formatterContext,
+      ),
+    )
+    : undefined;
+  if (header === undefined) {
+    interface PendingProxyProtocolWrite {
+      chunk: Uint8Array | string;
+      encoding?: BufferEncoding;
+      callback?: (error?: Error | null) => void;
+    }
+    const pendingWrites: PendingProxyProtocolWrite[] = [];
+    const originalWrite = rawSocket.write.bind(rawSocket);
+    let headerWritten = false;
+    rawSocket.write = ((
+      chunk: Uint8Array | string,
+      encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void),
+      callback?: (error?: Error | null) => void,
+    ): boolean => {
+      if (headerWritten) {
+        if (typeof encodingOrCallback === 'string') return originalWrite(chunk, encodingOrCallback, callback);
+        return originalWrite(chunk, typeof encodingOrCallback === 'function' ? encodingOrCallback : callback);
+      }
+      pendingWrites.push({
+        chunk,
+        ...(typeof encodingOrCallback === 'string' ? { encoding: encodingOrCallback } : {}),
+        ...(typeof encodingOrCallback === 'function'
+          ? { callback: encodingOrCallback }
+          : callback === undefined ? {} : { callback }),
+      });
+      return true;
+    }) as typeof rawSocket.write;
+    rawSocket.once('connect', () => {
+      originalWrite(encodeProxyProtocolHeader(
+        proxyProtocol.version,
+        undefined,
+        rawSocket,
+        proxyProtocolAddedTlvs(
+          proxyProtocol.addedTlvs,
+          endpointAddedTlvs,
+          receivedTlvs,
+          proxyProtocol.passThroughTlvs,
+          formatterContext,
+        ),
+      ));
+      headerWritten = true;
+      for (const pending of pendingWrites.splice(0)) {
+        if (pending.encoding !== undefined) originalWrite(pending.chunk, pending.encoding, pending.callback);
+        else originalWrite(pending.chunk, pending.callback);
+      }
+    });
+    rawSocket.once('error', (error) => {
+      for (const pending of pendingWrites.splice(0)) pending.callback?.(error);
+    });
+  } else {
+    rawSocket.write(header);
+  }
+  if (tlsOptions === undefined) return rawSocket;
+  return connectUpstreamTls({
+    ...tlsOptions,
+    socket: rawSocket,
+    ...(options.servername === undefined ? {} : { servername: options.servername }),
+    ...(options.ALPNProtocols === undefined ? {} : { ALPNProtocols: options.ALPNProtocols }),
+  });
 }
 
 function encodeProxyProtocolV2HealthCheckHeader(): Buffer {
@@ -2091,6 +2860,19 @@ function normalizeHttp2Headers(headers: IncomingHttpHeaders): IncomingHttpHeader
   return normalized;
 }
 
+function immutableHttp2Headers(headers: IncomingHttpHeaders): Readonly<Record<string, string | readonly string[]>> {
+  const snapshot: Record<string, string | readonly string[]> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined) continue;
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      snapshot[name] = String(value);
+    } else {
+      snapshot[name] = Array.isArray(value) ? Object.freeze([...value]) : value;
+    }
+  }
+  return Object.freeze(snapshot);
+}
+
 function http2UpstreamRequestHeaders(
   cluster: Cluster,
   endpoint: Endpoint,
@@ -2142,11 +2924,37 @@ interface UdpProxySession {
   remoteAddress: string;
   remotePort: number;
   family: string;
+  startTime: Date;
+  startedAt: number;
+  downstreamBytesReceived: number;
+  downstreamBytesSent: number;
+  downstreamLocalAddress?: string;
+  downstreamLocalPort?: number;
+  upstreamHost?: string;
   upstreamSockets: Map<string, UdpUpstreamSocket>;
+  sessionFilterChain: UdpSessionFilterChain;
+  tunnel?: UdpHttp2Tunnel;
+  tunnelConnectedLogged?: boolean;
   clusterName?: string;
   selectedEndpoint?: { runtime: ClusterRuntime; endpointIndex: number; endpoint: NetworkAddress };
   lastActivityAt: number;
   idleTimer?: NodeJS.Timeout;
+  accessLogTimer?: NodeJS.Timeout;
+}
+
+interface UdpHttp2Tunnel {
+  runtime: ClusterRuntime;
+  endpointIndex: number;
+  managedSession?: Http2UpstreamSession;
+  stream?: ClientHttp2Stream;
+  ready: boolean;
+  released: boolean;
+  attempts: number;
+  attemptId: number;
+  retryTimer?: NodeJS.Timeout;
+  canSend: boolean;
+  bufferedDatagrams: Buffer[];
+  bufferedBytes: number;
 }
 
 interface UdpUpstreamSocket {
@@ -2154,6 +2962,10 @@ interface UdpUpstreamSocket {
   runtimeName: string;
   ready: boolean;
   queuedDatagrams: Buffer[];
+  fileDescriptor?: number;
+  destinationAddress?: string;
+  destinationPort?: number;
+  sourceAddress?: string;
   released: boolean;
   release: () => void;
 }
@@ -2253,6 +3065,7 @@ function evaluateUdpMatcher(matcher: UdpMatcher, context: UdpMatcherContext): st
 interface RunningListener {
   name: string;
   udpStatPrefix?: string;
+  onUdpSessionClose?: (session: UdpProxySession) => void;
   server: HttpServer | TcpServer | DgramSocket;
   sockets: Set<Socket>;
   udpSessions: Map<string, UdpProxySession>;
@@ -2365,6 +3178,8 @@ function listenerUpdateShape(value: unknown): unknown {
     'bodySizeLimitPerRouteConfig',
     'localRateLimitPerRouteConfig',
     'rbacPerRouteConfig',
+    'basicAuthPerRouteConfig',
+    'jwtAuthnPerRouteConfig',
     'compressorPerRouteConfig',
     'headerMutationPerRouteConfig',
   ]);
@@ -2614,6 +3429,13 @@ function firstHeaderValue(headers: IncomingHttpHeaders, name: string): string | 
   return Array.isArray(value) ? value[0] : value;
 }
 
+function contentLengthFromHeaders(headers: IncomingHttpHeaders): number | undefined {
+  const value = firstHeaderValue(headers, 'content-length');
+  if (value === undefined || !/^(?:0|[1-9]\d*)$/.test(value)) return undefined;
+  const length = Number(value);
+  return Number.isSafeInteger(length) ? length : undefined;
+}
+
 function grpcStatusIs5xx(status: string | undefined): boolean {
   if (status === undefined || !/^\d+$/.test(status)) return true;
   return [2, 4, 13, 14, 15].includes(Number(status));
@@ -2845,6 +3667,133 @@ function appendHttpResponseHeader(headers: IncomingHttpHeaders, name: string, va
   };
 }
 
+function rateLimitWindowSeconds(unit: NonNullable<RateLimitServiceResponse['statuses'][number]['currentLimit']>['unit'], multiplier: number): number {
+  const unitSeconds: Record<typeof unit, number> = {
+    UNKNOWN: 0,
+    SECOND: 1,
+    MINUTE: 60,
+    HOUR: 3_600,
+    DAY: 86_400,
+    WEEK: 604_800,
+    MONTH: 2_592_000,
+    YEAR: 31_536_000,
+  };
+  return unitSeconds[unit] * Math.max(1, multiplier);
+}
+
+function rateLimitDraftHeaders(
+  response: RateLimitServiceResponse,
+  descriptorOptions: ReadonlyArray<HttpRateLimitPolicy['xRateLimitOption']>,
+  defaultEnabled: boolean,
+): IncomingHttpHeaders {
+  const enabledForDescriptor = (index: number): boolean => {
+    const option = descriptorOptions[index];
+    if (option === 'OFF') return false;
+    if (option === 'DRAFT_VERSION_03') return true;
+    return defaultEnabled;
+  };
+  let minimumIndex: number | undefined;
+  for (let index = 0; index < response.statuses.length; index += 1) {
+    const status = response.statuses[index]!;
+    if (status.currentLimit === undefined) continue;
+    if (minimumIndex === undefined
+      || (status.limitRemaining ?? 0) < (response.statuses[minimumIndex]?.limitRemaining ?? 0)) {
+      minimumIndex = index;
+    }
+  }
+  if (minimumIndex === undefined) return {};
+  if (!enabledForDescriptor(minimumIndex)) return {};
+  const minimumStatus = response.statuses[minimumIndex]!;
+  if (minimumStatus.currentLimit === undefined) return {};
+  const quotaPolicies: string[] = [];
+  for (const [index, status] of response.statuses.entries()) {
+    const currentLimit = status.currentLimit;
+    if (currentLimit === undefined || !enabledForDescriptor(index)) continue;
+    const windowSeconds = rateLimitWindowSeconds(currentLimit.unit, currentLimit.unitMultiplier);
+    if (windowSeconds <= 0) continue;
+    quotaPolicies.push(`${currentLimit.requestsPerUnit};w=${windowSeconds}${currentLimit.name === undefined
+      ? ''
+      : `;name=\"${currentLimit.name.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}\"`}`);
+  }
+  const limit = `${minimumStatus.currentLimit.requestsPerUnit}${quotaPolicies.length === 0 ? '' : `, ${quotaPolicies.join(', ')}`}`;
+  const resetSeconds = Math.max(0, Math.floor((minimumStatus.durationUntilResetMs ?? 0) / 1_000));
+  return {
+    'x-ratelimit-limit': limit,
+    'x-ratelimit-remaining': String(minimumStatus.limitRemaining ?? 0),
+    'x-ratelimit-reset': String(resetSeconds),
+  };
+}
+
+function rateLimitRetryAfterSeconds(response: RateLimitServiceResponse): number | undefined {
+  const resets = response.statuses
+    .filter((status) => status.code === 'OVER_LIMIT' && status.durationUntilResetMs !== undefined)
+    .map((status) => Math.floor(status.durationUntilResetMs! / 1_000));
+  if (resets.length === 0) return undefined;
+  return Math.max(1, ...resets);
+}
+
+function applyRateLimitResponseContext(
+  headers: IncomingHttpHeaders,
+  context: CorsRequestContext,
+  responseContext: HttpRateLimitResponseContext,
+  responseCode?: number,
+): IncomingHttpHeaders {
+  const config = responseContext.config;
+  let output = headers;
+  const serviceResponseHeaders = responseContext.serviceResponse?.responseHeadersToAdd ?? [];
+  if (responseContext.enforcedOverLimit && serviceResponseHeaders.some((header) => header.key.toLowerCase() === 'content-type')) {
+    output = { ...output };
+    delete output['content-type'];
+  }
+  for (const header of serviceResponseHeaders) {
+    applyOrderedHeaderAddition(output, {
+      name: header.key.toLowerCase(),
+      value: header.value,
+      appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+      keepEmptyValue: true,
+    });
+  }
+  const serviceResponse = responseContext.serviceResponse;
+  if (serviceResponse !== undefined) {
+    output = {
+      ...output,
+      ...rateLimitDraftHeaders(
+        serviceResponse,
+        responseContext.descriptorXRateLimitOptions ?? [],
+        config.enableXRateLimitHeaders,
+      ),
+    };
+  }
+  if (serviceResponse?.overallCode === 'OVER_LIMIT') {
+    if (!config.disableXEnvoyRateLimitedHeader) output['x-envoy-ratelimited'] = 'true';
+  }
+  if (responseContext.enforcedOverLimit) {
+    if (config.enableRetryAfterHeader && config.rateLimitedStatus === 429
+      && responseContext.retryAfterSeconds !== undefined
+      && firstHeaderValue(output, 'retry-after') === undefined) {
+      output['retry-after'] = String(responseContext.retryAfterSeconds);
+    }
+  }
+  if (responseContext.enforcedOverLimit) {
+    output = applyHeaderMutations(output, [{
+      requestAdditions: [],
+      requestRemovals: [],
+      responseAdditions: config.responseHeadersToAdd,
+      responseRemovals: [],
+    }], 'response', {
+      request: context.request,
+      requestHeaders: context.requestHeaders,
+      responseHeaders: output,
+      dynamicMetadata: context.dynamicMetadata,
+      routeName: context.routeName,
+      responseCode,
+      downstreamRemote: context.downstreamRemote,
+      target: 'response_headers',
+    });
+  }
+  return output;
+}
+
 function applyRouterAttemptHeaders(
   headers: IncomingHttpHeaders,
   virtualHost: VirtualHost,
@@ -2871,6 +3820,7 @@ function applyHttpFilterResponseHeaders(
   responseIsUpgrade = false,
   responseBody?: Uint8Array,
 ): IncomingHttpHeaders {
+  cancelBufferedRequestBodyContinuation(corsContext);
   if (responseCode !== undefined && corsContext !== undefined) corsContext.responseCode = responseCode;
   if (responseCode !== undefined && corsContext?.recordHealthCheckResponse !== undefined
     && corsContext.healthCheckResponseRecorded !== true) {
@@ -2927,6 +3877,19 @@ function applyHttpFilterResponseHeaders(
           && firstHeaderValue(output, 'retry-after') === undefined) {
           output = { ...output, 'retry-after': String(corsContext.localRateLimitRetryAfterSeconds) };
         }
+      }
+    } else if (filter.kind === 'ext_authz' && filter.enabled && corsContext?.extAuthzResponseHeaders !== undefined) {
+      for (const header of corsContext.extAuthzResponseHeaders.get(filter.config) ?? []) {
+        output = applyExtAuthzResponseHeader(output, header);
+      }
+    } else if (filter.kind === 'oauth2' && filter.enabled && corsContext?.oauth2ResponseCookies !== undefined) {
+      for (const cookie of corsContext.oauth2ResponseCookies.get(filter) ?? []) {
+        output = appendHttpResponseHeader(output, 'set-cookie', cookie);
+      }
+    } else if (filter.kind === 'rate_limit' && corsContext?.rateLimitResponseContexts !== undefined) {
+      const responseContext = corsContext.rateLimitResponseContexts.get(filter);
+      if (responseContext !== undefined) {
+        output = applyRateLimitResponseContext(output, corsContext, responseContext, formatterResponseCode);
       }
     } else if (filter.kind === 'compressor' && filter.enabled && corsContext?.compressorEnabled !== false) {
       const config = corsContext?.compressorConfig ?? filter.config;
@@ -3674,6 +4637,7 @@ interface HeaderMutationFormatterContext {
   dynamicMetadata?: ReadonlyMap<string, Record<string, unknown>>;
   filterState?: ReadonlyMap<string, string>;
   missingValueFallback?: string;
+  unknownFormatterValuesAreEmpty?: boolean;
   routeMetadata?: FilterMetadata;
   virtualHostMetadata?: FilterMetadata;
   listenerMetadata?: FilterMetadata;
@@ -3682,7 +4646,14 @@ interface HeaderMutationFormatterContext {
   upstreamHostMetadata?: FilterMetadata;
   routeName?: string;
   responseCode?: number;
+  startTime?: string;
+  durationMs?: number;
+  bytesReceived?: number;
+  bytesSent?: number;
+  upstreamCluster?: string;
+  upstreamHost?: string;
   downstreamRemote?: FormatterDownstreamAddress;
+  downstreamLocal?: FormatterDownstreamAddress;
   target?: 'request_headers' | 'response_headers' | 'request_trailers' | 'response_trailers';
 }
 
@@ -3693,7 +4664,7 @@ function formatterHeaderValues(
 ): string[] | undefined {
   if (headers === undefined) return undefined;
   if (name.startsWith(':') && request !== undefined) {
-    const value = requestHeaderTemplateValue(name, headers, request);
+    const value = requestHeaderTemplateValue(name.toLowerCase(), headers, request);
     if (value !== undefined) return [value];
   }
   const value = headers[name.toLowerCase()];
@@ -3714,6 +4685,26 @@ function formatDynamicMetadataJson(value: unknown): string {
   }
   const serialized = JSON.stringify(value);
   return serialized ?? String(value);
+}
+
+function canonicalizeTraceMetadataValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeTraceMetadataValue);
+  if (typeof value !== 'object' || value === null) return value;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    .map(([key, entry]) => [key, canonicalizeTraceMetadataValue(entry)]));
+}
+
+function formatTraceMetadataValue(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'boolean' || typeof value === 'number') return String(value);
+  if (typeof value !== 'object') return undefined;
+  try {
+    return JSON.stringify(canonicalizeTraceMetadataValue(value));
+  } catch {
+    return undefined;
+  }
 }
 
 function formatMetadataPath(
@@ -3784,14 +4775,14 @@ function formatHeaderMutationTemplateDetailed(
     }
     const end = template.indexOf('%', index + 1);
     if (end < 0) {
-      output += template.slice(index);
+      if (context.unknownFormatterValuesAreEmpty !== true) output += template.slice(index);
       hasLiteralContent = true;
       break;
     }
     const token = template.slice(index + 1, end);
     const match = /^([A-Z_]+)(?:\(([^()]*)\))?(?::([0-9]+))?$/.exec(token);
     if (!match) {
-      output += template.slice(index, end + 1);
+      if (context.unknownFormatterValuesAreEmpty !== true) output += template.slice(index, end + 1);
       hasLiteralContent = true;
       index = end + 1;
       continue;
@@ -3865,13 +4856,34 @@ function formatHeaderMutationTemplateDetailed(
       replacement = isHttp2Request(context.request) ? 'HTTP/2' : `HTTP/${context.request.httpVersion}`;
     } else if (command === 'PROTOCOL') {
       replacementIsMissing = true;
+    } else if (command === 'START_TIME') {
+      replacementIsMissing = context.startTime === undefined;
+      replacement = context.startTime ?? '';
+    } else if (command === 'DURATION') {
+      replacementIsMissing = context.durationMs === undefined;
+      replacement = context.durationMs === undefined ? '' : String(Math.max(0, Math.round(context.durationMs)));
+    } else if (command === 'BYTES_RECEIVED') {
+      replacementIsMissing = context.bytesReceived === undefined;
+      replacement = context.bytesReceived === undefined ? '' : String(context.bytesReceived);
+    } else if (command === 'BYTES_SENT') {
+      replacementIsMissing = context.bytesSent === undefined;
+      replacement = context.bytesSent === undefined ? '' : String(context.bytesSent);
+    } else if (command === 'UPSTREAM_CLUSTER') {
+      replacementIsMissing = context.upstreamCluster === undefined;
+      replacement = context.upstreamCluster ?? '';
+    } else if (command === 'UPSTREAM_HOST') {
+      replacementIsMissing = context.upstreamHost === undefined;
+      replacement = context.upstreamHost ?? '';
     } else if (command === 'DOWNSTREAM_DIRECT_REMOTE_ADDRESS') {
       const socket = context.request === undefined ? undefined : requestSocket(context.request);
-      replacement = formatterSocketAddress(socket?.remoteAddress, socket?.remotePort);
+      replacement = formatterSocketAddress(
+        socket?.remoteAddress ?? context.downstreamRemote?.address,
+        socket?.remotePort ?? context.downstreamRemote?.port,
+      );
       replacementIsMissing = replacement === '';
     } else if (command === 'DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT') {
       replacement = formatterAddressWithoutPort(
-        context.request === undefined ? undefined : requestSocket(context.request).remoteAddress,
+        context.request === undefined ? context.downstreamRemote?.address : requestSocket(context.request).remoteAddress,
         match[2],
       );
       replacementIsMissing = replacement === '';
@@ -3880,14 +4892,19 @@ function formatHeaderMutationTemplateDetailed(
       replacement = port === undefined ? '' : String(port);
       replacementIsMissing = port === undefined;
     } else if (command === 'DOWNSTREAM_DIRECT_REMOTE_PORT') {
-      replacementIsMissing = true;
+      const port = context.downstreamRemote?.port;
+      replacement = port === undefined ? '' : String(port);
+      replacementIsMissing = port === undefined;
     } else if (command === 'DOWNSTREAM_DIRECT_LOCAL_ADDRESS') {
       const socket = context.request === undefined ? undefined : requestSocket(context.request);
-      replacement = formatterSocketAddress(socket?.localAddress, socket?.localPort);
+      replacement = formatterSocketAddress(
+        socket?.localAddress ?? context.downstreamLocal?.address,
+        socket?.localPort ?? context.downstreamLocal?.port,
+      );
       replacementIsMissing = replacement === '';
     } else if (command === 'DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT') {
       replacement = formatterAddressWithoutPort(
-        context.request === undefined ? undefined : requestSocket(context.request).localAddress,
+        context.request === undefined ? context.downstreamLocal?.address : requestSocket(context.request).localAddress,
         match[2],
       );
       replacementIsMissing = replacement === '';
@@ -3896,7 +4913,9 @@ function formatHeaderMutationTemplateDetailed(
       replacement = port === undefined ? '' : String(port);
       replacementIsMissing = port === undefined;
     } else if (command === 'DOWNSTREAM_DIRECT_LOCAL_PORT') {
-      replacementIsMissing = true;
+      const port = context.downstreamLocal?.port;
+      replacement = port === undefined ? '' : String(port);
+      replacementIsMissing = port === undefined;
     } else if (command === 'DOWNSTREAM_REMOTE_ADDRESS') {
       replacement = formatterSocketAddress(context.downstreamRemote?.address, context.downstreamRemote?.port);
       replacementIsMissing = replacement === '';
@@ -3909,7 +4928,10 @@ function formatHeaderMutationTemplateDetailed(
       replacementIsMissing = port === undefined;
     } else if (command === 'DOWNSTREAM_LOCAL_ADDRESS') {
       const socket = context.request === undefined ? undefined : requestSocket(context.request);
-      replacement = formatterSocketAddress(socket?.localAddress, socket?.localPort);
+      replacement = formatterSocketAddress(
+        socket?.localAddress ?? context.downstreamLocal?.address,
+        socket?.localPort ?? context.downstreamLocal?.port,
+      );
       replacementIsMissing = replacement === '';
     } else if (command === 'DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT') {
       replacement = formatterAddressWithoutPort(
@@ -3922,7 +4944,9 @@ function formatHeaderMutationTemplateDetailed(
       replacement = port === undefined ? '' : String(port);
       replacementIsMissing = port === undefined;
     } else if (command === 'DOWNSTREAM_LOCAL_PORT') {
-      replacementIsMissing = true;
+      const port = context.downstreamLocal?.port;
+      replacement = port === undefined ? '' : String(port);
+      replacementIsMissing = port === undefined;
     } else if (command === 'ROUTE_NAME') {
       replacementIsMissing = context.routeName === undefined;
       replacement = context.routeName ?? '';
@@ -3964,6 +4988,7 @@ const numericJsonFormatterCommands = new Set([
   'DOWNSTREAM_REMOTE_PORT',
   'DOWNSTREAM_LOCAL_PORT',
   'RESPONSE_CODE',
+  'DURATION',
 ]);
 
 function formatSetFilterStateJsonValue(
@@ -4013,6 +5038,86 @@ function formatSetFilterStateJson(
   omitEmptyValues: boolean,
 ): string {
   const value = formatSetFilterStateJsonValue(format, context, omitEmptyValues, true);
+  const serialized = JSON.stringify(value === omittedJsonFormatValue ? {} : value);
+  return `${serialized ?? '{}'}\n`;
+}
+
+function formatProxyProtocolTlvValue(
+  format: NonNullable<Extract<ProxyProtocolTlvConfig, { format: unknown }>['format']>,
+  context: HeaderMutationFormatterContext,
+): string {
+  if (format.formatString !== undefined) {
+    return formatHeaderMutationTemplate(format.formatString, {
+      ...context,
+      missingValueFallback: format.omitEmptyValues ? '' : '-',
+    });
+  }
+  if (format.jsonFormat !== undefined) {
+    return formatSetFilterStateJson(format.jsonFormat, context, format.omitEmptyValues).trimEnd();
+  }
+  return '';
+}
+
+function resolveProxyProtocolTlvs(
+  configured: readonly ProxyProtocolTlvConfig[] | undefined,
+  context: HeaderMutationFormatterContext = { missingValueFallback: '-' },
+  omitEmptyFormattedValues = false,
+): ProxyProtocolTlv[] {
+  const staticTlvs: ProxyProtocolTlv[] = [];
+  const formattedTlvs: ProxyProtocolTlv[] = [];
+  for (const entry of configured ?? []) {
+    if ('value' in entry) {
+      staticTlvs.push({ type: entry.type, value: Buffer.from(entry.value) });
+      continue;
+    }
+    const value = formatProxyProtocolTlvValue(entry.format, context);
+    if (omitEmptyFormattedValues && value.length === 0) continue;
+    formattedTlvs.push({ type: entry.type, value: Buffer.from(value, 'utf8') });
+  }
+  return [...staticTlvs, ...formattedTlvs];
+}
+
+function formatHttpAccessLogJsonValue(
+  value: unknown,
+  context: HeaderMutationFormatterContext,
+  omitEmptyValues: boolean,
+  isRoot = false,
+): FormattedJsonValue {
+  if (value === null) return omitEmptyValues ? omittedJsonFormatValue : null;
+  if (Array.isArray(value)) {
+    const formatted: unknown[] = [];
+    for (const entry of value) {
+      const formattedEntry = formatHttpAccessLogJsonValue(entry, context, omitEmptyValues);
+      if (formattedEntry !== omittedJsonFormatValue) formatted.push(formattedEntry);
+    }
+    return formatted;
+  }
+  if (typeof value === 'object') {
+    const formatted: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
+      const formattedEntry = formatHttpAccessLogJsonValue(entry, context, omitEmptyValues);
+      if (formattedEntry !== omittedJsonFormatValue) formatted[key] = formattedEntry;
+    }
+    if (!isRoot && omitEmptyValues && Object.keys(formatted).length === 0) return omittedJsonFormatValue;
+    return formatted;
+  }
+  if (typeof value !== 'string') return String(value);
+  if (!value.includes('%')) return omitEmptyValues && value === '' ? omittedJsonFormatValue : value;
+
+  const formatted = formatHeaderMutationTemplateDetailed(value, {
+    ...context,
+    missingValueFallback: omitEmptyValues ? '' : '-',
+  });
+  if (formatted.singleOperator?.missing === true && omitEmptyValues) return omittedJsonFormatValue;
+  return formatted.value;
+}
+
+function formatFileAccessLogJson(
+  format: Record<string, unknown>,
+  context: HeaderMutationFormatterContext,
+  omitEmptyValues: boolean,
+): string {
+  const value = formatHttpAccessLogJsonValue(format, context, omitEmptyValues, true);
   const serialized = JSON.stringify(value === omittedJsonFormatValue ? {} : value);
   return `${serialized ?? '{}'}\n`;
 }
@@ -4183,16 +5288,21 @@ function hostHeader(
   ignorePort: boolean,
   alternateHeader?: string,
   effectiveHeaders: IncomingHttpHeaders = request.headers,
+  preferEffectiveHeader = false,
 ): string | undefined {
   let host: string | undefined;
   if (alternateHeader !== undefined) {
-    for (let index = 0; index < request.rawHeaders.length; index += 2) {
-      if (request.rawHeaders[index].toLowerCase() === alternateHeader) {
-        host = request.rawHeaders[index + 1];
-        break;
+    if (preferEffectiveHeader) {
+      host = firstHeaderValue(effectiveHeaders, alternateHeader);
+    } else {
+      for (let index = 0; index < request.rawHeaders.length; index += 2) {
+        if (request.rawHeaders[index].toLowerCase() === alternateHeader) {
+          host = request.rawHeaders[index + 1];
+          break;
+        }
       }
+      host ??= firstHeaderValue(request.headers, alternateHeader);
     }
-    host ??= firstHeaderValue(request.headers, alternateHeader);
     if (host === undefined) return undefined;
   } else {
     const value = authorityHeader(effectiveHeaders);
@@ -4213,7 +5323,7 @@ function hostHeader(
 
 function isLoopbackAddress(address: string): boolean {
   const normalized = address.toLowerCase();
-  return normalized === '::1' || normalized.startsWith('::ffff:127.') || /^127\./.test(normalized);
+  return normalized === '::1' || normalized === '127.0.0.1';
 }
 
 function isHttp2Request(request: ProxyHttpRequest): request is Http2ServerRequest {
@@ -4309,6 +5419,13 @@ function requestSocket(request: ProxyHttpRequest): Socket {
   return isHttp2Request(request) ? request.stream.session?.socket ?? request.socket : request.socket;
 }
 
+function listenerConsidersIpAddressInternal(listener: HttpListener, address: string | undefined): boolean {
+  const internalAddressConfig = listener.internalAddressConfig;
+  if (internalAddressConfig === undefined) return false;
+  if (internalAddressConfig.cidrRanges.length === 0) return ipAddressIsEnvoyInternal(address);
+  return internalAddressConfig.cidrRanges.some((prefix) => ipAddressMatchesPrefix(address, prefix));
+}
+
 function parseForwardedAddress(value: string): FormatterDownstreamAddress | undefined {
   let address = value.trim();
   let port: number | undefined;
@@ -4333,6 +5450,120 @@ function parseForwardedAddress(value: string): FormatterDownstreamAddress | unde
   return { address, ...(port === undefined ? {} : { port }) };
 }
 
+interface OriginalIpDetectionResult {
+  address?: string;
+  allowTrustedAddressChecks: boolean;
+  rejectStatus?: number;
+}
+
+function forwardedForValue(headers: IncomingHttpHeaders): string | undefined {
+  const value = headers['x-forwarded-for'];
+  if (value === undefined) return undefined;
+  return (Array.isArray(value) ? value : [value]).join(',');
+}
+
+function lastAddressFromXff(headers: IncomingHttpHeaders, trustedHops: number): OriginalIpDetectionResult {
+  const originalValue = forwardedForValue(headers);
+  if (originalValue === undefined) return { allowTrustedAddressChecks: false };
+  let xffValue = originalValue;
+  for (let index = 0; index < trustedHops; index += 1) {
+    const lastComma = xffValue.lastIndexOf(',');
+    if (lastComma === -1) return { allowTrustedAddressChecks: false };
+    xffValue = xffValue.slice(0, lastComma);
+  }
+  const lastComma = xffValue.lastIndexOf(',');
+  const address = lastComma !== -1 && lastComma + 1 < xffValue.length
+    ? xffValue.slice(lastComma + 1).trim()
+    : xffValue.trim();
+  if (isIP(address) === 0) return { allowTrustedAddressChecks: false };
+  return {
+    address,
+    allowTrustedAddressChecks: lastComma === -1 && trustedHops === 0,
+  };
+}
+
+function lastNonTrustedAddressFromXff(
+  headers: IncomingHttpHeaders,
+  trustedCidrs: NonNullable<HttpListener['internalAddressConfig']>['cidrRanges'],
+): OriginalIpDetectionResult {
+  const value = forwardedForValue(headers);
+  if (value === undefined) return { allowTrustedAddressChecks: false };
+  const entries = value.split(',');
+  if (entries.length > 20) return { allowTrustedAddressChecks: false };
+  let lastValidAddress: string | undefined;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const address = entries[index].trim();
+    if (isIP(address) === 0) return { allowTrustedAddressChecks: false };
+    lastValidAddress = address;
+    if (!trustedCidrs.some((prefix) => ipAddressMatchesPrefix(address, prefix))) {
+      return {
+        address,
+        allowTrustedAddressChecks: entries.length === 1,
+      };
+    }
+  }
+  return {
+    ...(lastValidAddress === undefined ? {} : { address: lastValidAddress }),
+    allowTrustedAddressChecks: entries.length === 1,
+  };
+}
+
+function appendXffForOriginalIpDetection(request: ProxyHttpRequest, headers: IncomingHttpHeaders): void {
+  const socket = requestSocket(request);
+  if (socket.remoteAddress === undefined) return;
+  const remoteAddress = isLoopbackAddress(socket.remoteAddress) && socket.localAddress
+    ? socket.localAddress
+    : socket.remoteAddress;
+  const priorValue = headers['x-forwarded-for'];
+  const prior = Array.isArray(priorValue) ? priorValue.join(',') : priorValue ?? '';
+  headers['x-forwarded-for'] = prior === '' ? remoteAddress : `${prior},${remoteAddress}`;
+}
+
+function originalIpDetectionResult(
+  request: ProxyHttpRequest,
+  listener: HttpListener,
+  headers: IncomingHttpHeaders = { ...request.headers },
+): OriginalIpDetectionResult {
+  const extensions = listener.originalIpDetectionExtensions?.length
+    ? listener.originalIpDetectionExtensions
+    : [{ kind: 'xff' as const, xffNumTrustedHops: listener.xffNumTrustedHops, skipXffAppend: true }];
+  const downstreamAddress = requestSocket(request).remoteAddress;
+  for (const extension of extensions) {
+    let result: OriginalIpDetectionResult;
+    let skipXffAppend = true;
+    if (extension.kind === 'custom_header') {
+      const headerValue = headers[extension.headerName];
+      const address = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+      if (address !== undefined && isIP(address) !== 0) {
+        return {
+          address,
+          allowTrustedAddressChecks: extension.allowExtensionToSetAddressAsTrusted,
+        };
+      }
+      if (extension.rejectWithStatus !== undefined) {
+        return { allowTrustedAddressChecks: false, rejectStatus: extension.rejectWithStatus };
+      }
+      continue;
+    }
+    if (extension.xffTrustedCidrs !== undefined && extension.xffTrustedCidrs.length > 0) {
+      const remoteIsTrusted = downstreamAddress !== undefined
+        && extension.xffTrustedCidrs.some((prefix) => ipAddressMatchesPrefix(downstreamAddress, prefix));
+      result = remoteIsTrusted
+        ? lastNonTrustedAddressFromXff(headers, extension.xffTrustedCidrs)
+        : { allowTrustedAddressChecks: false };
+      skipXffAppend = remoteIsTrusted ? extension.skipXffAppend : false;
+    } else {
+      result = lastAddressFromXff(headers, extension.xffNumTrustedHops);
+      skipXffAppend = extension.skipXffAppend;
+    }
+    if (!skipXffAppend) appendXffForOriginalIpDetection(request, headers);
+    if (result.address !== undefined) return result;
+  }
+  return {
+    allowTrustedAddressChecks: false,
+  };
+}
+
 function formatterDownstreamRemoteAddress(
   request: ProxyHttpRequest,
   listener: HttpListener,
@@ -4343,6 +5574,10 @@ function formatterDownstreamRemoteAddress(
     ...(directAddress === undefined ? {} : { address: directAddress }),
     ...(socket.remotePort === undefined ? {} : { port: socket.remotePort }),
   };
+  if (!listener.useRemoteAddress) {
+    const detectedAddress = originalIpDetectionResult(request, listener).address;
+    return detectedAddress === undefined ? direct : { address: detectedAddress };
+  }
   const trustedHops = listener.xffNumTrustedHops;
   const offsetFromRight = trustedHops > 0
     ? trustedHops + (listener.useRemoteAddress ? 0 : 1)
@@ -4829,6 +6064,7 @@ function hcmRequestHeaders(
       const remoteAddress = isLoopbackAddress(socket.remoteAddress) && socket.localAddress
         ? socket.localAddress
         : socket.remoteAddress;
+      const forwardedRemoteAddress = remoteAddress;
       const rawPriorValues: string[] = [];
       for (let index = 0; index < request.rawHeaders.length; index += 2) {
         if (request.rawHeaders[index].toLowerCase() === 'x-forwarded-for') rawPriorValues.push(request.rawHeaders[index + 1]);
@@ -4839,7 +6075,7 @@ function hcmRequestHeaders(
         : Array.isArray(priorValue)
           ? priorValue.join(',')
           : priorValue ?? '';
-      headers['x-forwarded-for'] = prior ? `${prior},${remoteAddress}` : remoteAddress;
+      headers['x-forwarded-for'] = prior ? `${prior},${forwardedRemoteAddress}` : forwardedRemoteAddress;
     }
     if (listener.xffNumTrustedHops === 0 || headers['x-forwarded-proto'] === undefined) {
       headers['x-forwarded-proto'] = connectionScheme;
@@ -4855,15 +6091,22 @@ function hcmRequestHeaders(
   if (listener.generateRequestId && (!firstRequestId || (listener.useRemoteAddress && !listener.preserveExternalRequestId))) {
     headers['x-request-id'] = randomUUID();
   }
-  if (listener.appendXForwardedPort && headers['x-forwarded-port'] === undefined && socket.localPort !== undefined) {
+  if (listener.appendXForwardedPort
+    && (headers['x-forwarded-port'] === undefined || (listener.useRemoteAddress && listener.xffNumTrustedHops === 0))
+    && socket.localPort !== undefined) {
     headers['x-forwarded-port'] = String(socket.localPort);
   }
   const requestHasForwardedFor = request.headers['x-forwarded-for'] !== undefined;
-  const remoteIsInternal = (listener.internalAddressConfig?.unixSockets === true && listener.address.kind === 'pipe')
-    || listener.internalAddressConfig?.cidrRanges.some((prefix) =>
-      ipAddressMatchesPrefix(socket.remoteAddress, prefix),
-    ) === true;
-  const internalRequest = listener.useRemoteAddress && !requestHasForwardedFor && remoteIsInternal;
+  const remoteIsInternal = listener.address.kind === 'pipe'
+    ? listener.internalAddressConfig?.unixSockets === true
+    : listenerConsidersIpAddressInternal(listener, socket.remoteAddress);
+  const originalIpDetection = listener.useRemoteAddress
+    ? undefined
+    : originalIpDetectionResult(request, listener, headers);
+  const internalRequest = listener.useRemoteAddress
+    ? !requestHasForwardedFor && remoteIsInternal
+    : originalIpDetection?.allowTrustedAddressChecks === true
+      && listenerConsidersIpAddressInternal(listener, originalIpDetection.address);
   const edgeRequest = listener.useRemoteAddress
     && !internalRequest;
   delete headers['x-envoy-internal'];
@@ -4875,6 +6118,10 @@ function hcmRequestHeaders(
   if (edgeRequest) {
     delete headers['x-envoy-downstream-service-cluster'];
     delete headers['x-envoy-downstream-service-node'];
+    const trustedClientAddress = formatterDownstreamRemoteAddress(request, listener).address;
+    if (trustedClientAddress !== undefined && isIP(trustedClientAddress) !== 0) {
+      headers['x-envoy-external-address'] = trustedClientAddress;
+    }
   }
   if (listener.addUserAgent === true) {
     headers['x-envoy-downstream-service-cluster'] = serviceCluster;
@@ -5110,6 +6357,349 @@ function selectVirtualHostRoute(
   ));
 }
 
+function basicAuthEffectiveRealm(
+  config: BasicAuthConfig,
+  perRouteConfig: BasicAuthPerRouteConfig | undefined,
+  request: ProxyHttpRequest,
+  headers: IncomingHttpHeaders,
+): string {
+  if (perRouteConfig?.disabled === false && perRouteConfig.config.realm !== '') return perRouteConfig.config.realm;
+  if (config.realm !== '') return config.realm;
+  const target = request.url ?? firstHeaderValue(headers, ':path') ?? '';
+  if (/^https?:\/\//i.test(target)) return target.slice(0, 256);
+  const scheme = firstHeaderValue(headers, ':scheme') ?? requestScheme(request, headers);
+  const authority = authorityHeader(headers) || authorityHeader(request.headers);
+  if (request.method === 'CONNECT'
+    && (!isHttp2Request(request) || firstHeaderValue(request.headers, ':protocol') === undefined)) {
+    return `${scheme}://${target || authority}`.slice(0, 256);
+  }
+  const path = target === '' ? '' : target.startsWith('/') || target === '*' ? target : `/${target}`;
+  return `${scheme}://${authority}${path}`.slice(0, 256);
+}
+
+function jwtRequirementForRequest(
+  config: JwtAuthnConfig,
+  perRouteConfig: JwtAuthnPerRouteConfig | undefined,
+  listener: HttpListener,
+  request: ProxyHttpRequest,
+  headers: IncomingHttpHeaders,
+  runtimeLayers: ProxyConfig['runtimeLayers'],
+  dynamicMetadata: ReadonlyMap<string, Record<string, unknown>>,
+  filterState: ReadonlyMap<string, string>,
+  preferEffectiveHeaderMatches: boolean,
+): JwtRequirement | undefined {
+  if (perRouteConfig?.disabled === true) return undefined;
+  if (perRouteConfig?.disabled === false) return config.requirementMap[perRouteConfig.requirementName];
+  const grpcWebFilterEnabled = listener.httpFilters?.some((filter) => filter.kind === 'grpc_web' && filter.enabled) === true;
+  const matchedRule = config.rules.find((rule) => routeMatches(
+    { match: rule.match } as HttpRoute,
+    request,
+    headers,
+    listener.ignorePathParametersInPathMatching,
+    runtimeLayers,
+    grpcWebFilterEnabled,
+    preferEffectiveHeaderMatches,
+    dynamicMetadata,
+    filterState,
+  ));
+  if (matchedRule === undefined) return undefined;
+  if (matchedRule.requirementName !== undefined) return config.requirementMap[matchedRule.requirementName];
+  return matchedRule.requirement;
+}
+
+function jwtRequestTarget(request: ProxyHttpRequest, headers: IncomingHttpHeaders): string {
+  return firstHeaderValue(headers, ':path') ?? request.url ?? '/';
+}
+
+function sanitizeAllJwtOutputHeaders(config: JwtAuthnConfig, headers: IncomingHttpHeaders): void {
+  for (const provider of Object.values(config.providers)) {
+    if (provider.forwardPayloadHeader !== '') delete headers[provider.forwardPayloadHeader];
+    for (const claimToHeader of provider.claimToHeaders) delete headers[claimToHeader.headerName];
+  }
+}
+
+async function verifyJwtProviderTokens(
+  provider: JwtAuthnConfig['providers'][string],
+  headers: IncomingHttpHeaders,
+  requestTarget: string,
+  resolveJwks: JwtJwksResolver,
+  audiencesOverride?: readonly string[],
+): Promise<JwtAuthEvaluation> {
+  const tokens = extractJwtTokens(provider, headers, requestTarget);
+  if (tokens.length === 0) return { kind: 'missing' };
+  const tokenCache = resolveJwks.tokenCacheFor?.(provider);
+  const verified: VerifiedJwtForProvider[] = [];
+  let jwks: ParsedJwks | undefined;
+  for (const source of tokens) {
+    const nowMs = Date.now();
+    let result = tokenCache?.lookup(source.token, provider, audiencesOverride, nowMs, source.headerName, source.parameterName);
+    if (result === undefined) {
+      if (jwks === undefined) {
+        try {
+          jwks = await resolveJwks(provider);
+        } catch (error) {
+          return { kind: 'invalid', detail: error instanceof Error ? error.message : 'JWT JWKS could not be loaded' };
+        }
+      }
+      result = verifyJwtToken(
+        source.token,
+        provider,
+        jwks,
+        audiencesOverride,
+        nowMs,
+        source.headerName,
+        source.parameterName,
+        tokenCache,
+      );
+    }
+    if (result.kind === 'invalid') return result;
+    if (result.kind === 'missing') return result;
+    verified.push({ provider, jwt: result.jwt });
+  }
+  return { kind: 'allowed', verified };
+}
+
+async function verifyAllJwtProviderTokens(
+  config: JwtAuthnConfig,
+  headers: IncomingHttpHeaders,
+  requestTarget: string,
+  allowFailed: boolean,
+  resolveJwks: JwtJwksResolver,
+): Promise<JwtAuthEvaluation> {
+  const candidates = new Map<string, {
+    providers: Map<JwtAuthnConfig['providers'][string], Map<string, ReturnType<typeof extractJwtTokens>[number]>>;
+  }>();
+  for (const provider of Object.values(config.providers)) {
+    const tokens = extractJwtTokens(provider, headers, requestTarget);
+    for (const source of tokens) {
+      let candidate = candidates.get(source.token);
+      if (candidate === undefined) {
+        candidate = { providers: new Map() };
+        candidates.set(source.token, candidate);
+      }
+      const sourceKey = `${source.headerName ?? ''}\u0000${source.parameterName ?? ''}\u0000${source.cookieName ?? ''}`;
+      let sources = candidate.providers.get(provider);
+      if (sources === undefined) {
+        sources = new Map();
+        candidate.providers.set(provider, sources);
+      }
+      sources.set(sourceKey, source);
+    }
+  }
+  if (candidates.size === 0) return { kind: 'missing' };
+  const verified: VerifiedJwtForProvider[] = [];
+  for (const [token, candidate] of candidates) {
+    let accepted: {
+      provider: JwtAuthnConfig['providers'][string];
+      jwt: Extract<JwtVerificationResult, { kind: 'allowed' }>['jwt'];
+    } | undefined;
+    let firstFailure: Extract<JwtAuthEvaluation, { kind: 'invalid' }> | undefined;
+    for (const [provider, sources] of candidate.providers) {
+      let jwks;
+      try {
+        jwks = await resolveJwks(provider);
+      } catch (error) {
+        firstFailure ??= { kind: 'invalid', detail: error instanceof Error ? error.message : 'JWT JWKS could not be loaded' };
+        continue;
+      }
+      for (const source of sources.values()) {
+        const result = verifyJwtToken(token, provider, jwks, undefined, Date.now(), source.headerName, source.parameterName);
+        if (result.kind === 'allowed') {
+          accepted = { provider, jwt: result.jwt };
+          break;
+        }
+        if (result.kind === 'invalid'
+          && (firstFailure === undefined || result.audienceFailure === true && firstFailure.audienceFailure !== true)) {
+          firstFailure = result;
+        }
+      }
+      if (accepted !== undefined) break;
+    }
+    if (accepted === undefined) {
+      if (!allowFailed) return firstFailure ?? { kind: 'invalid', detail: 'Jwt verification failed' };
+      continue;
+    }
+    for (const source of candidate.providers.get(accepted.provider)?.values() ?? []) {
+      verified.push({
+        provider: accepted.provider,
+        jwt: {
+          header: accepted.jwt.header,
+          payload: accepted.jwt.payload,
+          token: accepted.jwt.token,
+          ...(source.headerName === undefined ? {} : { sourceHeaderName: source.headerName }),
+          ...(source.parameterName === undefined ? {} : { sourceParameterName: source.parameterName }),
+          ...(source.cookieName === undefined ? {} : { sourceCookieName: source.cookieName }),
+        },
+      });
+    }
+  }
+  return { kind: 'allowed', verified };
+}
+
+async function evaluateJwtRequirement(
+  config: JwtAuthnConfig,
+  requirement: JwtRequirement,
+  headers: IncomingHttpHeaders,
+  requestTarget: string,
+  resolveJwks: JwtJwksResolver,
+): Promise<JwtAuthEvaluation> {
+  if (requirement.kind === 'none') return { kind: 'allowed', verified: [] };
+  if (requirement.kind === 'provider' || requirement.kind === 'provider_and_audiences') {
+    const provider = config.providers[requirement.providerName];
+    if (provider === undefined) return { kind: 'invalid', detail: `Wrong provider_name: ${requirement.providerName}` };
+    return verifyJwtProviderTokens(
+      provider,
+      headers,
+      requestTarget,
+      resolveJwks,
+      requirement.kind === 'provider_and_audiences' ? requirement.audiences : undefined,
+    );
+  }
+  if (requirement.kind === 'allow_missing') {
+    const result = await verifyAllJwtProviderTokens(config, headers, requestTarget, false, resolveJwks);
+    return result.kind === 'missing' ? { kind: 'allowed', verified: [] } : result;
+  }
+  if (requirement.kind === 'allow_missing_or_failed') {
+    return verifyAllJwtProviderTokens(config, headers, requestTarget, true, resolveJwks);
+  }
+  if (requirement.kind === 'any') {
+    let firstFailure: Extract<JwtAuthEvaluation, { kind: 'invalid' }> | undefined;
+    for (const child of requirement.requirements) {
+      const result = await evaluateJwtRequirement(config, child, headers, requestTarget, resolveJwks);
+      if (result.kind === 'allowed') return result;
+      if (result.kind === 'invalid' && firstFailure === undefined) firstFailure = result;
+    }
+    return firstFailure ?? { kind: 'missing' };
+  }
+  const verified: VerifiedJwtForProvider[] = [];
+  for (const child of requirement.requirements) {
+    const result = await evaluateJwtRequirement(config, child, headers, requestTarget, resolveJwks);
+    if (result.kind !== 'allowed') return result;
+    verified.push(...result.verified);
+  }
+  return { kind: 'allowed', verified };
+}
+
+function setJwtVerifiedMetadata(
+  config: JwtAuthnConfig,
+  verified: readonly VerifiedJwtForProvider[],
+  dynamicMetadata: Map<string, Record<string, unknown>>,
+): void {
+  for (const { provider, jwt } of verified) {
+    if (provider.headerInMetadata === '' && provider.payloadInMetadata === '') continue;
+    const current = dynamicMetadata.get(config.metadataNamespace) ?? {};
+    dynamicMetadata.set(config.metadataNamespace, {
+      ...current,
+      ...(provider.headerInMetadata === '' ? {} : { [provider.headerInMetadata]: jwt.header }),
+      ...(provider.payloadInMetadata === '' ? {} : {
+        [provider.payloadInMetadata]: normalizeJwtPayloadForMetadata(jwt.payload, provider.spaceDelimitedClaims),
+      }),
+    });
+  }
+}
+
+function normalizeJwtPayloadForMetadata(
+  payload: Record<string, unknown>,
+  spaceDelimitedClaims: readonly string[],
+): Record<string, unknown> {
+  if (spaceDelimitedClaims.length === 0) return payload;
+  const normalized = { ...payload };
+  for (const claim of spaceDelimitedClaims) {
+    const value = payload[claim];
+    if (typeof value === 'string') normalized[claim] = value.split(' ').filter((part) => part !== '');
+  }
+  return normalized;
+}
+
+function removeJwtQueryParameter(target: string, name: string): string {
+  const queryIndex = target.indexOf('?');
+  if (queryIndex < 0) return target;
+  const fragmentIndex = target.indexOf('#', queryIndex);
+  const suffix = fragmentIndex < 0 ? '' : target.slice(fragmentIndex);
+  const query = target.slice(queryIndex + 1, fragmentIndex < 0 ? undefined : fragmentIndex);
+  const retained = query.split('&').filter((pair) => {
+    if (pair === '') return false;
+    const separator = pair.indexOf('=');
+    const encodedName = separator < 0 ? pair : pair.slice(0, separator);
+    try {
+      return decodeURIComponent(encodedName.replace(/\+/g, ' ')) !== name;
+    } catch {
+      return true;
+    }
+  });
+  return `${target.slice(0, queryIndex)}${retained.length === 0 ? '' : `?${retained.join('&')}`}${suffix}`;
+}
+
+function jwtClaimAtPath(payload: Record<string, unknown>, path: readonly string[]): unknown {
+  let value: unknown = payload;
+  for (const segment of path) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value) || !Object.hasOwn(value, segment)) return undefined;
+    value = (value as Record<string, unknown>)[segment];
+  }
+  return value;
+}
+
+function jwtClaimHeaderValue(value: unknown): string | undefined {
+  if (typeof value === 'string') return value === '' ? undefined : value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return undefined;
+    if (value >= 0 && value < 18_446_744_073_709_551_616 && Number.isInteger(value)) return BigInt(value).toString();
+    return value.toFixed(6);
+  }
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'object' && value !== null) {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? undefined : Buffer.from(serialized, 'utf8').toString('base64');
+  }
+  return undefined;
+}
+
+function applyVerifiedJwtRequestChanges(
+  verified: readonly VerifiedJwtForProvider[],
+  headers: IncomingHttpHeaders,
+  requestTarget: string,
+): string {
+  let target = requestTarget;
+  for (const { provider, jwt } of verified) {
+    if (provider.forwardPayloadHeader !== '') {
+      const payloadSegment = jwt.token.split('.')[1] ?? '';
+      headers[provider.forwardPayloadHeader] = provider.padForwardPayloadHeader
+        ? `${payloadSegment}${'='.repeat((4 - payloadSegment.length % 4) % 4)}`
+        : payloadSegment;
+    }
+    for (const claimToHeader of provider.claimToHeaders) {
+      const claimValue = jwtClaimHeaderValue(jwtClaimAtPath(jwt.payload, claimToHeader.claimPath));
+      if (claimValue === undefined) continue;
+      const existing = headers[claimToHeader.headerName];
+      if (existing === undefined) headers[claimToHeader.headerName] = claimValue;
+      else headers[claimToHeader.headerName] = Array.isArray(existing) ? [...existing, claimValue] : [existing, claimValue];
+    }
+    if (provider.forward) continue;
+    if (jwt.sourceHeaderName !== undefined) delete headers[jwt.sourceHeaderName];
+    if (jwt.sourceParameterName !== undefined) target = removeJwtQueryParameter(target, jwt.sourceParameterName);
+  }
+  if (target !== requestTarget) headers[':path'] = target;
+  return target;
+}
+
+function jwtAuthReply(
+  config: JwtAuthnConfig,
+  result: Extract<JwtAuthEvaluation, { kind: 'missing' | 'invalid' }>,
+  request: ProxyHttpRequest,
+  headers: IncomingHttpHeaders,
+): JwtAuthReply {
+  const audienceFailure = result.kind === 'invalid' && result.audienceFailure === true;
+  const status = audienceFailure ? 403 : 401;
+  const bodyText = result.kind === 'missing' ? 'Jwt is missing' : result.detail;
+  if (config.stripFailureResponse) return { status, body: Buffer.alloc(0) };
+  const target = request.url ?? firstHeaderValue(headers, ':path') ?? '';
+  const realm = /^https?:\/\//i.test(target)
+    ? target.slice(0, 256)
+    : `${firstHeaderValue(headers, ':scheme') ?? requestScheme(request, headers)}://${authorityHeader(headers) || authorityHeader(request.headers)}${target.startsWith('/') || target === '*' ? target : `/${target}`}`.slice(0, 256);
+  const challenge = `Bearer realm="${escapeBasicAuthRealm(realm)}"${result.kind === 'missing' ? '' : ', error="invalid_token"'}`;
+  return { status, body: Buffer.from(bodyText), challenge };
+}
+
 interface HttpRequestFilterPreview {
   headers: IncomingHttpHeaders;
   dynamicMetadata: Map<string, Record<string, unknown>>;
@@ -5117,12 +6707,16 @@ interface HttpRequestFilterPreview {
   preferEffectiveHeaderMatches: boolean;
   ipTaggingRuntimeEnabled: Map<HttpFilterConfig, boolean>;
   credentialDenied: boolean;
+  basicAuthDenied: boolean;
+  jwtAuthDenied: boolean;
   bufferedRequestBody?: Buffer;
   bufferFailure?: Exclude<BufferRequestBodyResult, { kind: 'buffered' }>;
   jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig;
+  basicAuthPerRouteConfig?: BasicAuthPerRouteConfig;
+  jwtAuthnPerRouteConfig?: JwtAuthnPerRouteConfig;
 }
 
-function previewRequestHttpFilters(
+async function previewRequestHttpFilters(
   listener: HttpListener,
   request: ProxyHttpRequest,
   headers: IncomingHttpHeaders,
@@ -5132,7 +6726,10 @@ function previewRequestHttpFilters(
   bufferedRequestBody?: Buffer,
   bodyBufferFailed = false,
   jsonToMetadataPerRouteConfig?: JsonToMetadataPerRouteConfig,
-): HttpRequestFilterPreview {
+  basicAuthPerRouteConfig?: BasicAuthPerRouteConfig,
+  jwtAuthnPerRouteConfig?: JwtAuthnPerRouteConfig,
+  resolveJwks?: JwtJwksResolver,
+): Promise<HttpRequestFilterPreview> {
   const configuredHttpFilters = upgradeFilterConfig(listener, upgradeType)?.filters ?? listener.httpFilters;
   const hasRequestPath = request.method !== 'CONNECT'
     || isHttp2Request(request) && firstHeaderValue(request.headers, ':protocol') !== undefined;
@@ -5140,8 +6737,9 @@ function previewRequestHttpFilters(
     ...headers,
     ...(hasRequestPath && request.url !== undefined ? { ':path': request.url } : {}),
   };
-  let preferEffectiveHeaderMatches = request.headers['x-envoy-ip-tags'] !== undefined
-    && headers['x-envoy-ip-tags'] === undefined;
+  let preferEffectiveHeaderMatches = headers['x-envoy-internal'] !== request.headers['x-envoy-internal']
+    || (listener.internalOnlyHeaders ?? []).some((headerName) => headers[headerName] !== request.headers[headerName])
+    || request.headers['x-envoy-ip-tags'] !== undefined && headers['x-envoy-ip-tags'] === undefined;
   let dynamicMetadata = new Map<string, Record<string, unknown>>();
   let previewBody = bufferedRequestBody;
   let previewBodyBufferFailed = bodyBufferFailed;
@@ -5150,9 +6748,12 @@ function previewRequestHttpFilters(
   let routeFilterState = new Map<string, string>();
   const ipTaggingRuntimeEnabled = new Map<HttpFilterConfig, boolean>();
   let credentialDenied = false;
+  let basicAuthDenied = false;
+  let jwtAuthDenied = false;
   const downstreamRemote = formatterDownstreamRemoteAddress(request, listener);
   const remoteAddress = downstreamRemote.address;
   for (const configuredFilter of configuredHttpFilters ?? []) {
+    if (basicAuthDenied || jwtAuthDenied) break;
     const filter = resolveHttpFilterRuntime(configuredFilter, runtimeLayers ?? []);
     if (filter.kind === 'router') break;
     if ('enabled' in filter && !filter.enabled) {
@@ -5227,6 +6828,70 @@ function previewRequestHttpFilters(
       if (Array.isArray(currentValue) || currentValue !== injectedValue) preferEffectiveHeaderMatches = true;
       credentialDenied = result.denied;
       if (credentialDenied) break;
+    } else if (filter.kind === 'basic_auth') {
+      if (basicAuthPerRouteConfig?.disabled === true) continue;
+      const usersSource = basicAuthPerRouteConfig?.disabled === false
+        ? basicAuthPerRouteConfig.config.users
+        : filter.config.users;
+      const authorization = firstHeaderValue(effectiveHeaders, filter.config.authenticationHeader || 'authorization');
+      const users = await loadBasicAuthUsers(usersSource);
+      const result = checkBasicAuthCredentials(users, authorization);
+      if ((result.kind === 'missing' || result.kind === 'invalid_scheme') && filter.config.allowMissing) continue;
+      if (result.kind !== 'allowed') {
+        basicAuthDenied = true;
+        break;
+      }
+      if (filter.config.forwardUsernameHeader !== '') {
+        effectiveHeaders[filter.config.forwardUsernameHeader] = result.username;
+        preferEffectiveHeaderMatches = true;
+      }
+      if (filter.config.emitDynamicMetadata) {
+        dynamicMetadata.set(filter.config.metadataNamespace, { username: result.username });
+      }
+    } else if (filter.kind === 'jwt_authn') {
+      sanitizeAllJwtOutputHeaders(filter.config, effectiveHeaders);
+      if (jwtAuthnPerRouteConfig?.disabled === true) continue;
+      if (filter.config.bypassCorsPreflight
+        && request.method === 'OPTIONS'
+        && firstHeaderValue(effectiveHeaders, 'origin') !== undefined
+        && firstHeaderValue(effectiveHeaders, 'access-control-request-method') !== undefined) continue;
+      const requirement = jwtRequirementForRequest(
+        filter.config,
+        jwtAuthnPerRouteConfig,
+        listener,
+        request,
+        effectiveHeaders,
+        runtimeLayers,
+        dynamicMetadata,
+        routeFilterState,
+        preferEffectiveHeaderMatches,
+      );
+      if (requirement === undefined) {
+        if (jwtAuthnPerRouteConfig?.disabled === false
+          && filter.config.requirementMap[jwtAuthnPerRouteConfig.requirementName] === undefined) {
+          jwtAuthDenied = true;
+        } else {
+          continue;
+        }
+      } else {
+        const result = await evaluateJwtRequirement(
+          filter.config,
+          requirement,
+          effectiveHeaders,
+          jwtRequestTarget(request, effectiveHeaders),
+          resolveJwks ?? loadConfiguredJwtProviderJwks,
+        );
+        if (result.kind !== 'allowed') {
+          jwtAuthDenied = true;
+          break;
+        }
+        setJwtVerifiedMetadata(filter.config, result.verified, dynamicMetadata);
+        applyVerifiedJwtRequestChanges(result.verified, effectiveHeaders, jwtRequestTarget(request, effectiveHeaders));
+        if (result.verified.some(({ provider }) => provider.forwardPayloadHeader !== ''
+          || provider.claimToHeaders.length > 0 || !provider.forward)) {
+          preferEffectiveHeaderMatches = true;
+        }
+      }
     } else if (filter.kind === 'grpc_http1_bridge') {
       const requestPath = firstHeaderValue(effectiveHeaders, ':path');
       const upgradedProtobuf = filter.config.upgradeProtobufToGrpc
@@ -5286,6 +6951,8 @@ function previewRequestHttpFilters(
     preferEffectiveHeaderMatches,
     ipTaggingRuntimeEnabled,
     credentialDenied,
+    basicAuthDenied,
+    jwtAuthDenied,
     ...(bufferedRequestBody === undefined ? {} : { bufferedRequestBody }),
   };
 }
@@ -5325,6 +6992,7 @@ async function previewRequestHttpFiltersWithBody(
   runtimeLayers: ProxyConfig['runtimeLayers'],
   credentialValues: ReadonlyMap<string, Buffer>,
   upgradeType?: string,
+  resolveJwks?: JwtJwksResolver,
 ): Promise<HttpRequestFilterPreview> {
   let bufferedRequestBody: Buffer | undefined;
   let bufferFailure: Exclude<BufferRequestBodyResult, { kind: 'buffered' }> | undefined;
@@ -5338,7 +7006,7 @@ async function previewRequestHttpFiltersWithBody(
     if (result.kind === 'buffered') bufferedRequestBody = result.body;
     else bufferFailure = result;
   }
-  const preview = previewRequestHttpFilters(
+  const preview = await previewRequestHttpFilters(
     listener,
     request,
     headers,
@@ -5347,12 +7015,16 @@ async function previewRequestHttpFiltersWithBody(
     upgradeType,
     bufferedRequestBody,
     bufferFailure !== undefined,
+    undefined,
+    undefined,
+    undefined,
+    resolveJwks,
   );
   if (bufferFailure !== undefined) preview.bufferFailure = bufferFailure;
   return preview;
 }
 
-function refreshRouteForJsonToMetadataPerRouteConfig(
+async function refreshRouteForJsonToMetadataPerRouteConfig(
   listener: HttpListener,
   request: ProxyHttpRequest,
   headers: IncomingHttpHeaders,
@@ -5362,7 +7034,8 @@ function refreshRouteForJsonToMetadataPerRouteConfig(
   virtualHost: VirtualHost | undefined,
   initialRoute: HttpRoute | undefined,
   upgradeType?: string,
-): { preview: HttpRequestFilterPreview; route: HttpRoute | undefined; weightedCluster: WeightedCluster | undefined } {
+  resolveJwks?: JwtJwksResolver,
+): Promise<{ preview: HttpRequestFilterPreview; route: HttpRoute | undefined; weightedCluster: WeightedCluster | undefined }> {
   const initialWeightedCluster = initialRoute?.action.kind === 'weighted_clusters'
     ? selectWeightedCluster(initialRoute.action, preview.headers, request, initialRoute.hashPolicies ?? [], runtimeLayers)
     : undefined;
@@ -5372,10 +7045,22 @@ function refreshRouteForJsonToMetadataPerRouteConfig(
     virtualHost?.jsonToMetadataPerRouteConfig,
     listener.jsonToMetadataPerRouteConfig,
   ].find((config): config is JsonToMetadataPerRouteConfig => config !== undefined);
-  if (jsonToMetadataPerRouteConfig === undefined) {
+  const basicAuthPerRouteConfig = [
+    initialWeightedCluster?.basicAuthPerRouteConfig,
+    initialRoute?.basicAuthPerRouteConfig,
+    virtualHost?.basicAuthPerRouteConfig,
+    listener.basicAuthPerRouteConfig,
+  ].find((config): config is BasicAuthPerRouteConfig => config !== undefined);
+  const jwtAuthnPerRouteConfig = [
+    initialWeightedCluster?.jwtAuthnPerRouteConfig,
+    initialRoute?.jwtAuthnPerRouteConfig,
+    virtualHost?.jwtAuthnPerRouteConfig,
+    listener.jwtAuthnPerRouteConfig,
+  ].find((config): config is JwtAuthnPerRouteConfig => config !== undefined);
+  if (jsonToMetadataPerRouteConfig === undefined && basicAuthPerRouteConfig === undefined && jwtAuthnPerRouteConfig === undefined) {
     return { preview, route: initialRoute, weightedCluster: initialWeightedCluster };
   }
-  const refreshedPreview = previewRequestHttpFilters(
+  const refreshedPreview = await previewRequestHttpFilters(
     listener,
     request,
     headers,
@@ -5385,8 +7070,13 @@ function refreshRouteForJsonToMetadataPerRouteConfig(
     preview.bufferedRequestBody,
     preview.bufferFailure !== undefined,
     jsonToMetadataPerRouteConfig,
+    basicAuthPerRouteConfig,
+    jwtAuthnPerRouteConfig,
+    resolveJwks,
   );
-  refreshedPreview.jsonToMetadataPerRouteConfig = jsonToMetadataPerRouteConfig;
+  if (jsonToMetadataPerRouteConfig !== undefined) refreshedPreview.jsonToMetadataPerRouteConfig = jsonToMetadataPerRouteConfig;
+  if (basicAuthPerRouteConfig !== undefined) refreshedPreview.basicAuthPerRouteConfig = basicAuthPerRouteConfig;
+  if (jwtAuthnPerRouteConfig !== undefined) refreshedPreview.jwtAuthnPerRouteConfig = jwtAuthnPerRouteConfig;
   if (preview.bufferFailure !== undefined) refreshedPreview.bufferFailure = preview.bufferFailure;
   const route = selectVirtualHostRoute(
     virtualHost,
@@ -5668,7 +7358,9 @@ function connectErrorResponse(
   corsContext?: CorsRequestContext,
   rawBody?: Buffer,
   grpcStatus?: number,
+  extraResponseHeaders?: IncomingHttpHeaders,
 ): void {
+  cancelBufferedRequestBodyContinuation(corsContext);
   if (socket.destroyed) return;
   const body = rawBody ?? Buffer.from(message.length > 0 ? `${message}\n` : '');
   const grpcFaultReply = grpcStatus !== undefined;
@@ -5687,6 +7379,7 @@ function connectErrorResponse(
       : body.length > 0 ? { 'content-type': 'text/plain; charset=utf-8' } : {}),
     ...(corsContext?.localRateLimitResponseFilter === undefined ? {} : { 'x-envoy-ratelimited': 'true' }),
     'content-length': String(responseBody.length),
+    ...(extraResponseHeaders ?? {}),
   }, filterContext, outputStatus, undefined, responseBody.length), requestHeaders, listener), listener);
   socket.write(serializeHttp1Response(outputStatus, stripHopByHop(headers), undefined, true));
   pipeBufferedResponseBody(responseBody, socket, filterContext);
@@ -5700,6 +7393,14 @@ function stripHopByHop(headers: IncomingHttpHeaders): IncomingHttpHeaders {
   }
   for (const name of hopByHopHeaders) delete output[name];
   return output;
+}
+
+function cancelBufferedRequestBodyContinuation(context: CorsRequestContext | undefined): void {
+  if (context === undefined || context.bufferedRequestBodyContinuation === undefined) return;
+  const continuation = context.bufferedRequestBodyContinuation;
+  context.bufferedRequestBodyContinuation = undefined;
+  continuation.errorHandler = undefined;
+  continuation.cancel();
 }
 
 function requestUpgradeType(request: IncomingMessage): string | undefined {
@@ -5735,6 +7436,7 @@ function socketHttpResponse(
   body: Uint8Array,
   context?: CorsRequestContext,
 ): void {
+  cancelBufferedRequestBodyContinuation(context);
   if (socket.destroyed) return;
   socket.write(serializeHttp1Response(status, stripHopByHop(headers), undefined, true));
   pipeBufferedResponseBody(body, socket, context);
@@ -5900,6 +7602,65 @@ function headerKeyMatches(matcher: HeaderKeyMatcher, headerName: string): boolea
   return stringMatches(matcher.kind, actual, expected);
 }
 
+function extAuthzHeaderMatches(matcher: HeaderKeyMatcher, headerName: string): boolean {
+  if (matcher.kind === 'regex') return safeRegexMatches(matcher.regex!, headerName.toLowerCase());
+  return headerKeyMatches({ ...matcher, ignoreCase: true }, headerName.toLowerCase());
+}
+
+function extAuthzShouldClearRouteCache(
+  config: ExtAuthzConfig,
+  mutatedHeaderNames: readonly string[],
+  hasQueryParameterMutations: boolean,
+): boolean {
+  if (!config.clearRouteCache) return false;
+  if (hasQueryParameterMutations) return true;
+  if (mutatedHeaderNames.length === 0) return false;
+  if (config.clearRouteCacheHeaders.length === 0) return true;
+  const routeMatchingHeaders = new Set(config.clearRouteCacheHeaders.map((name) => name.toLowerCase()));
+  return mutatedHeaderNames.some((name) => routeMatchingHeaders.has(name.toLowerCase()));
+}
+
+function extAuthzReplyHeaders(headers: readonly ExtAuthzResponseHeader[]): IncomingHttpHeaders {
+  let output: IncomingHttpHeaders = {};
+  for (const header of headers) {
+    output = applyExtAuthzResponseHeader(output, header);
+  }
+  return output;
+}
+
+function removeExtAuthzRequestHeader(headers: IncomingHttpHeaders, name: string): void {
+  const normalized = name.toLowerCase();
+  if (normalized === 'host' || normalized.startsWith(':')) return;
+  delete headers[normalized];
+}
+
+function applyExtAuthzResponseHeader(
+  headers: IncomingHttpHeaders,
+  header: ExtAuthzResponseHeader,
+): IncomingHttpHeaders {
+  const action = header.appendAction ?? (header.append ? 'APPEND_IF_EXISTS_OR_ADD' : 'OVERWRITE_IF_EXISTS_OR_ADD');
+  const exists = firstHeaderValue(headers, header.key) !== undefined;
+  if (action === 'ADD_IF_ABSENT') return exists ? headers : { ...headers, [header.key]: header.value };
+  if (action === 'OVERWRITE_IF_EXISTS') return exists ? { ...headers, [header.key]: header.value } : headers;
+  if (action === 'APPEND_IF_EXISTS_OR_ADD') return appendHttpResponseHeader(headers, header.key, header.value);
+  return { ...headers, [header.key]: header.value };
+}
+
+function extAuthzHttpDeniedHeaders(
+  headers: readonly ExtAuthzResponseHeader[],
+  allowedHeaders: readonly HeaderKeyMatcher[] | undefined,
+): IncomingHttpHeaders {
+  const alwaysAllowed = new Set([':path', ':status', 'content-length', 'www-authenticate', 'location']);
+  const allowEverythingExceptHost = (allowedHeaders?.length ?? 0) === 0;
+  const selected = headers.filter((header) => {
+    if (header.key === 'host') return false;
+    return allowEverythingExceptHost
+      || alwaysAllowed.has(header.key)
+      || allowedHeaders?.some((matcher) => extAuthzHeaderMatches(matcher, header.key)) === true;
+  });
+  return extAuthzReplyHeaders(selected);
+}
+
 function applyRequestMirrorHeaderMutations(
   headers: IncomingHttpHeaders,
   mutations: RequestMirrorHeaderMutation[],
@@ -5956,6 +7717,228 @@ function applyRequestIdResponse(
     return { ...headers, 'x-request-id': value };
   }
   return headers;
+}
+
+function createRequestTraceContext(
+  listener: HttpListener,
+  headers: IncomingHttpHeaders,
+  runtimeLayers: RuntimeLayerConfig[] | undefined,
+  requestMethod: string,
+  requestPath: string,
+  xraySampler: XRaySamplingStrategy | undefined,
+): HttpTraceContext | undefined {
+  const tracing = listener.tracing;
+  const provider = tracing?.provider;
+  if (tracing === undefined || provider === undefined
+    || (provider.serviceCluster === undefined && provider.kind !== 'xray')) return undefined;
+  if (provider.kind === 'xray') {
+    const incoming = parseXRayTraceContext(headers);
+    const authority = firstHeaderValue(headers, ':authority') ?? firstHeaderValue(headers, 'host') ?? '';
+    let host = authority;
+    try {
+      if (authority !== '') host = new URL(`http://${authority}`).hostname;
+    } catch {
+      host = authority;
+    }
+    let urlPath = requestPath.split('?', 1)[0] || '/';
+    try {
+      urlPath = new URL(requestPath, 'http://envoy.invalid').pathname;
+    } catch {
+      urlPath = urlPath || '/';
+    }
+    const sampled = incoming?.sampled
+      ?? xraySampler?.shouldSample(host, requestMethod, urlPath)
+      ?? false;
+    const context = createHttpTraceContext(undefined, undefined, sampled);
+    context.traceId = incoming?.traceId ?? createXRayTraceId(Number(context.startTimeUnixNano / 1_000_000n));
+    if (incoming?.parentSpanId !== undefined) context.parentSpanId = incoming.parentSpanId;
+    context.traceDecisionLocked = true;
+    applyRequestTraceContext(headers, tracing, context);
+    return context;
+  }
+  const zipkin = provider.kind === 'zipkin' ? provider : undefined;
+  const datadogHeadersContext = provider.kind === 'datadog' ? parseDatadogTraceContext(headers) : undefined;
+  const b3Context = zipkin === undefined ? undefined : parseB3TraceContext(headers);
+  const hasB3SpanContext = b3Context?.traceId !== undefined && b3Context.spanId !== undefined;
+  const hasDatadogHeaderSpanContext = datadogHeadersContext?.traceId !== undefined && datadogHeadersContext.parentSpanId !== undefined;
+  const useW3cPropagation = zipkin === undefined || zipkin.traceContextOption === 'USE_B3_WITH_W3C_PROPAGATION';
+  const traceParent = hasB3SpanContext || hasDatadogHeaderSpanContext || !useW3cPropagation ? undefined : headers.traceparent;
+  const parentTraceParent = Array.isArray(traceParent)
+    ? traceParent.length === 1 ? traceParent[0] : undefined
+    : traceParent;
+  const parent = parseTraceParent(parentTraceParent);
+  const rawTraceState = useW3cPropagation ? headers.tracestate : undefined;
+  const traceStateValue = Array.isArray(rawTraceState) ? rawTraceState.join(',') : rawTraceState;
+  const traceState = provider.kind === 'datadog'
+    ? parseTraceState(traceStateValue)
+    : parent === undefined ? undefined : parseTraceState(traceStateValue);
+  const datadog = provider.kind === 'datadog' ? parseDatadogTraceContext(headers, traceState) : undefined;
+  const hasDatadogSpanContext = datadog?.traceId !== undefined && datadog.parentSpanId !== undefined;
+  const internalRequest = firstHeaderValue(headers, 'x-envoy-internal') === 'true';
+  const forceTrace = internalRequest && headers['x-envoy-force-trace'] !== undefined;
+  if (!internalRequest) delete headers['x-envoy-force-trace'];
+  const clientTraceRequested = firstHeaderValue(headers, 'x-client-trace-id') !== undefined;
+  const clientFraction = runtimeFractionPerMillion(runtimeLayers ?? [], 'tracing.client_enabled', tracing.clientSamplingFraction);
+  const randomFraction = runtimeFractionPerMillion(runtimeLayers ?? [], 'tracing.random_sampling', tracing.randomSamplingFraction);
+  const overallFraction = runtimeFractionPerMillion(runtimeLayers ?? [], 'tracing.global_enabled', tracing.overallSamplingFraction);
+  const samplingValue = traceSamplingValue(firstHeaderValue(headers, 'x-request-id'));
+  const samplingMatches = (fraction: number): boolean => samplingValue !== undefined && samplingValue * 100 < fraction;
+  const requestedSample = (clientTraceRequested && samplingMatches(clientFraction))
+    || forceTrace
+    || samplingMatches(randomFraction);
+  const sampled = datadog?.samplingPriority !== undefined
+    ? datadog.samplingPriority > 0
+    : b3Context?.sampled
+      ?? (provider.kind === 'datadog' && parent !== undefined
+        ? parent.sampled
+        : requestedSample && samplingMatches(overallFraction));
+  const context = createHttpTraceContext(parentTraceParent, traceState, sampled, zipkin === undefined
+    ? {}
+    : {
+      traceIdBytes: zipkin.traceId128Bit === true ? 16 : 8,
+      timestampTraceIds: zipkin.timestampTraceIds === true,
+    });
+  if (hasDatadogSpanContext) {
+    context.traceId = Buffer.from(datadog.traceId!);
+    context.parentSpanId = Buffer.from(datadog.parentSpanId!);
+    context.samplingPriority = datadog.samplingPriority;
+    context.origin = datadog.origin;
+    context.datadogTags = datadog.tags === undefined ? undefined : { ...datadog.tags };
+    context.traceDecisionLocked = datadog.samplingPriority !== undefined;
+  } else if (hasB3SpanContext) {
+    context.traceId = Buffer.from(b3Context.traceId!);
+    if (zipkin?.sharedSpanContext !== false) {
+      context.spanId = Buffer.from(b3Context.spanId!);
+      context.parentSpanId = b3Context.parentSpanId === undefined ? undefined : Buffer.from(b3Context.parentSpanId);
+      context.shared = true;
+    } else {
+      context.parentSpanId = Buffer.from(b3Context.spanId!);
+      context.shared = false;
+    }
+    context.debug = b3Context.debug === true;
+    context.traceDecisionLocked = b3Context.sampled !== undefined;
+  } else if (parent !== undefined && zipkin !== undefined) {
+    context.sampled = parent.sampled;
+    context.traceDecisionLocked = true;
+    if (zipkin.sharedSpanContext !== false) {
+      context.spanId = Buffer.from(parent.parentSpanId);
+      context.parentSpanId = undefined;
+      context.shared = true;
+    } else {
+      context.parentSpanId = Buffer.from(parent.parentSpanId);
+      context.shared = false;
+    }
+  } else if (b3Context?.sampled !== undefined) {
+    context.traceDecisionLocked = true;
+  } else if (provider.kind === 'datadog' && parent !== undefined) {
+    context.samplingPriority = parent.sampled ? 1 : 0;
+    context.traceDecisionLocked = true;
+  }
+  if (datadog !== undefined) {
+    context.samplingPriority = datadog.samplingPriority ?? context.samplingPriority;
+    context.origin = datadog.origin;
+    context.datadogTags = datadog.tags === undefined ? undefined : { ...datadog.tags };
+  }
+  context.forceTrace = forceTrace;
+  applyRequestTraceContext(headers, tracing, context);
+  return context;
+}
+
+function applyRequestTraceContext(
+  headers: IncomingHttpHeaders,
+  tracing: HttpTracingConfig | undefined,
+  context: HttpTraceContext | undefined,
+): void {
+  if (tracing?.noContextPropagation === true) {
+    delete headers.traceparent;
+    delete headers.tracestate;
+    delete headers.b3;
+    delete headers['x-b3-traceid'];
+    delete headers['x-b3-spanid'];
+    delete headers['x-b3-parentspanid'];
+    delete headers['x-b3-sampled'];
+    delete headers['x-b3-flags'];
+    delete headers['x-datadog-trace-id'];
+    delete headers['x-datadog-parent-id'];
+    delete headers['x-datadog-sampling-priority'];
+    delete headers['x-datadog-origin'];
+    delete headers['x-datadog-tags'];
+    delete headers['x-amzn-trace-id'];
+    return;
+  }
+  if (context === undefined) return;
+  if (tracing?.provider?.kind === 'xray') {
+    headers['x-amzn-trace-id'] = xRayTraceHeader(context);
+    return;
+  }
+  if (tracing?.provider?.kind === 'datadog') {
+    Object.assign(headers, datadogTraceHeaders(context));
+    headers.traceparent = traceParentHeader(context);
+    headers.tracestate = datadogTraceState(context);
+    delete headers.b3;
+    delete headers['x-b3-traceid'];
+    delete headers['x-b3-spanid'];
+    delete headers['x-b3-parentspanid'];
+    delete headers['x-b3-sampled'];
+    delete headers['x-b3-flags'];
+    return;
+  }
+  if (tracing?.provider?.kind === 'zipkin') {
+    Object.assign(headers, b3TraceHeaders(context));
+    if (tracing.provider.traceContextOption === 'USE_B3_WITH_W3C_PROPAGATION') {
+      headers.traceparent = traceParentHeader(context);
+      if (context.traceState === undefined) delete headers.tracestate;
+      else headers.tracestate = context.traceState;
+    } else {
+      delete headers.traceparent;
+      delete headers.tracestate;
+    }
+    delete headers.b3;
+    delete headers['x-b3-parentspanid'];
+    return;
+  }
+  headers.traceparent = traceParentHeader(context);
+  if (context.traceState === undefined) delete headers.tracestate;
+  else headers.tracestate = context.traceState;
+}
+
+function applyResolvedRouteTraceConfig(
+  listener: HttpListener,
+  route: HttpRoute | undefined,
+  headers: IncomingHttpHeaders,
+  context: HttpTraceContext | undefined,
+  runtimeLayers: RuntimeLayerConfig[] | undefined,
+): void {
+  const tracing = listener.tracing;
+  if (tracing === undefined || context === undefined) return;
+  const routeTracing: HttpRouteTracingConfig | undefined = route?.tracing;
+  const samplingValue = traceSamplingValue(firstHeaderValue(headers, 'x-request-id'));
+  const samplingMatches = (fraction: number): boolean => samplingValue !== undefined && samplingValue * 100 < fraction;
+  const clientFraction = runtimeFractionPerMillion(
+    runtimeLayers ?? [],
+    'tracing.client_enabled',
+    routeTracing?.clientSamplingFraction ?? tracing.clientSamplingFraction,
+  );
+  const randomFraction = runtimeFractionPerMillion(
+    runtimeLayers ?? [],
+    'tracing.random_sampling',
+    routeTracing?.randomSamplingFraction ?? tracing.randomSamplingFraction,
+  );
+  const overallFraction = runtimeFractionPerMillion(
+    runtimeLayers ?? [],
+    'tracing.global_enabled',
+    routeTracing?.overallSamplingFraction ?? tracing.overallSamplingFraction,
+  );
+  const clientTraceRequested = firstHeaderValue(headers, 'x-client-trace-id') !== undefined;
+  const requestedSample = (clientTraceRequested && samplingMatches(clientFraction))
+    || context.forceTrace === true
+    || samplingMatches(randomFraction);
+  if (context.traceDecisionLocked !== true) {
+    context.sampled = requestedSample && samplingMatches(overallFraction);
+    if (tracing.provider?.kind === 'datadog') context.samplingPriority = context.sampled ? 2 : -1;
+  }
+  context.operationTemplate = routeTracing?.operation;
+  applyRequestTraceContext(headers, tracing, context);
 }
 
 function randomHash64(): bigint {
@@ -6118,11 +8101,11 @@ function listen(server: HttpServer | TcpServer | DgramSocket, address: NetworkAd
   });
 }
 
-async function loadTlsDataSource(source: TlsDataSource, name: string): Promise<Buffer> {
+async function loadTlsDataSource(source: TlsDataSource, name: string, allowEmptyEnvironmentValue = false): Promise<Buffer> {
   if (source.kind === 'inline') return source.value;
   if (source.kind === 'environment_variable') {
     const value = process.env[source.name];
-    if (value === undefined || value.length === 0) {
+    if (value === undefined || (value.length === 0 && !allowEmptyEnvironmentValue)) {
       throw new ConfigurationError(`${name} requires a non-empty environment variable ${JSON.stringify(source.name)}`);
     }
     return Buffer.from(value, 'utf8');
@@ -6133,6 +8116,64 @@ async function loadTlsDataSource(source: TlsDataSource, name: string): Promise<B
     const detail = error instanceof Error ? `: ${error.message}` : '';
     throw new ConfigurationError(`unable to read ${name} file ${JSON.stringify(source.path)}${detail}`);
   }
+}
+
+type HttpTracingProvider = NonNullable<HttpTracingConfig['provider']>;
+type XRayTracingProvider = HttpTracingProvider & {
+  kind: 'xray';
+  daemonEndpoint: NetworkAddress;
+  segmentName: string;
+};
+
+interface XRaySamplingStrategyEntry {
+  signature: string;
+  provider: XRayTracingProvider;
+  strategy: XRaySamplingStrategy;
+}
+
+interface XRaySamplingStrategyStage {
+  byKey: Map<string, XRaySamplingStrategyEntry>;
+  byProvider: WeakMap<HttpTracingProvider, XRaySamplingStrategy>;
+}
+
+function xrayTracingProviderBindings(
+  listeners: readonly ProxyListener[],
+): Array<{ key: string; provider: XRayTracingProvider }> {
+  const bindings: Array<{ key: string; provider: XRayTracingProvider }> = [];
+  const add = (listener: HttpListener, key: string): void => {
+    const provider = listener.tracing?.provider;
+    if (provider?.kind !== 'xray') return;
+    bindings.push({ key, provider: provider as XRayTracingProvider });
+  };
+  for (const listener of listeners) {
+    if (listener.mode === 'http') add(listener, `${listener.name}:main`);
+    for (const [index, chain] of (listener.filterChains ?? []).entries()) {
+      if (chain.mode === 'http') add(chain, `${listener.name}:filter:${index}`);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') add(listener.defaultFilterChain, `${listener.name}:default`);
+  }
+  return bindings;
+}
+
+async function stageXRaySamplingStrategies(
+  listeners: readonly ProxyListener[],
+  previous: Map<string, XRaySamplingStrategyEntry>,
+): Promise<XRaySamplingStrategyStage> {
+  const byKey = new Map<string, XRaySamplingStrategyEntry>();
+  const byProvider = new WeakMap<HttpTracingProvider, XRaySamplingStrategy>();
+  for (const { key, provider } of xrayTracingProviderBindings(listeners)) {
+    const samplingBytes = provider.samplingRuleManifest === undefined
+      ? Buffer.alloc(0)
+      : await loadTlsDataSource(provider.samplingRuleManifest, `X-Ray sampling rule manifest for listener ${key}`, true);
+    const signature = `${JSON.stringify(provider)}:${createHash('sha256').update(samplingBytes).digest('hex')}`;
+    const existing = previous.get(key);
+    const strategy = existing?.signature === signature
+      ? existing.strategy
+      : new XRaySamplingStrategy(parseXRaySamplingManifest(samplingBytes.toString('utf8')));
+    byKey.set(key, { signature, provider, strategy });
+    byProvider.set(provider, strategy);
+  }
+  return { byKey, byProvider };
 }
 
 function credentialSecretReferences(listeners: readonly ProxyListener[]): SdsSecretReference[] {
@@ -6183,6 +8224,133 @@ async function loadCredentialSecretValues(
     values.set(reference.name, await loadTlsDataSource(secret.secret, `generic SDS secret ${reference.name}`));
   }
   return values;
+}
+
+async function loadOAuth2SecretValues(
+  listeners: readonly ProxyListener[],
+  secrets: ReadonlyMap<string, EnvoySecretConfig>,
+): Promise<Map<string, OAuth2SecretValues>> {
+  const values = new Map<string, OAuth2SecretValues>();
+  for (const reference of oauth2SecretReferences(listeners)) {
+    if (values.has(reference.name)) continue;
+    const secret = secrets.get(reference.name);
+    if (secret === undefined) {
+      if (reference.source === 'static') {
+        throw new ConfigurationError(`static SDS secret ${reference.name} is not defined`);
+      }
+      continue;
+    }
+    if (secret.kind !== 'generic_secret') {
+      throw new ConfigurationError(`SDS secret ${reference.name} must contain generic_secret`);
+    }
+    const entries = new Map<string, Buffer>();
+    if (secret.secrets !== undefined) {
+      for (const [entryName, source] of Object.entries(secret.secrets)) {
+        entries.set(entryName, await loadTlsDataSource(source, `generic SDS secret ${reference.name}.${entryName}`));
+      }
+    }
+    const scalar = secret.secret === undefined
+      ? undefined
+      : await loadTlsDataSource(secret.secret, `generic SDS secret ${reference.name}`);
+    if (scalar === undefined && entries.size === 0) {
+      if (reference.source === 'static') {
+        throw new ConfigurationError(`static SDS secret ${reference.name} must contain a value`);
+      }
+      continue;
+    }
+    values.set(reference.name, { ...(scalar === undefined ? {} : { secret: scalar }), entries });
+  }
+  return values;
+}
+
+function basicAuthUserSources(listeners: readonly ProxyListener[]): Set<TlsDataSource> {
+  const sources = new Set<TlsDataSource>();
+  const addPerRouteSource = (config: BasicAuthPerRouteConfig | undefined): void => {
+    if (config?.disabled === false) sources.add(config.config.users);
+  };
+  const addHttpListenerSources = (listener: HttpListener): void => {
+    addPerRouteSource(listener.basicAuthPerRouteConfig);
+    const filters = [...(listener.httpFilters ?? []), ...listener.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? [])];
+    for (const filter of filters) {
+      if (filter.kind === 'basic_auth' && filter.enabled) sources.add(filter.config.users);
+    }
+    const addVirtualHostSources = (virtualHosts: readonly VirtualHost[]): void => {
+      for (const virtualHost of virtualHosts) {
+        addPerRouteSource(virtualHost.basicAuthPerRouteConfig);
+        for (const route of virtualHost.routes) {
+          addPerRouteSource(route.basicAuthPerRouteConfig);
+          if (route.action.kind === 'weighted_clusters') {
+            for (const cluster of route.action.clusters) addPerRouteSource(cluster.basicAuthPerRouteConfig);
+          }
+        }
+      }
+    };
+    addVirtualHostSources(listener.virtualHosts);
+    for (const scope of listener.scopedRoutes?.scopes ?? []) {
+      if (scope.routeConfiguration === undefined) continue;
+      addPerRouteSource(scope.routeConfiguration.basicAuthPerRouteConfig);
+      addVirtualHostSources(scope.routeConfiguration.virtualHosts);
+    }
+  };
+  for (const listener of listeners) {
+    if (listener.mode === 'http') addHttpListenerSources(listener);
+    for (const chain of listener.filterChains ?? []) {
+      if (chain.mode === 'http') addHttpListenerSources(chain);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') addHttpListenerSources(listener.defaultFilterChain);
+  }
+  return sources;
+}
+
+async function loadBasicAuthUserSources(listeners: readonly ProxyListener[]): Promise<void> {
+  await Promise.all([...basicAuthUserSources(listeners)].map((source) => loadBasicAuthUsers(source)));
+}
+
+function jwtAuthnJwksSources(listeners: readonly ProxyListener[]): Set<TlsDataSource> {
+  const sources = new Set<TlsDataSource>();
+  const addHttpListenerSources = (listener: HttpListener): void => {
+    const filters = [...(listener.httpFilters ?? []), ...listener.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? [])];
+    for (const filter of filters) {
+      if (filter.kind !== 'jwt_authn' || !filter.enabled) continue;
+      for (const provider of Object.values(filter.config.providers)) {
+        if (provider.localJwks !== undefined) sources.add(provider.localJwks);
+      }
+    }
+  };
+  for (const listener of listeners) {
+    if (listener.mode === 'http') addHttpListenerSources(listener);
+    for (const chain of listener.filterChains ?? []) {
+      if (chain.mode === 'http') addHttpListenerSources(chain);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') addHttpListenerSources(listener.defaultFilterChain);
+  }
+  return sources;
+}
+
+function jwtAuthnRemoteProviders(listeners: readonly ProxyListener[]): JwtProviderConfig[] {
+  const providers = new Map<string, JwtProviderConfig>();
+  const addHttpListenerSources = (listener: HttpListener): void => {
+    const filters = [...(listener.httpFilters ?? []), ...listener.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? [])];
+    for (const filter of filters) {
+      if (filter.kind !== 'jwt_authn' || !filter.enabled) continue;
+      for (const provider of Object.values(filter.config.providers)) {
+        if (provider.remoteJwks === undefined) continue;
+        providers.set(JSON.stringify(provider.remoteJwks), provider);
+      }
+    }
+  };
+  for (const listener of listeners) {
+    if (listener.mode === 'http') addHttpListenerSources(listener);
+    for (const chain of listener.filterChains ?? []) {
+      if (chain.mode === 'http') addHttpListenerSources(chain);
+    }
+    if (listener.defaultFilterChain?.mode === 'http') addHttpListenerSources(listener.defaultFilterChain);
+  }
+  return [...providers.values()];
+}
+
+async function loadJwtAuthnJwksSources(listeners: readonly ProxyListener[]): Promise<void> {
+  await Promise.all([...jwtAuthnJwksSources(listeners)].map((source) => loadJwtJwks(source)));
 }
 
 function downstreamClientCertificatePolicy(
@@ -6740,6 +8908,8 @@ function closeListener(listener: RunningListener): Promise<void> {
   const parserServersClosing = closeHttp1ParserServers(listener);
   for (const session of listener.udpSessions.values()) {
     if (session.idleTimer !== undefined) clearTimeout(session.idleTimer);
+    if (session.accessLogTimer !== undefined) clearTimeout(session.accessLogTimer);
+    listener.onUdpSessionClose?.(session);
     for (const upstream of session.upstreamSockets.values()) {
       try {
         upstream.socket.close();
@@ -7048,7 +9218,8 @@ function selectFilterChain(
   if (candidates.length === 0) return defaultFilterChain;
   candidates = chooseApplicationProtocol(candidates, inspection?.applicationProtocols ?? []);
   if (candidates.length === 0) return defaultFilterChain;
-  candidates = chooseMostSpecificPrefix(candidates, socket.remoteAddress, (chain) => filterChainMatch(chain).directSourcePrefixes);
+  const directSourceAddress = inboundProxyProtocolStates.get(socket)?.directSourceAddress ?? socket.remoteAddress;
+  candidates = chooseMostSpecificPrefix(candidates, directSourceAddress, (chain) => filterChainMatch(chain).directSourcePrefixes);
   if (candidates.length === 0) return defaultFilterChain;
   candidates = chooseSourceType(candidates, socket.remoteAddress, socket.localAddress);
   if (candidates.length === 0) return defaultFilterChain;
@@ -7068,7 +9239,9 @@ function responseError(
   corsContext?: CorsRequestContext,
   rawBody?: Buffer,
   grpcStatus?: number,
+  extraResponseHeaders?: IncomingHttpHeaders,
 ): void {
+  cancelBufferedRequestBodyContinuation(corsContext);
   if (response.destroyed) return;
   if (response.headersSent) {
     response.destroy();
@@ -7122,6 +9295,7 @@ function responseError(
         : {}),
       'content-length': String(responseBody.byteLength),
     };
+  Object.assign(responseHeaders, extraResponseHeaders ?? {});
   const outputHeaders = listener
     ? applyServerHeader(requestHeaders ? applyRequestIdResponse(responseHeaders, requestHeaders, listener) : responseHeaders, listener)
     : responseHeaders;
@@ -7962,6 +10136,7 @@ function bufferRequestBody(
   transforms: readonly HttpBodyTransform[],
   maxRequestBytes: number,
   onDecompressionMetrics: (metrics: DecompressionByteTotals[]) => void,
+  allowPartialMessage = false,
 ): Promise<BufferRequestBodyResult> {
   return new Promise((resolve) => {
     const bodyTransforms = createHttpBodyTransformStreams(transforms, onDecompressionMetrics);
@@ -7969,33 +10144,82 @@ function bufferRequestBody(
     const chunks: Buffer[] = [];
     let bodyLength = 0;
     let settled = false;
+    let continuation: BufferedRequestBodyContinuation | undefined;
 
-    const cleanup = (destroyTransforms: boolean): void => {
-      request.removeListener('aborted', onAborted);
-      request.removeListener('error', onRequestError);
+    const cleanup = (destroyTransforms: boolean, preserveContinuation = false): void => {
+      if (!preserveContinuation) {
+        request.removeListener('aborted', onAborted);
+        request.removeListener('error', onRequestError);
+      }
       request.removeListener('data', onBodyChunk);
       request.removeListener('end', onBodyEnd);
       output.removeListener('data', onBodyChunk);
       output.removeListener('end', onOutputEnd);
       for (const transform of bodyTransforms) {
-        transform.removeListener('error', onTransformError);
+        if (!preserveContinuation) transform.removeListener('error', onTransformError);
         if (destroyTransforms) transform.destroy();
       }
     };
-    const finish = (result: BufferRequestBodyResult, drainRequest = false): void => {
+    const finish = (
+      result: BufferRequestBodyResult,
+      drainRequest = false,
+      preserveContinuation = false,
+    ): void => {
       if (settled) return;
       settled = true;
       if (drainRequest) {
         request.pause();
         request.unpipe();
       }
-      cleanup(drainRequest);
+      cleanup(drainRequest, preserveContinuation);
       resolve(result);
     };
     const onBodyChunk = (chunkValue: Buffer | string): void => {
       if (settled) return;
       const chunk = Buffer.isBuffer(chunkValue) ? chunkValue : Buffer.from(chunkValue);
       if (bodyLength + chunk.length > maxRequestBytes) {
+        if (allowPartialMessage) {
+          const remainingBytes = Math.max(0, maxRequestBytes - bodyLength);
+          if (remainingBytes > 0) {
+            chunks.push(chunk.subarray(0, remainingBytes));
+            bodyLength += remainingBytes;
+          }
+          const remainder = chunk.subarray(remainingBytes);
+          if (bodyTransforms.length === 0) {
+            if (remainder.length > 0) request.unshift(remainder);
+            finish({ kind: 'buffered', body: Buffer.concat(chunks, bodyLength), partial: true }, true);
+            return;
+          }
+          output.pause();
+          request.pause();
+          let cancelled = false;
+          continuation = {
+            source: output,
+            remainder,
+            cancel: () => {
+              if (cancelled) return;
+              cancelled = true;
+              request.unpipe(bodyTransforms[0]);
+              request.removeListener('aborted', onAborted);
+              request.removeListener('error', onRequestError);
+              request.removeListener('data', onBodyChunk);
+              request.removeListener('end', onBodyEnd);
+              for (const transform of bodyTransforms) {
+                transform.removeListener('error', onTransformError);
+                transform.unpipe();
+                transform.destroy();
+              }
+              request.resume();
+            },
+          };
+          finish({
+            kind: 'buffered',
+            body: Buffer.concat(chunks, bodyLength),
+            partial: true,
+            continuation,
+          }, false, true);
+          return;
+        }
         finish({ kind: 'too_large' }, true);
         return;
       }
@@ -8008,9 +10232,20 @@ function bufferRequestBody(
     const onBodyEnd = (): void => {
       if (bodyTransforms.length === 0) onOutputEnd();
     };
-    const onAborted = (): void => finish({ kind: 'aborted' }, true);
-    const onRequestError = (error: Error): void => finish({ kind: 'transform_error', error }, true);
-    const onTransformError = (error: Error): void => finish({ kind: 'transform_error', error }, true);
+    const reportPipelineError = (error: Error): void => {
+      if (continuation !== undefined) {
+        continuation.error = error;
+        continuation.errorHandler?.(error);
+      } else {
+        finish({ kind: 'transform_error', error }, true);
+      }
+    };
+    const onAborted = (): void => {
+      if (continuation !== undefined) reportPipelineError(new Error('request was aborted while buffering a partial body'));
+      else finish({ kind: 'aborted' }, true);
+    };
+    const onRequestError = reportPipelineError;
+    const onTransformError = reportPipelineError;
 
     if (request.aborted || request.destroyed) {
       finish({ kind: 'aborted' });
@@ -8234,9 +10469,105 @@ function pipeRequestBody(
     endUpstreamRequest(upstreamRequest, getTrailers(), body);
     onRequestBodyDecoded?.();
   };
+  const bufferedContinuation = context?.bufferedRequestBodyContinuation;
+  if (bufferedContinuation !== undefined && context?.bufferedRequestBody !== undefined
+    && context.bufferedRequestBodyPartial === true) {
+    context.bufferedRequestBodyContinuation = undefined;
+    let continuationFinished = false;
+    const handleContinuationError = (error: Error): void => {
+      if (continuationFinished || upstreamRequest.destroyed) return;
+      bufferedContinuation.errorHandler = undefined;
+      onTransformError?.(error);
+      upstreamRequest.destroy(error);
+    };
+    bufferedContinuation.errorHandler = handleContinuationError;
+    if (bufferedContinuation.error !== undefined) {
+      handleContinuationError(bufferedContinuation.error);
+      bufferedContinuation.cancel();
+      return () => undefined;
+    }
+    const prefix = context.bufferedRequestBody;
+    const remainder = bufferedContinuation.remainder;
+    onRequestChunk?.(prefix);
+    if (remainder.length > 0) onRequestChunk?.(remainder);
+    const observeChunk = onRequestChunk === undefined
+      ? undefined
+      : (chunk: Buffer | string): void => onRequestChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    if (bodyTransforms.length === 0) {
+      upstreamRequest.write(prefix);
+      if (remainder.length > 0) upstreamRequest.write(remainder);
+      if (observeChunk !== undefined) bufferedContinuation.source.on('data', observeChunk);
+      bufferedContinuation.source.once('error', handleContinuationError);
+      bufferedContinuation.source.once('end', () => {
+        continuationFinished = true;
+        bufferedContinuation.errorHandler = undefined;
+        finish();
+      });
+      bufferedContinuation.source.pipe(upstreamRequest, { end: false });
+      if (bufferedContinuation.source.readableEnded) finish();
+      return () => {
+        if (stopped) return;
+        stopped = true;
+        if (observeChunk !== undefined) bufferedContinuation.source.off('data', observeChunk);
+        bufferedContinuation.source.unpipe(upstreamRequest);
+        bufferedContinuation.cancel();
+      };
+    }
+    for (let index = 0; index < bodyTransforms.length; index += 1) {
+      const transform = bodyTransforms[index];
+      transform.once('error', (error: Error) => {
+        onTransformError?.(error);
+        upstreamRequest.destroy(error);
+      });
+      const next = bodyTransforms[index + 1];
+      if (next === undefined) {
+        transform.once('end', () => {
+          continuationFinished = true;
+          bufferedContinuation.errorHandler = undefined;
+          finish();
+        });
+        transform.pipe(upstreamRequest, { end: false });
+      } else {
+        transform.pipe(next);
+      }
+    }
+    bodyTransforms[0].write(prefix);
+    if (remainder.length > 0) bodyTransforms[0].write(remainder);
+    if (observeChunk !== undefined) bufferedContinuation.source.on('data', observeChunk);
+    bufferedContinuation.source.once('error', handleContinuationError);
+    bufferedContinuation.source.pipe(bodyTransforms[0]);
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      if (observeChunk !== undefined) bufferedContinuation.source.off('data', observeChunk);
+      bufferedContinuation.source.unpipe(bodyTransforms[0]);
+      for (const transform of bodyTransforms) {
+        transform.unpipe();
+        transform.destroy();
+      }
+      if (!continuationFinished) bufferedContinuation.cancel();
+    };
+  }
   if (bodyTransforms.length === 0) {
     if (context?.bufferedRequestBody !== undefined) {
       onRequestChunk?.(context.bufferedRequestBody);
+      if (context.bufferedRequestBodyPartial === true) {
+        const observeChunk = onRequestChunk === undefined
+          ? undefined
+          : (chunk: Buffer | string): void => onRequestChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        if (observeChunk !== undefined) request.on('data', observeChunk);
+        request.once('end', () => {
+          if (observeChunk !== undefined) request.off('data', observeChunk);
+          finish();
+        });
+        upstreamRequest.write(context.bufferedRequestBody);
+        request.pipe(upstreamRequest, { end: false });
+        if (request.readableEnded) finish();
+        return () => {
+          if (observeChunk !== undefined) request.off('data', observeChunk);
+          request.unpipe(upstreamRequest);
+        };
+      }
       finish(context.bufferedRequestBody);
       return () => undefined;
     }
@@ -8265,7 +10596,18 @@ function pipeRequestBody(
     }
     if (context?.bufferedRequestBody !== undefined) {
       onRequestChunk?.(context.bufferedRequestBody);
-      bodyTransforms[0].end(context.bufferedRequestBody);
+      if (context.bufferedRequestBodyPartial === true) {
+        const observeChunk = onRequestChunk === undefined
+          ? undefined
+          : (chunk: Buffer | string): void => onRequestChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        if (observeChunk !== undefined) request.on('data', observeChunk);
+        if (observeChunk !== undefined) request.once('end', () => request.off('data', observeChunk));
+        bodyTransforms[0].write(context.bufferedRequestBody);
+        request.pipe(bodyTransforms[0]);
+        if (request.readableEnded) bodyTransforms[0].end();
+      } else {
+        bodyTransforms[0].end(context.bufferedRequestBody);
+      }
     } else {
       const observeChunk = onRequestChunk === undefined
         ? undefined
@@ -8398,9 +10740,20 @@ export interface EnvoyProxyOptions {
 
 export class EnvoyProxy {
   private clusters = new Map<string, ClusterRuntime>();
+  private remoteJwtJwksCache = new Map<string, RemoteJwtJwksCacheEntry>();
+  private readonly jwtTokenCaches = new WeakMap<JwtProviderConfig, JwtTokenCache>();
+  private readonly jwtJwksResolver: JwtJwksResolver = Object.assign(
+    (provider: JwtProviderConfig) => this.resolveJwtProviderJwks(provider),
+    { tokenCacheFor: (provider: JwtProviderConfig) => this.getJwtTokenCache(provider) },
+  );
   private readonly retiredClusters = new Set<ClusterRuntime>();
   private readonly dnsClusterStates = new Map<string, DnsClusterState>();
   private readonly listeners: RunningListener[] = [];
+  private readonly pendingAccessLogWrites = new Map<string, Promise<void>>();
+  private readonly pendingHttpTraceExports = new Set<Promise<void>>();
+  private xraySamplingStrategies = new WeakMap<HttpTracingProvider, XRaySamplingStrategy>();
+  private xraySamplingStrategiesByKey = new Map<string, XRaySamplingStrategyEntry>();
+  private readonly xrayDaemonSockets = new Map<string, DgramSocket>();
   private adminListener?: RunningListener;
   private readonly counters = new Map<string, number>();
   private histograms: HistogramRegistry;
@@ -8460,6 +10813,7 @@ export class EnvoyProxy {
   private readonly onDemandRdsWaiters = new Map<string, Set<(routeConfiguration: ReturnType<typeof parseXdsRouteConfiguration> | undefined) => void>>();
   private readonly tlsSecrets = new Map<string, EnvoySecretConfig>();
   private readonly genericCredentialValues = new Map<string, Buffer>();
+  private readonly oauth2Secrets = new Map<string, OAuth2SecretValues>();
   private resolveXdsInitialFetch?: () => void;
   private starting = false;
   private lifecycleOperation: Promise<void> = Promise.resolve();
@@ -8564,6 +10918,8 @@ export class EnvoyProxy {
     delete scopedListener.bodySizeLimitPerRouteConfig;
     delete scopedListener.localRateLimitPerRouteConfig;
     delete scopedListener.rbacPerRouteConfig;
+    delete scopedListener.basicAuthPerRouteConfig;
+    delete scopedListener.jwtAuthnPerRouteConfig;
     delete scopedListener.compressorPerRouteConfig;
     delete scopedListener.headerMutationPerRouteConfig;
     if (routeConfiguration === undefined) return scopedListener;
@@ -8575,6 +10931,8 @@ export class EnvoyProxy {
     if (routeConfiguration.bodySizeLimitPerRouteConfig !== undefined) scopedListener.bodySizeLimitPerRouteConfig = routeConfiguration.bodySizeLimitPerRouteConfig;
     if (routeConfiguration.localRateLimitPerRouteConfig !== undefined) scopedListener.localRateLimitPerRouteConfig = routeConfiguration.localRateLimitPerRouteConfig;
     if (routeConfiguration.rbacPerRouteConfig !== undefined) scopedListener.rbacPerRouteConfig = routeConfiguration.rbacPerRouteConfig;
+    if (routeConfiguration.basicAuthPerRouteConfig !== undefined) scopedListener.basicAuthPerRouteConfig = routeConfiguration.basicAuthPerRouteConfig;
+    if (routeConfiguration.jwtAuthnPerRouteConfig !== undefined) scopedListener.jwtAuthnPerRouteConfig = routeConfiguration.jwtAuthnPerRouteConfig;
     if (routeConfiguration.compressorPerRouteConfig !== undefined) scopedListener.compressorPerRouteConfig = routeConfiguration.compressorPerRouteConfig;
     if (routeConfiguration.headerMutationPerRouteConfig !== undefined) scopedListener.headerMutationPerRouteConfig = routeConfiguration.headerMutationPerRouteConfig;
     return scopedListener;
@@ -8597,11 +10955,26 @@ export class EnvoyProxy {
     if (this.started) throw new Error('proxy is already started');
     const opened: RunningListener[] = [];
     let openedAdmin: RunningListener | undefined;
+    let xraySamplingStage: XRaySamplingStrategyStage | undefined;
     try {
+      xraySamplingStage = await stageXRaySamplingStrategies(this.config.listeners, this.xraySamplingStrategiesByKey);
       const genericCredentialValues = await loadCredentialSecretValues(this.config.listeners, this.tlsSecrets);
+      const oauth2Secrets = await loadOAuth2SecretValues(this.config.listeners, this.tlsSecrets);
+      await loadBasicAuthUserSources(this.config.listeners);
+      await loadJwtAuthnJwksSources(this.config.listeners);
       this.genericCredentialValues.clear();
       for (const [name, value] of genericCredentialValues) this.genericCredentialValues.set(name, value);
+      this.oauth2Secrets.clear();
+      for (const [name, value] of oauth2Secrets) this.oauth2Secrets.set(name, value);
       await this.prepareUpstreamTls();
+      const remoteJwksStage = this.stageRemoteJwtJwksCache(this.config.listeners, this.clusters);
+      try {
+        await this.startConfiguredRemoteJwtJwksFetches(this.config.listeners);
+        this.commitRemoteJwtJwksCache(remoteJwksStage);
+      } catch (error) {
+        this.rollbackRemoteJwtJwksCache(remoteJwksStage);
+        throw error;
+      }
       for (const listener of this.config.listeners) {
         const running = await this.createListener(listener);
         try {
@@ -8627,8 +11000,13 @@ export class EnvoyProxy {
         ...opened.map(closeListener),
         ...(openedAdmin === undefined ? [] : [closeListener(openedAdmin)]),
       ]);
+      this.clearRemoteJwtJwksCache();
       this.destroyAgents();
       throw error;
+    }
+    if (xraySamplingStage !== undefined) {
+      this.xraySamplingStrategies = xraySamplingStage.byProvider;
+      this.xraySamplingStrategiesByKey = xraySamplingStage.byKey;
     }
     this.listeners.push(...opened);
     this.adminListener = openedAdmin;
@@ -9195,12 +11573,19 @@ export class EnvoyProxy {
     this.stopOutlierDetectionTimers();
     this.stopXdsSubscriptions();
     this.stopLoadReporting();
+    this.clearRemoteJwtJwksCache();
     this.stopHistogramFlush();
     this.stopDnsSubscriptions();
     const listeners = this.listeners.splice(0);
     if (this.adminListener !== undefined) listeners.push(this.adminListener);
     this.adminListener = undefined;
     await Promise.all(listeners.map((listener) => beginListenerDrain(listener, true)));
+    await this.flushAccessLogs();
+    await this.flushHttpTraceExports();
+    await Promise.all([...this.xrayDaemonSockets.values()].map((socket) => close(socket)));
+    this.xrayDaemonSockets.clear();
+    this.xraySamplingStrategies = new WeakMap<HttpTracingProvider, XRaySamplingStrategy>();
+    this.xraySamplingStrategiesByKey.clear();
     if (this.currentEpochStartedAt !== undefined) {
       this.allEpochUptimeMs += Math.max(0, performance.now() - this.currentEpochStartedAt);
       this.currentEpochStartedAt = undefined;
@@ -9357,6 +11742,31 @@ export class EnvoyProxy {
       throw new ConfigurationError('bootstrap stats settings must remain unchanged while serving traffic');
     }
     validateConfigUpdate(this.config, nextConfig, allowListenerChanges);
+    validateJwtRemoteJwksClusterReferences(
+      nextConfig.listeners,
+      nextConfig.clusters,
+      nextConfig.xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+    );
+    validateExtAuthzClusterReferences(
+      nextConfig.listeners,
+      nextConfig.clusters,
+      nextConfig.xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+    );
+    validateOAuth2ClusterReferences(
+      nextConfig.listeners,
+      nextConfig.clusters,
+      nextConfig.xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+    );
+    validateHttpRateLimitClusterReferences(
+      nextConfig.listeners,
+      nextConfig.clusters,
+      nextConfig.xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+    );
+    validateHttpTracingClusterReferences(
+      nextConfig.listeners,
+      nextConfig.clusters,
+      nextConfig.xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+    );
     const currentClusters = this.clusters;
     const nextClusters = new Map<string, ClusterRuntime>();
     const newlyCreated = new Set<ClusterRuntime>();
@@ -9377,21 +11787,38 @@ export class EnvoyProxy {
       if (secret !== undefined) nextSecrets.set(name, secret);
     }
     let nextGenericCredentialValues: Map<string, Buffer>;
+    let nextOAuth2Secrets: Map<string, OAuth2SecretValues>;
+    let remoteJwksStage: RemoteJwtJwksCacheStage | undefined;
+    let xraySamplingStage: XRaySamplingStrategyStage | undefined;
 
     try {
+      xraySamplingStage = await stageXRaySamplingStrategies(nextConfig.listeners, this.xraySamplingStrategiesByKey);
       nextGenericCredentialValues = await loadCredentialSecretValues(nextConfig.listeners, nextSecrets);
+      nextOAuth2Secrets = await loadOAuth2SecretValues(nextConfig.listeners, nextSecrets);
+      await loadBasicAuthUserSources(nextConfig.listeners);
+      await loadJwtAuthnJwksSources(nextConfig.listeners);
       await this.prepareUpstreamTls(nextClusters);
+      remoteJwksStage = this.stageRemoteJwtJwksCache(nextConfig.listeners, nextClusters);
+      await this.startConfiguredRemoteJwtJwksFetches(nextConfig.listeners);
       if (allowListenerChanges && this.started) await this.reconcileListeners(nextConfig.listeners);
     } catch (error) {
+      if (remoteJwksStage !== undefined) this.rollbackRemoteJwtJwksCache(remoteJwksStage);
       for (const runtime of newlyCreated) this.destroyRuntime(runtime);
       throw error;
     }
 
     this.config = nextConfig;
+    if (xraySamplingStage !== undefined) {
+      this.xraySamplingStrategies = xraySamplingStage.byProvider;
+      this.xraySamplingStrategiesByKey = xraySamplingStage.byKey;
+    }
     this.genericCredentialValues.clear();
     for (const [name, value] of nextGenericCredentialValues) this.genericCredentialValues.set(name, value);
+    this.oauth2Secrets.clear();
+    for (const [name, value] of nextOAuth2Secrets) this.oauth2Secrets.set(name, value);
     if (!this.started) this.histograms = new HistogramRegistry(nextConfig.histogramBucketSettings ?? []);
     this.clusters = nextClusters;
+    if (remoteJwksStage !== undefined) this.commitRemoteJwtJwksCache(remoteJwksStage);
     this.initializeHealthCheckResponseCache(nextConfig);
     for (const runtime of currentClusters.values()) {
       if (nextClusters.get(runtime.config.name) === runtime) continue;
@@ -9412,6 +11839,301 @@ export class EnvoyProxy {
       this.syncOutlierDetectionTimers();
       this.syncOrcaOobReporting();
     }
+  }
+
+  private createRemoteJwtJwksCacheEntry(
+    provider: JwtProviderConfig,
+    clusterRuntimes: Map<string, ClusterRuntime>,
+  ): RemoteJwtJwksCacheEntry {
+    const remoteJwks = provider.remoteJwks;
+    if (remoteJwks === undefined) throw new Error('JWT provider does not configure remote JWKS');
+    return {
+      key: JSON.stringify(remoteJwks),
+      remoteJwks,
+      clusterRuntimes,
+      expiresAt: 0,
+      cancelled: false,
+    };
+  }
+
+  private stageRemoteJwtJwksCache(
+    listeners: readonly ProxyListener[],
+    clusterRuntimes: Map<string, ClusterRuntime>,
+  ): RemoteJwtJwksCacheStage {
+    const previous = this.remoteJwtJwksCache;
+    const desired = new Map<string, RemoteJwtJwksCacheEntry>();
+    const added: RemoteJwtJwksCacheEntry[] = [];
+    for (const provider of jwtAuthnRemoteProviders(listeners)) {
+      const remoteJwks = provider.remoteJwks;
+      if (remoteJwks === undefined) continue;
+      const key = JSON.stringify(remoteJwks);
+      let entry = previous.get(key);
+      if (entry === undefined) {
+        entry = this.createRemoteJwtJwksCacheEntry(provider, clusterRuntimes);
+        added.push(entry);
+      }
+      desired.set(key, entry);
+    }
+    this.remoteJwtJwksCache = new Map([...previous, ...desired]);
+    return { previous, desired, added, clusterRuntimes };
+  }
+
+  private commitRemoteJwtJwksCache(stage: RemoteJwtJwksCacheStage): void {
+    for (const [key, entry] of stage.previous) {
+      if (stage.desired.get(key) === entry) continue;
+      this.disposeRemoteJwtJwksCacheEntry(entry);
+    }
+    for (const entry of stage.desired.values()) {
+      entry.clusterRuntimes = stage.clusterRuntimes;
+      entry.cancelled = false;
+    }
+    this.remoteJwtJwksCache = stage.desired;
+  }
+
+  private rollbackRemoteJwtJwksCache(stage: RemoteJwtJwksCacheStage): void {
+    for (const entry of stage.added) this.disposeRemoteJwtJwksCacheEntry(entry);
+    this.remoteJwtJwksCache = stage.previous;
+  }
+
+  private disposeRemoteJwtJwksCacheEntry(entry: RemoteJwtJwksCacheEntry): void {
+    entry.cancelled = true;
+    if (entry.refreshTimer !== undefined) clearTimeout(entry.refreshTimer);
+    entry.refreshTimer = undefined;
+    entry.currentRequest?.destroy(new Error('JWT remote JWKS fetch was cancelled'));
+    entry.currentRequest = undefined;
+  }
+
+  private clearRemoteJwtJwksCache(): void {
+    for (const entry of this.remoteJwtJwksCache.values()) this.disposeRemoteJwtJwksCacheEntry(entry);
+    this.remoteJwtJwksCache.clear();
+  }
+
+  private getRemoteJwtJwksCacheEntry(provider: JwtProviderConfig): RemoteJwtJwksCacheEntry {
+    const remoteJwks = provider.remoteJwks;
+    if (remoteJwks === undefined) throw new Error('JWT provider does not configure remote JWKS');
+    const key = JSON.stringify(remoteJwks);
+    let entry = this.remoteJwtJwksCache.get(key);
+    if (entry === undefined) {
+      entry = this.createRemoteJwtJwksCacheEntry(provider, this.clusters);
+      this.remoteJwtJwksCache.set(key, entry);
+    }
+    return entry;
+  }
+
+  private resolveJwtProviderJwks(provider: JwtProviderConfig): Promise<ParsedJwks> {
+    if (provider.localJwks !== undefined) return loadJwtJwks(provider.localJwks);
+    const remoteJwks = provider.remoteJwks;
+    if (remoteJwks === undefined) return Promise.reject(new Error('JWT provider has no JWKS source'));
+    const entry = this.getRemoteJwtJwksCacheEntry(provider);
+    if (entry.cancelled) return Promise.reject(new Error('JWT remote JWKS cache is no longer active'));
+    if (entry.jwks !== undefined && (remoteJwks.asyncFetch !== undefined || entry.expiresAt > performance.now())) {
+      return Promise.resolve(entry.jwks);
+    }
+    return this.fetchRemoteJwtJwks(entry);
+  }
+
+  private getJwtTokenCache(provider: JwtProviderConfig): JwtTokenCache | undefined {
+    const cacheConfig = provider.jwtCache;
+    if (cacheConfig === undefined) return undefined;
+    let cache = this.jwtTokenCaches.get(provider);
+    if (cache === undefined) {
+      cache = new JwtTokenCache(cacheConfig.size, cacheConfig.maxTokenSize);
+      this.jwtTokenCaches.set(provider, cache);
+    }
+    return cache;
+  }
+
+  private async startConfiguredRemoteJwtJwksFetches(
+    listeners: readonly ProxyListener[],
+  ): Promise<void> {
+    const startupFetches: Promise<void>[] = [];
+    for (const provider of jwtAuthnRemoteProviders(listeners)) {
+      const remoteJwks = provider.remoteJwks;
+      if (remoteJwks?.asyncFetch === undefined) continue;
+      const entry = this.getRemoteJwtJwksCacheEntry(provider);
+      if (entry.jwks !== undefined) continue;
+      if (entry.pending !== undefined) {
+        if (!remoteJwks.asyncFetch.fastListener) startupFetches.push(entry.pending.then(() => undefined, () => undefined));
+        continue;
+      }
+      const initialFetch = this.fetchRemoteJwtJwks(entry).then(() => undefined, () => undefined);
+      if (remoteJwks.asyncFetch.fastListener) void initialFetch;
+      else startupFetches.push(initialFetch);
+    }
+    await Promise.all(startupFetches);
+  }
+
+  private scheduleRemoteJwtJwksRefetch(entry: RemoteJwtJwksCacheEntry, delayMs: number): void {
+    if (entry.remoteJwks.asyncFetch === undefined || entry.cancelled) return;
+    if (entry.refreshTimer !== undefined) clearTimeout(entry.refreshTimer);
+    const deadline = performance.now() + Math.max(0, delayMs);
+    const armTimer = (): void => {
+      if (entry.cancelled) return;
+      const remainingMs = deadline - performance.now();
+      if (remainingMs <= 0) {
+        entry.refreshTimer = undefined;
+        void this.fetchRemoteJwtJwks(entry).catch(() => undefined);
+        return;
+      }
+      entry.refreshTimer = setTimeout(armTimer, Math.min(remainingMs, 2_147_483_647));
+      entry.refreshTimer.unref?.();
+    };
+    armTimer();
+  }
+
+  private fetchRemoteJwtJwks(entry: RemoteJwtJwksCacheEntry): Promise<ParsedJwks> {
+    if (entry.pending !== undefined) return entry.pending;
+    const pending = this.fetchRemoteJwtJwksWithRetries(entry).then((jwks) => {
+      if (entry.pending === pending) entry.pending = undefined;
+      if (!entry.cancelled) {
+        entry.jwks = jwks;
+        entry.expiresAt = entry.remoteJwks.asyncFetch === undefined
+          ? performance.now() + entry.remoteJwks.cacheDurationMs
+          : Number.POSITIVE_INFINITY;
+        if (entry.remoteJwks.asyncFetch !== undefined) {
+          const refreshDelayMs = entry.remoteJwks.cacheDurationMs > 5_000
+            ? entry.remoteJwks.cacheDurationMs - 5_000
+            : entry.remoteJwks.cacheDurationMs;
+          this.scheduleRemoteJwtJwksRefetch(entry, refreshDelayMs);
+        }
+      }
+      return jwks;
+    }, (error: unknown) => {
+      if (entry.pending === pending) entry.pending = undefined;
+      if (!entry.cancelled && entry.remoteJwks.asyncFetch !== undefined) {
+        this.scheduleRemoteJwtJwksRefetch(entry, entry.remoteJwks.asyncFetch.failedRefetchDurationMs);
+      }
+      throw error;
+    });
+    entry.pending = pending;
+    return pending;
+  }
+
+  private async fetchRemoteJwtJwksWithRetries(entry: RemoteJwtJwksCacheEntry): Promise<ParsedJwks> {
+    const remoteJwks = entry.remoteJwks;
+    const retryPolicy = remoteJwks.retryPolicy;
+    const deadline = remoteJwks.httpUri.timeoutMs > 0
+      ? performance.now() + remoteJwks.httpUri.timeoutMs
+      : Number.POSITIVE_INFINITY;
+    let retryNumber = 0;
+    while (true) {
+      if (entry.cancelled) throw new Error('JWT remote JWKS fetch was cancelled');
+      const remainingMs = deadline - performance.now();
+      if (remainingMs <= 0) throw new Error('JWT remote JWKS request timed out');
+      const attemptTimeoutMs = retryPolicy?.perTryTimeoutMs !== undefined && retryPolicy.perTryTimeoutMs > 0
+        ? Math.min(retryPolicy.perTryTimeoutMs, remainingMs)
+        : remainingMs;
+      let response: { statusCode: number; headers: IncomingHttpHeaders; body: Buffer };
+      try {
+        response = await this.fetchRemoteJwtJwksOnce(entry, attemptTimeoutMs);
+      } catch (error) {
+        const retryOn = new Set(retryPolicy?.retryOn ?? []);
+        const isRetryableTransportFailure = retryPolicy !== undefined
+          && (retryOn.has('connect-failure') || retryOn.has('reset') || retryOn.has('reset-before-request') || retryOn.has('refused-stream'));
+        if (!isRetryableTransportFailure || retryNumber >= retryPolicy!.numRetries) throw error;
+        await this.waitForRemoteJwtJwksRetry(retryPolicy!, retryNumber, deadline);
+        retryNumber += 1;
+        continue;
+      }
+      const requestHeaders: IncomingHttpHeaders = {
+        ':method': 'GET',
+        ':path': remoteJwks.httpUri.requestPath,
+        ':scheme': remoteJwks.httpUri.scheme,
+        ':authority': remoteJwks.httpUri.authority,
+      };
+      const requestHeadersMatch = retryPolicy === undefined || retryPolicy.retriableRequestHeaders.length === 0
+        || retryPolicy.retriableRequestHeaders.some((matcher) => responseHeaderMatch(requestHeaders, matcher));
+      if (response.statusCode !== 200) {
+        const shouldRetry = retryPolicy !== undefined
+          && retryNumber < retryPolicy.numRetries
+          && requestHeadersMatch
+          && retryPolicyMatchesResponse(retryPolicy, response.statusCode, response.headers);
+        if (!shouldRetry) throw new Error(`JWT remote JWKS returned HTTP ${response.statusCode}`);
+        await this.waitForRemoteJwtJwksRetry(retryPolicy, retryNumber, deadline);
+        retryNumber += 1;
+        continue;
+      }
+      if (response.body.length === 0) throw new Error('JWT remote JWKS response body is empty');
+      return parseJwtJwks(response.body);
+    }
+  }
+
+  private async waitForRemoteJwtJwksRetry(policy: RetryPolicy, retryNumber: number, deadline: number): Promise<void> {
+    const delayMs = retryDelayMs(policy, retryNumber + 1);
+    if (deadline - performance.now() <= delayMs) throw new Error('JWT remote JWKS request timed out');
+    const retryDeadline = performance.now() + delayMs;
+    while (performance.now() < retryDeadline) {
+      const remainingMs = retryDeadline - performance.now();
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(remainingMs, 2_147_483_647)));
+    }
+  }
+
+  private fetchRemoteJwtJwksOnce(
+    entry: RemoteJwtJwksCacheEntry,
+    timeoutMs: number,
+  ): Promise<{ statusCode: number; headers: IncomingHttpHeaders; body: Buffer }> {
+    const remoteJwks = entry.remoteJwks;
+    const runtime = entry.clusterRuntimes.get(remoteJwks.httpUri.cluster);
+    if (runtime === undefined) {
+      return Promise.reject(new Error(`JWT remote JWKS cluster ${JSON.stringify(remoteJwks.httpUri.cluster)} is not configured`));
+    }
+    const selected = this.selectUpstream(runtime, 'request');
+    if (selected === undefined) return Promise.reject(new Error('JWT remote JWKS cluster has no available endpoint'));
+    const httpUri = remoteJwks.httpUri;
+    const requestHeaders: IncomingHttpHeaders = {
+      host: httpUri.authority,
+      'user-agent': 'Go-http-client/1.1',
+      'accept-encoding': 'identity',
+      'x-envoy-internal': 'true',
+      ':scheme': httpUri.scheme,
+      ...(timeoutMs > 0 ? { 'x-envoy-expected-rq-timeout-ms': String(Math.ceil(timeoutMs)) } : {}),
+    };
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeout: NodeJS.Timeout | undefined;
+      let request: UpstreamRequest | undefined;
+      const chunks: Buffer[] = [];
+      const finish = (callback: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timeout !== undefined) clearTimeout(timeout);
+        if (entry.currentRequest === request) entry.currentRequest = undefined;
+        callback();
+      };
+      const onError = (error: Error): void => finish(() => reject(error));
+      request = this.sendUpstreamRequest(
+        selected.runtime,
+        selected.endpointIndex,
+        'GET',
+        httpUri.requestPath,
+        requestHeaders,
+        (response) => {
+          response.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+          response.once('error', onError);
+          response.once('aborted', () => onError(new Error('JWT remote JWKS response was aborted')));
+          response.once('end', () => finish(() => resolve({
+            statusCode: response.statusCode ?? Number(firstHeaderValue(response.headers, ':status') ?? 0),
+            headers: response.headers,
+            body: Buffer.concat(chunks),
+          })));
+        },
+      );
+      entry.currentRequest = request;
+      request.once('error', onError);
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        const deadline = performance.now() + timeoutMs;
+        const armTimeout = (): void => {
+          const remainingMs = deadline - performance.now();
+          if (remainingMs <= 0) {
+            request?.destroy(new Error('JWT remote JWKS request timed out'));
+            return;
+          }
+          timeout = setTimeout(armTimeout, Math.min(remainingMs, 2_147_483_647));
+        };
+        armTimeout();
+      }
+      request.end();
+    });
   }
 
   private async reconcileListeners(nextListeners: ProxyListener[]): Promise<void> {
@@ -10307,6 +13029,7 @@ export class EnvoyProxy {
         ...(listener.defaultFilterChain === undefined ? [] : [listener.defaultFilterChain])];
       for (const chain of chains) {
         if (chain.mode === 'http') {
+          for (const reference of oauth2SecretReferences([chain])) addReference(reference);
           const filters = [
             ...(chain.httpFilters ?? []),
             ...chain.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? []),
@@ -11636,6 +14359,8 @@ export class EnvoyProxy {
           target.bodySizeLimitPerRouteConfig = routeConfig?.bodySizeLimitPerRouteConfig;
           target.localRateLimitPerRouteConfig = routeConfig?.localRateLimitPerRouteConfig;
           target.rbacPerRouteConfig = routeConfig?.rbacPerRouteConfig;
+          target.basicAuthPerRouteConfig = routeConfig?.basicAuthPerRouteConfig;
+          target.jwtAuthnPerRouteConfig = routeConfig?.jwtAuthnPerRouteConfig;
           target.compressorPerRouteConfig = routeConfig?.compressorPerRouteConfig;
           target.headerMutationPerRouteConfig = routeConfig?.headerMutationPerRouteConfig;
           if (target.validateClusters) {
@@ -12155,12 +14880,14 @@ export class EnvoyProxy {
     if (checker.kind !== 'http') return Promise.resolve({ success: false, network: true, retriable: false });
     return new Promise((resolve) => {
       let settled = false;
+      let oneShotAgent: Agent | undefined;
       const finish = (result: ActiveHealthCheckResult): void => {
         if (settled) return;
         settled = true;
         if (state.timeoutTimer !== undefined) clearTimeout(state.timeoutTimer);
         state.timeoutTimer = undefined;
         state.cancelProbe = undefined;
+        oneShotAgent?.destroy();
         resolve(result);
       };
       const port = endpoint.kind === 'socket_address' ? config.altPort ?? endpoint.port : undefined;
@@ -12180,30 +14907,84 @@ export class EnvoyProxy {
         ...(this.upstreamServername(runtime, endpoint) === undefined ? {} : { servername: this.upstreamServername(runtime, endpoint) }),
         ...(config.alpnProtocols === undefined ? {} : { ALPNProtocols: config.alpnProtocols }),
       };
-      const httpsAgent = runtime.tlsOptions === undefined || !config.reuseConnection
-        ? false
-        : state.httpsAgent ?? (() => {
-          const agent = new HttpsAgent({
+      const createProxyProtocolHealthAgent = (): Agent => {
+        const agent: Agent = runtime.tlsOptions === undefined
+          ? new Agent({
+            keepAlive: config.reuseConnection,
+            ...(runtime.lookup === undefined ? {} : { lookup: runtime.lookup }),
+          })
+          : new HttpsAgent({
             ...tlsOptions,
-            keepAlive: true,
+            keepAlive: config.reuseConnection,
             ...(runtime.lookup === undefined ? {} : { lookup: runtime.lookup }),
           });
-          const tlsConfig = runtime.config.upstreamTls;
-          if (tlsConfig !== undefined) {
-            addTlsPeerCertificateValidator(agent, (socket) => upstreamPeerCertificateIsAllowed(tlsConfig, this.tlsSecrets, socket));
-          }
-          state.httpsAgent = agent;
-          return agent;
-        })();
+        const proxyProtocol = runtime.config.upstreamProxyProtocol;
+        if (proxyProtocol !== undefined) {
+          agent.createConnection = (requestOptions) => {
+            const proxyOptions = requestOptions as ClientRequestArgs & {
+              servername?: string;
+              ALPNProtocols?: string[];
+            };
+            return connectUpstreamProxyProtocolSocket(
+              {
+                ...(typeof proxyOptions.host === 'string' ? { host: proxyOptions.host } : {}),
+                ...(typeof proxyOptions.hostname === 'string' ? { hostname: proxyOptions.hostname } : {}),
+                ...(typeof proxyOptions.port === 'number' ? { port: proxyOptions.port } : {}),
+                ...(typeof proxyOptions.path === 'string' ? { path: proxyOptions.path } : {}),
+                ...(typeof proxyOptions.socketPath === 'string' ? { socketPath: proxyOptions.socketPath } : {}),
+                ...(typeof proxyOptions.family === 'number' ? { family: proxyOptions.family } : {}),
+                ...(typeof proxyOptions.localAddress === 'string' ? { localAddress: proxyOptions.localAddress } : {}),
+                ...(proxyOptions.lookup === undefined ? {} : { lookup: proxyOptions.lookup as LookupFunction }),
+                ...(typeof proxyOptions.servername === 'string' ? { servername: proxyOptions.servername } : {}),
+                ...(Array.isArray(proxyOptions.ALPNProtocols) ? { ALPNProtocols: proxyOptions.ALPNProtocols as string[] } : {}),
+              },
+              runtime.tlsOptions === undefined ? undefined : tlsOptions,
+              proxyProtocol,
+              undefined,
+              endpoint.proxyProtocolAddedTlvs,
+              undefined,
+              upstreamProxyProtocolFormatterContext(runtime.config, endpoint),
+            );
+          };
+        }
+        const tlsConfig = runtime.config.upstreamTls;
+        if (runtime.tlsOptions !== undefined && tlsConfig !== undefined) {
+          addTlsPeerCertificateValidator(agent, (socket) => upstreamPeerCertificateIsAllowed(tlsConfig, this.tlsSecrets, socket));
+        }
+        return agent;
+      };
+      const requestAgent: Agent | false = runtime.config.upstreamProxyProtocol !== undefined
+        ? config.reuseConnection
+          ? runtime.tlsOptions === undefined
+            ? (state.httpAgent ??= createProxyProtocolHealthAgent())
+            : (state.httpsAgent ??= createProxyProtocolHealthAgent() as HttpsAgent)
+          : (oneShotAgent = createProxyProtocolHealthAgent())
+        : runtime.tlsOptions === undefined
+          ? config.reuseConnection
+            ? (state.httpAgent ??= new Agent({ keepAlive: true, ...(runtime.lookup === undefined ? {} : { lookup: runtime.lookup }) }))
+            : false
+          : !config.reuseConnection
+            ? false
+            : state.httpsAgent ?? (() => {
+              const agent = new HttpsAgent({
+                ...tlsOptions,
+                keepAlive: true,
+                ...(runtime.lookup === undefined ? {} : { lookup: runtime.lookup }),
+              });
+              const tlsConfig = runtime.config.upstreamTls;
+              if (tlsConfig !== undefined) {
+                addTlsPeerCertificateValidator(agent, (socket) => upstreamPeerCertificateIsAllowed(tlsConfig, this.tlsSecrets, socket));
+              }
+              state.httpsAgent = agent;
+              return agent;
+            })();
       const requestOptions = {
         ...addressOptions,
         method: checker.method,
         path: checker.path,
         headers,
         ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
-        ...(runtime.tlsOptions === undefined
-          ? { agent: config.reuseConnection ? (state.httpAgent ??= new Agent({ keepAlive: true, ...(runtime.lookup === undefined ? {} : { lookup: runtime.lookup }) })) : false }
-          : { agent: httpsAgent }),
+        agent: requestAgent,
         ...(runtime.tlsOptions === undefined ? {} : tlsOptions),
       };
       const request = runtime.tlsOptions === undefined
@@ -12312,25 +15093,44 @@ export class EnvoyProxy {
           : config.alpnProtocols,
         ...(this.upstreamServername(runtime, endpoint) === undefined ? {} : { servername: this.upstreamServername(runtime, endpoint) }),
       };
+      const healthConnectionOptions = {
+        ...endpointSocketOptions(endpoint, endpoint.kind === 'socket_address' ? config.altPort ?? endpoint.port : undefined),
+        ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
+        ...(this.upstreamServername(runtime, endpoint) === undefined ? {} : { servername: this.upstreamServername(runtime, endpoint) }),
+        ...(runtime.tlsOptions === undefined ? {} : {
+          ALPNProtocols: config.alpnProtocols === undefined || config.alpnProtocols.length === 0
+            ? ['h2']
+            : config.alpnProtocols,
+        }),
+      };
+      const createHealthConnection = runtime.config.upstreamProxyProtocol !== undefined
+        ? () => connectUpstreamProxyProtocolSocket(
+          healthConnectionOptions,
+          runtime.tlsOptions === undefined ? undefined : tlsSettings,
+          runtime.config.upstreamProxyProtocol!,
+          undefined,
+          endpoint.proxyProtocolAddedTlvs,
+          undefined,
+          upstreamProxyProtocolFormatterContext(runtime.config, endpoint),
+        )
+        : endpoint.kind === 'pipe'
+          ? () => runtime.tlsOptions === undefined
+            ? connectTcp({ path: nodeSocketPath(endpoint.path) })
+            : connectUpstreamTls({
+              path: nodeSocketPath(endpoint.path),
+              ...runtime.tlsOptions,
+              ALPNProtocols: config.alpnProtocols === undefined || config.alpnProtocols.length === 0
+                ? ['h2']
+                : config.alpnProtocols,
+              ...(this.upstreamServername(runtime, endpoint) === undefined
+                ? {}
+                : { servername: this.upstreamServername(runtime, endpoint) }),
+            })
+          : undefined;
       session = connectHttp2(address, {
         ...tlsSettings,
         ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
-        ...(endpoint.kind === 'pipe'
-          ? {
-            createConnection: () => runtime.tlsOptions === undefined
-              ? connectTcp({ path: nodeSocketPath(endpoint.path) })
-              : connectUpstreamTls({
-                path: nodeSocketPath(endpoint.path),
-                ...runtime.tlsOptions,
-                ALPNProtocols: config.alpnProtocols === undefined || config.alpnProtocols.length === 0
-                  ? ['h2']
-                  : config.alpnProtocols,
-                ...(this.upstreamServername(runtime, endpoint) === undefined
-                  ? {}
-                  : { servername: this.upstreamServername(runtime, endpoint) }),
-              }),
-          }
-          : {}),
+        ...(createHealthConnection === undefined ? {} : { createConnection: createHealthConnection }),
         peerMaxConcurrentStreams: 1,
       });
       state.http2Session = session;
@@ -12499,16 +15299,34 @@ export class EnvoyProxy {
       let socket = state.tcpSocket;
       if (socket === undefined || socket.destroyed) {
         const addressOptions = endpointSocketOptions(endpoint, port);
-        const connectionOptions = runtime.tlsOptions === undefined ? undefined : {
+        const lookupOptions = endpoint.kind === 'socket_address' && runtime.lookup !== undefined
+          ? { lookup: runtime.lookup }
+          : {};
+        const servername = this.upstreamServername(runtime, endpoint);
+        const tlsTransportOptions = runtime.tlsOptions === undefined ? undefined : {
           ...runtime.tlsOptions,
-          ...addressOptions,
-          ...(this.upstreamServername(runtime, endpoint) === undefined ? {} : { servername: this.upstreamServername(runtime, endpoint) }),
+          ...(servername === undefined ? {} : { servername }),
           ...(config.alpnProtocols === undefined ? {} : { ALPNProtocols: config.alpnProtocols }),
-          ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
         };
-        socket = connectionOptions === undefined
-          ? connectTcp({ ...addressOptions, ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}) })
-          : connectUpstreamTls(connectionOptions);
+        const connectionOptions = {
+          ...addressOptions,
+          ...lookupOptions,
+          ...(servername === undefined ? {} : { servername }),
+          ...(config.alpnProtocols === undefined ? {} : { ALPNProtocols: config.alpnProtocols }),
+        };
+        socket = runtime.config.upstreamProxyProtocol !== undefined
+          ? connectUpstreamProxyProtocolSocket(
+            connectionOptions,
+            tlsTransportOptions,
+            runtime.config.upstreamProxyProtocol,
+            undefined,
+            endpoint.proxyProtocolAddedTlvs,
+            undefined,
+            upstreamProxyProtocolFormatterContext(runtime.config, endpoint),
+          )
+          : tlsTransportOptions === undefined
+            ? connectTcp({ ...addressOptions, ...lookupOptions })
+            : connectUpstreamTls({ ...tlsTransportOptions, ...addressOptions, ...lookupOptions });
         if (config.reuseConnection) {
           state.tcpSocket = socket;
           state.tcpProxyProtocolSent = false;
@@ -12634,6 +15452,522 @@ export class EnvoyProxy {
 
   private incrementCounter(name: string, amount = 1): void {
     this.counters.set(name, (this.counters.get(name) ?? 0) + amount);
+  }
+
+  private writeHttpAccessLogs(
+    listener: HttpListener,
+    request: ProxyHttpRequest,
+    response: ProxyHttpResponse,
+    startedAt: number,
+    startTime: Date,
+    requestHeaders: IncomingHttpHeaders,
+    routeName: string | undefined,
+  ): void {
+    const responseHeaders: IncomingHttpHeaders = {};
+    for (const [name, value] of Object.entries(response.getHeaders())) {
+      if (value === undefined) continue;
+      responseHeaders[name] = Array.isArray(value) ? value.map(String) : String(value);
+    }
+    const socket = requestSocket(request);
+    const formatterContext: HeaderMutationFormatterContext = {
+      request,
+      requestHeaders,
+      responseHeaders,
+      responseCode: response.statusCode,
+      startTime: startTime.toISOString(),
+      durationMs: Math.max(0, performance.now() - startedAt),
+      routeName,
+      downstreamRemote: {
+        ...(socket.remoteAddress === undefined ? {} : { address: socket.remoteAddress }),
+        ...(socket.remotePort === undefined ? {} : { port: socket.remotePort }),
+      },
+    };
+    for (const accessLog of listener.accessLogs ?? []) {
+      const line = accessLog.jsonFormat === undefined
+        ? formatHeaderMutationTemplate(accessLog.formatString ?? '', {
+          ...formatterContext,
+          missingValueFallback: accessLog.omitEmptyValues ? '' : '-',
+        })
+        : formatFileAccessLogJson(accessLog.jsonFormat, formatterContext, accessLog.omitEmptyValues);
+      const previous = this.pendingAccessLogWrites.get(accessLog.path) ?? Promise.resolve();
+      const pending = previous.then(() => appendFile(accessLog.path, line)).catch(() => {
+        this.incrementCounter(`http.${listener.statPrefix}.access_log.write_error`);
+      });
+      this.pendingAccessLogWrites.set(accessLog.path, pending);
+    }
+  }
+
+  private recordHttpTraceSpan(
+    listener: HttpListener,
+    request: ProxyHttpRequest,
+    response: HttpTraceResponse,
+    context: HttpTraceContext | undefined,
+    startedAt: number,
+    startTime: Date,
+    requestHeaders: IncomingHttpHeaders,
+    routeName: string | undefined,
+    routeTracing: HttpRouteTracingConfig | undefined,
+    filterContext: CorsRequestContext | undefined,
+  ): void {
+    const tracing = listener.tracing;
+    const provider = tracing?.provider;
+    if (context === undefined || !context.sampled || tracing === undefined || provider === undefined
+      || (provider.serviceCluster === undefined && provider.kind !== 'xray')) return;
+    const responseHeaders: IncomingHttpHeaders = {};
+    for (const [name, value] of Object.entries(response.getHeaders?.() ?? {})) {
+      if (value === undefined) continue;
+      responseHeaders[name] = Array.isArray(value) ? value.map(String) : String(value);
+    }
+    const socket = requestSocket(request);
+    const durationMs = Math.max(0, performance.now() - startedAt);
+    const formatterContext: HeaderMutationFormatterContext = {
+      request,
+      requestHeaders,
+      responseHeaders,
+      responseCode: response.statusCode,
+      startTime: startTime.toISOString(),
+      durationMs,
+      routeName,
+      dynamicMetadata: filterContext?.dynamicMetadata,
+      filterState: filterContext?.stringFilterState,
+      routeMetadata: filterContext?.routeMetadata,
+      virtualHostMetadata: filterContext?.virtualHostMetadata,
+      listenerMetadata: filterContext?.listenerMetadata,
+      listenerFilterChainMetadata: filterContext?.listenerFilterChainMetadata,
+      clusterMetadata: filterContext?.clusterMetadata,
+      upstreamHostMetadata: filterContext?.upstreamHostMetadata,
+      downstreamRemote: {
+        ...(socket.remoteAddress === undefined ? {} : { address: socket.remoteAddress }),
+        ...(socket.remotePort === undefined ? {} : { port: socket.remotePort }),
+      },
+    };
+    let path = request.url ?? '/';
+    let originalUrl = path;
+    try {
+      const parsedUrl = new URL(path, 'http://envoy.invalid');
+      path = parsedUrl.pathname;
+      originalUrl = `${parsedUrl.pathname}${parsedUrl.search}`;
+    } catch {
+      path = path.split('?', 1)[0] ?? '/';
+    }
+    path = path.slice(0, tracing.maxPathTagLength);
+    const authority = firstHeaderValue(requestHeaders, ':authority') ?? firstHeaderValue(requestHeaders, 'host');
+    const operationTemplate = context.operationTemplate ?? tracing.operation;
+    const operation = operationTemplate === undefined
+      ? provider.kind === 'zipkin'
+        ? authority?.split(':')[0] ?? 'unknown'
+        : 'ingress'
+      : formatHeaderMutationTemplate(operationTemplate, {
+        ...formatterContext,
+        missingValueFallback: '',
+      });
+    const requestId = firstHeaderValue(requestHeaders, 'x-request-id');
+    const userAgent = firstHeaderValue(requestHeaders, 'user-agent');
+    const customTags = this.resolveHttpTraceCustomTags(tracing.customTags ?? [], routeTracing?.customTags ?? [], formatterContext);
+    const details = {
+      serviceName: provider.kind === 'zipkin' ? this.config.clusterName || 'envoy' : provider.serviceName,
+      operation: operation || (provider.kind === 'zipkin' ? authority?.split(':')[0] ?? 'unknown' : 'ingress'),
+      spanKind: 'server' as const,
+      method: request.method ?? 'GET',
+      path,
+      scheme: firstHeaderValue(requestHeaders, ':scheme')
+        ?? firstHeaderValue(requestHeaders, 'x-forwarded-proto')
+        ?? ('encrypted' in request.socket && request.socket.encrypted ? 'https' : 'http'),
+      ...(authority === undefined ? {} : { authority }),
+      protocol: request.httpVersion,
+      statusCode: response.statusCode ?? 0,
+      ...(contentLengthFromHeaders(requestHeaders) === undefined ? {} : { requestContentLength: contentLengthFromHeaders(requestHeaders) }),
+      ...(contentLengthFromHeaders(responseHeaders) === undefined ? {} : { responseContentLength: contentLengthFromHeaders(responseHeaders) }),
+      ...(socket.localAddress === undefined ? {} : { localAddress: socket.localAddress }),
+      ...(socket.localPort === undefined ? {} : { localPort: socket.localPort }),
+      ...(socket.remoteAddress === undefined ? {} : { remoteAddress: socket.remoteAddress, peerAddress: socket.remoteAddress }),
+      ...(socket.remotePort === undefined ? {} : { peerPort: socket.remotePort }),
+      originalUrl,
+      ...(routeName === undefined ? {} : { routeName }),
+      ...(requestId === undefined ? {} : { requestId }),
+      ...(userAgent === undefined ? {} : { userAgent }),
+      ...(customTags.length === 0 ? {} : { customTags }),
+      durationNs: process.hrtime.bigint() - context.startTimeMonotonicNs,
+    };
+    this.trackHttpTraceExport(listener, context, details, formatterContext);
+  }
+
+  private xraySamplingStrategy(listener: HttpListener): XRaySamplingStrategy | undefined {
+    const provider = listener.tracing?.provider;
+    if (provider?.kind !== 'xray') return undefined;
+    let strategy = this.xraySamplingStrategies.get(provider);
+    if (strategy === undefined) {
+      strategy = new XRaySamplingStrategy();
+      this.xraySamplingStrategies.set(provider, strategy);
+    }
+    return strategy;
+  }
+
+  private createHttpSocketTraceRecorder(
+    listener: HttpListener,
+    request: IncomingMessage,
+    downstream: Duplex,
+    headers: IncomingHttpHeaders,
+  ): {
+    context: HttpTraceContext | undefined;
+    updateRoute: (route: HttpRoute | undefined, routeHeaders: IncomingHttpHeaders, filterContext?: CorsRequestContext) => void;
+    recordDownstreamResponse: (statusCode: number, responseHeaders: IncomingHttpHeaders) => void;
+  } {
+    const startedAt = performance.now();
+    const startTime = new Date();
+    const context = createRequestTraceContext(
+      listener,
+      headers,
+      this.config.runtimeLayers,
+      request.method ?? 'GET',
+      request.url ?? '/',
+      this.xraySamplingStrategy(listener),
+    );
+    let routeName: string | undefined;
+    let routeTracing: HttpRouteTracingConfig | undefined;
+    let filterContext: CorsRequestContext | undefined;
+    let responseStatusCode: number | undefined;
+    let responseHeaders: IncomingHttpHeaders = {};
+    let recorded = false;
+    const traceResponse: HttpTraceResponse = {
+      get statusCode() { return responseStatusCode; },
+      getHeaders: () => responseHeaders,
+    };
+    const record = (): void => {
+      if (recorded) return;
+      recorded = true;
+      this.recordHttpTraceSpan(
+        listener,
+        request,
+        traceResponse,
+        context,
+        startedAt,
+        startTime,
+        headers,
+        routeName,
+        routeTracing,
+        filterContext,
+      );
+    };
+    downstream.once('close', record);
+    return {
+      context,
+      updateRoute: (route, routeHeaders, nextFilterContext) => {
+        applyResolvedRouteTraceConfig(listener, route, routeHeaders, context, this.config.runtimeLayers);
+        routeName = route?.name;
+        routeTracing = route?.tracing;
+        filterContext = nextFilterContext;
+      },
+      recordDownstreamResponse: (statusCode, nextHeaders) => {
+        responseStatusCode = statusCode;
+        responseHeaders = nextHeaders;
+      },
+    };
+  }
+
+  private recordHttpUpstreamTraceSpan(
+    runtime: ClusterRuntime,
+    endpointIndex: number,
+    options: HttpUpstreamTraceOptions,
+    context: HttpTraceContext,
+    startedAt: number,
+    startTime: Date,
+    method: string,
+    path: string,
+    requestHeaders: IncomingHttpHeaders,
+    response: UpstreamResponse | undefined,
+    failed: boolean,
+  ): void {
+    const tracing = options.listener.tracing;
+    const provider = tracing?.provider;
+    if (!context.sampled || tracing === undefined || provider === undefined
+      || (provider.serviceCluster === undefined && provider.kind !== 'xray')) return;
+    const responseHeaders: IncomingHttpHeaders = {};
+    const responseTrailers: IncomingHttpHeaders = {};
+    for (const [name, value] of Object.entries(response?.headers ?? {})) {
+      if (value === undefined) continue;
+      responseHeaders[name] = Array.isArray(value) ? value.map(String) : String(value);
+    }
+    for (const [name, value] of Object.entries(response?.trailers ?? {})) {
+      if (value === undefined) continue;
+      responseTrailers[name] = Array.isArray(value) ? value.map(String) : String(value);
+    }
+    const durationMs = Math.max(0, performance.now() - startedAt);
+    const request = options.request;
+    const formatterContext: HeaderMutationFormatterContext = {
+      request,
+      requestHeaders: options.requestHeaders,
+      responseHeaders,
+      responseTrailers,
+      responseCode: response?.statusCode ?? 0,
+      startTime: startTime.toISOString(),
+      durationMs,
+      routeName: options.routeName,
+      dynamicMetadata: options.filterContext?.dynamicMetadata,
+      filterState: options.filterContext?.stringFilterState,
+      routeMetadata: options.filterContext?.routeMetadata,
+      virtualHostMetadata: options.filterContext?.virtualHostMetadata,
+      listenerMetadata: options.filterContext?.listenerMetadata,
+      listenerFilterChainMetadata: options.filterContext?.listenerFilterChainMetadata,
+      clusterMetadata: options.filterContext?.clusterMetadata,
+      upstreamHostMetadata: options.filterContext?.upstreamHostMetadata,
+      downstreamRemote: (() => {
+        const socket = requestSocket(request);
+        return {
+          ...(socket.remoteAddress === undefined ? {} : { address: socket.remoteAddress }),
+          ...(socket.remotePort === undefined ? {} : { port: socket.remotePort }),
+        };
+      })(),
+    };
+    const endpoint = runtime.config.endpoints[endpointIndex];
+    const authority = firstHeaderValue(requestHeaders, ':authority')
+      ?? firstHeaderValue(requestHeaders, 'host')
+      ?? endpoint?.hostname;
+    const defaultOperation = tracing?.provider?.kind === 'zipkin'
+      ? authority?.split(':')[0] ?? runtime.config.name
+      : `router ${runtime.config.name} egress`;
+    const operationTemplate = options.routeTracing?.upstreamOperation ?? tracing.upstreamOperation;
+    const operation = operationTemplate === undefined
+      ? defaultOperation
+      : formatHeaderMutationTemplate(operationTemplate, {
+        ...formatterContext,
+        missingValueFallback: '',
+        unknownFormatterValuesAreEmpty: true,
+      }) || defaultOperation;
+    const customTags = this.resolveHttpTraceCustomTags(
+      tracing.customTags ?? [],
+      options.routeTracing?.customTags ?? [],
+      formatterContext,
+    );
+    const peerAddress = endpoint === undefined ? undefined : displayNetworkAddress(endpoint);
+    const requestId = firstHeaderValue(options.requestHeaders, 'x-request-id');
+    const userAgent = firstHeaderValue(options.requestHeaders, 'user-agent');
+    this.trackHttpTraceExport(options.listener, context, {
+      serviceName: provider.kind === 'zipkin' ? this.config.clusterName || 'envoy' : provider.serviceName,
+      operation,
+      spanKind: 'client',
+      method,
+      path: path.split('?', 1)[0]!.slice(0, tracing.maxPathTagLength),
+      scheme: runtime.config.upstreamTls === undefined ? 'http' : 'https',
+      ...(authority === undefined ? {} : { authority }),
+      protocol: runtime.config.upstreamProtocol === 'HTTP2' ? '2.0' : '1.1',
+      statusCode: response?.statusCode ?? 0,
+      ...(contentLengthFromHeaders(requestHeaders) === undefined ? {} : { requestContentLength: contentLengthFromHeaders(requestHeaders) }),
+      ...(contentLengthFromHeaders(responseHeaders) === undefined ? {} : { responseContentLength: contentLengthFromHeaders(responseHeaders) }),
+      ...(requestSocket(request).localAddress === undefined ? {} : { localAddress: requestSocket(request).localAddress }),
+      ...(requestSocket(request).localPort === undefined ? {} : { localPort: requestSocket(request).localPort }),
+      ...(endpoint?.kind === 'socket_address' ? { remoteAddress: endpoint.host, peerPort: endpoint.port } : {}),
+      upstreamCluster: runtime.config.name,
+      ...(peerAddress === undefined ? {} : { peerAddress }),
+      ...(options.retryCount === 0 ? {} : { retryCount: options.retryCount }),
+      error: failed || response === undefined,
+      ...(options.routeName === undefined ? {} : { routeName: options.routeName }),
+      ...(requestId === undefined ? {} : { requestId }),
+      ...(userAgent === undefined ? {} : { userAgent }),
+      ...(customTags.length === 0 ? {} : { customTags }),
+      durationNs: process.hrtime.bigint() - context.startTimeMonotonicNs,
+    }, formatterContext);
+  }
+
+  private startHttpUpstreamTraceSpan(
+    runtime: ClusterRuntime,
+    endpointIndex: number,
+    tracing: HttpTracingConfig | undefined,
+    traceContext: HttpTraceContext | undefined,
+    traceOptions: HttpUpstreamTraceOptions | undefined,
+    method: string,
+    path: string,
+    headers: IncomingHttpHeaders,
+  ): { context: HttpTraceContext | undefined; finish: (response?: UpstreamResponse, failed?: boolean) => void } {
+    const shouldSpawnUpstreamSpan = tracing?.spawnUpstreamSpan === true
+      || (tracing?.provider?.kind === 'zipkin' && tracing.provider.splitSpansForRequest === true);
+    const context = shouldSpawnUpstreamSpan
+      && traceContext !== undefined
+      && traceOptions !== undefined
+      ? createChildHttpTraceContext(traceContext)
+      : undefined;
+    const startedAt = context === undefined ? 0 : performance.now();
+    const startTime = context === undefined ? undefined : new Date();
+    let completed = false;
+    const finish = (response?: UpstreamResponse, failed = false): void => {
+      if (context === undefined || traceOptions === undefined || completed) return;
+      completed = true;
+      this.recordHttpUpstreamTraceSpan(
+        runtime,
+        endpointIndex,
+        traceOptions,
+        context,
+        startedAt,
+        startTime ?? new Date(),
+        method,
+        path,
+        headers,
+        response,
+        failed,
+      );
+    };
+    applyRequestTraceContext(headers, tracing, context ?? traceContext);
+    return { context, finish };
+  }
+
+  private trackHttpTraceExport(
+    listener: HttpListener,
+    context: HttpTraceContext,
+    details: Parameters<typeof encodeOtlpTraceExportRequest>[1],
+    formatterContext?: HeaderMutationFormatterContext,
+  ): void {
+    const pending = this.sendHttpTraceExport(listener, context, details, formatterContext);
+    this.pendingHttpTraceExports.add(pending);
+    void pending.then(
+      () => this.pendingHttpTraceExports.delete(pending),
+      () => {
+        this.pendingHttpTraceExports.delete(pending);
+        this.incrementCounter(`http.${listener.statPrefix}.tracing.export_failure`);
+      },
+    );
+  }
+
+  private async sendHttpTraceExport(
+    listener: HttpListener,
+    context: HttpTraceContext,
+    details: Parameters<typeof encodeOtlpTraceExportRequest>[1],
+    formatterContext?: HeaderMutationFormatterContext,
+  ): Promise<void> {
+    const provider = listener.tracing?.provider;
+    if (provider?.kind === 'xray') {
+      const endpoint = provider.daemonEndpoint;
+      if (endpoint?.kind !== 'socket_address') {
+        this.incrementCounter(`http.${listener.statPrefix}.tracing.export_failure`);
+        return;
+      }
+      const forwardedFor = firstHeaderValue(formatterContext?.requestHeaders ?? {}, 'x-forwarded-for');
+      const payload = encodeXRayDaemonMessage(context, details, {
+        segmentName: provider.segmentName ?? provider.serviceName,
+        ...(provider.segmentOrigin === undefined ? {} : { origin: provider.segmentOrigin }),
+        ...(provider.segmentAwsMetadata === undefined ? {} : { aws: provider.segmentAwsMetadata }),
+        ...(forwardedFor === undefined ? {} : { forwardedFor }),
+      });
+      const socketKey = `${endpoint.host}:${endpoint.port}`;
+      let socket = this.xrayDaemonSockets.get(socketKey);
+      if (socket === undefined) {
+        socket = createUdpSocket(isIP(endpoint.host) === 6 ? 'udp6' : 'udp4');
+        socket.on('error', () => undefined);
+        this.xrayDaemonSockets.set(socketKey, socket);
+      }
+      await new Promise<void>((resolve) => {
+        socket!.send(payload, endpoint.port, endpoint.host, (error) => {
+          if (error === null) this.incrementCounter(`http.${listener.statPrefix}.tracing.spans_sent`);
+          else this.incrementCounter(`http.${listener.statPrefix}.tracing.export_failure`);
+          resolve();
+        });
+      });
+      return;
+    }
+    const serviceCluster = provider?.serviceCluster;
+    if (provider === undefined || serviceCluster === undefined) return;
+    const runtime = this.clusters.get(serviceCluster);
+    const selected = runtime !== undefined
+      && (provider.kind === 'zipkin' || provider.kind === 'datadog' || runtime.config.upstreamProtocol === 'HTTP2')
+      ? this.selectUpstream(runtime, 'request')
+      : undefined;
+    if (runtime === undefined || selected === undefined) {
+      this.incrementCounter(`http.${listener.statPrefix}.tracing.export_failure`);
+      return;
+    }
+    const isOpenTelemetry = provider.kind === 'opentelemetry';
+    const isDatadog = provider.kind === 'datadog';
+    const headers: IncomingHttpHeaders = isOpenTelemetry
+      ? {
+        host: provider.serviceAuthority ?? serviceCluster,
+        'content-type': 'application/grpc',
+        'grpc-accept-encoding': 'identity',
+        te: 'trailers',
+      }
+      : isDatadog
+        ? {
+          host: provider.serviceAuthority ?? serviceCluster,
+          'content-type': 'application/msgpack',
+        }
+        : {
+        host: provider.serviceAuthority ?? serviceCluster,
+        'content-type': provider.collectorEndpointVersion === 'HTTP_PROTO' ? 'application/x-protobuf' : 'application/json',
+      };
+    for (const header of provider.serviceInitialMetadata) {
+      const value = header.formatValue
+        ? formatHeaderMutationTemplate(header.value, {
+          ...formatterContext,
+          requestHeaders: formatterContext?.requestHeaders ?? {},
+          target: 'request_headers',
+          missingValueFallback: '',
+        })
+        : header.value;
+      applyOrderedHeaderAddition(headers, { ...header, value });
+    }
+    const path = isOpenTelemetry
+      ? '/opentelemetry.proto.collector.trace.v1.TraceService/Export'
+      : isDatadog ? '/v0.4/traces' : provider.servicePath ?? '/api/v2/spans';
+    const payload = isOpenTelemetry
+      ? encodeGrpcFrame(encodeOtlpTraceExportRequest(context, details))
+      : isDatadog
+        ? encodeDatadogTraceExportRequest(context, details)
+        : encodeZipkinTraceExportRequest(
+        context,
+        details,
+        provider.collectorEndpointVersion ?? 'HTTP_JSON',
+      );
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let upstreamRequest: UpstreamRequest | undefined;
+      const timeout = setTimeout(() => {
+        upstreamRequest?.destroy(new Error(`${provider.kind} trace export timed out`));
+        finish(false);
+      }, provider.serviceTimeoutMs);
+      timeout.unref();
+      const finish = (success: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        if (success) this.incrementCounter(`http.${listener.statPrefix}.tracing.spans_sent`);
+        else this.incrementCounter(`http.${listener.statPrefix}.tracing.export_failure`);
+        resolve();
+      };
+      try {
+        upstreamRequest = this.sendUpstreamRequest(
+          runtime,
+          selected.endpointIndex,
+          'POST',
+          path,
+          headers,
+          (upstreamResponse) => {
+            upstreamResponse.resume();
+            upstreamResponse.once('error', () => finish(false));
+            upstreamResponse.once('aborted', () => finish(false));
+            upstreamResponse.once('end', () => {
+              const statusCode = upstreamResponse.statusCode ?? 0;
+              const grpcStatus = firstHeaderValue(upstreamResponse.trailers, 'grpc-status');
+              finish(isOpenTelemetry
+                ? statusCode === 200 && grpcStatus === '0'
+                : isDatadog ? statusCode === 200 : statusCode === 202);
+            });
+          },
+        );
+        upstreamRequest.once('error', () => finish(false));
+        upstreamRequest.end(payload);
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  private async flushAccessLogs(): Promise<void> {
+    await Promise.all(this.pendingAccessLogWrites.values());
+    this.pendingAccessLogWrites.clear();
+  }
+
+  private async flushHttpTraceExports(): Promise<void> {
+    while (this.pendingHttpTraceExports.size > 0) {
+      await Promise.all([...this.pendingHttpTraceExports]);
+    }
   }
 
   private consumeLocalRateLimitToken(
@@ -12986,6 +16320,43 @@ export class EnvoyProxy {
     );
   }
 
+  private resolveHttpTraceCustomTags(
+    hcmTags: readonly HttpTracingCustomTag[],
+    routeTags: readonly HttpTracingCustomTag[],
+    formatterContext: HeaderMutationFormatterContext,
+  ): NonNullable<HttpTraceSpanDetails['customTags']> {
+    const byName = new Map<string, HttpTracingCustomTag>();
+    for (const tag of routeTags) if (!byName.has(tag.tag)) byName.set(tag.tag, tag);
+    for (const tag of hcmTags) if (!byName.has(tag.tag)) byName.set(tag.tag, tag);
+
+    const resolved: NonNullable<HttpTraceSpanDetails['customTags']> = [];
+    for (const tag of byName.values()) {
+      let value: string | undefined;
+      if (tag.kind === 'literal' || tag.kind === 'environment') {
+        value = tag.value;
+      } else if (tag.kind === 'request_header') {
+        value = firstHeaderValue(formatterContext.requestHeaders ?? {}, tag.name) ?? tag.defaultValue;
+      } else if (tag.kind === 'formatter') {
+        value = formatHeaderMutationTemplate(tag.template, {
+          ...formatterContext,
+          missingValueFallback: '',
+          unknownFormatterValuesAreEmpty: true,
+        });
+      } else {
+        const metadata = tag.metadataKind === 'request'
+          ? formatterContext.dynamicMetadata?.get(tag.metadataKey.namespace)
+          : tag.metadataKind === 'route'
+            ? formatterContext.routeMetadata?.[tag.metadataKey.namespace]
+            : tag.metadataKind === 'cluster'
+              ? formatterContext.clusterMetadata?.[tag.metadataKey.namespace]
+              : formatterContext.upstreamHostMetadata?.[tag.metadataKey.namespace];
+        value = formatTraceMetadataValue(metadataValueAtPath(metadata, tag.metadataKey.path)) ?? tag.defaultValue;
+      }
+      if (value !== undefined && value !== '') resolved.push({ name: tag.tag, value, valueType: tag.valueType });
+    }
+    return resolved;
+  }
+
   private healthCheckResponseContext(
     listener: HttpListener,
     request: ProxyHttpRequest,
@@ -13250,6 +16621,17 @@ export class EnvoyProxy {
     return true;
   }
 
+  private respondToHttpRateLimitFilterReply(
+    request: ProxyHttpRequest,
+    result: CorsDecodeResult,
+    writeReply: (reply: HttpRateLimitFilterReply, context: CorsRequestContext | undefined) => void,
+  ): boolean {
+    if (result.rateLimitReply === undefined) return false;
+    request.resume();
+    writeReply(result.rateLimitReply, result.context);
+    return true;
+  }
+
   private respondToFaultOrCdnLoopReply(
     request: ProxyHttpRequest,
     result: CorsDecodeResult,
@@ -13306,6 +16688,1036 @@ export class EnvoyProxy {
     dynamicMetadata.set('envoy.filters.http.fault', config.filterMetadata ?? {});
   }
 
+  private attachRateLimitStreamDoneChecks(
+    response: ProxyHttpResponse | Duplex,
+    context: CorsRequestContext | undefined,
+  ): void {
+    const checks = context?.rateLimitStreamDoneChecks;
+    if (checks === undefined || checks.length === 0) return;
+    const runChecks = (headers: IncomingHttpHeaders, responseCode?: number): void => {
+      for (const check of checks) check(headers, responseCode);
+    };
+    if (!('getHeaders' in response) || typeof response.getHeaders !== 'function' || !('statusCode' in response)) {
+      response.once('close', () => runChecks(context?.responseHeaders ?? {}, 200));
+      return;
+    }
+    const downstreamResponse = response as ProxyHttpResponse;
+    downstreamResponse.once('finish', () => {
+      const responseHeaders: IncomingHttpHeaders = { ...(context?.responseHeaders ?? {}) };
+      for (const [name, value] of Object.entries(downstreamResponse.getHeaders())) {
+        if (value === undefined || name.startsWith(':')) continue;
+        responseHeaders[name.toLowerCase()] = Array.isArray(value)
+          ? value.map(String)
+          : String(value);
+      }
+      runChecks(responseHeaders, downstreamResponse.statusCode);
+    });
+  }
+
+  private sendRateLimitServiceCheck(
+    config: HttpRateLimitConfig,
+    domain: string,
+    descriptors: readonly RateLimitRequestDescriptor[],
+    hitsAddend?: number,
+  ): Promise<RateLimitServiceResponse> {
+    const runtime = this.clusters.get(config.serviceCluster);
+    if (runtime === undefined) {
+      return Promise.reject(new Error(`rate-limit service cluster ${JSON.stringify(config.serviceCluster)} is not configured`));
+    }
+    if (runtime.config.upstreamProtocol !== 'HTTP2') {
+      return Promise.reject(new Error(`rate-limit service cluster ${JSON.stringify(config.serviceCluster)} must use HTTP/2`));
+    }
+    const selected = this.selectUpstream(runtime, 'request');
+    if (selected === undefined) {
+      return Promise.reject(new Error(`rate-limit service cluster ${JSON.stringify(config.serviceCluster)} has no available endpoint`));
+    }
+    const payload = encodeRateLimitRequest(domain, descriptors, hitsAddend);
+    const headers: IncomingHttpHeaders = {
+      host: config.serviceAuthority ?? config.serviceCluster,
+      'content-type': 'application/grpc',
+      'grpc-accept-encoding': 'identity',
+      te: 'trailers',
+    };
+    for (const addition of config.serviceInitialMetadata) applyOrderedHeaderAddition(headers, addition);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeout: NodeJS.Timeout | undefined;
+      let upstreamRequest: UpstreamRequest | undefined;
+      const finish = (callback: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timeout !== undefined) clearTimeout(timeout);
+        callback();
+      };
+      const fail = (error: Error): void => finish(() => reject(error));
+      try {
+        upstreamRequest = this.sendUpstreamRequest(
+          selected.runtime,
+          selected.endpointIndex,
+          'POST',
+          '/envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit',
+          headers,
+          (upstreamResponse) => {
+            const chunks: Buffer[] = [];
+            let receivedBytes = 0;
+            upstreamResponse.on('data', (chunk: Buffer | string) => {
+              const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              receivedBytes += bytes.length;
+              if (config.serviceMaxReceiveMessageBytes !== undefined
+                && config.serviceMaxReceiveMessageBytes > 0
+                && receivedBytes > config.serviceMaxReceiveMessageBytes + 5) {
+                fail(new Error(`rate-limit service response exceeds max_receive_message_length (${config.serviceMaxReceiveMessageBytes} bytes)`));
+                upstreamRequest?.destroy();
+                return;
+              }
+              chunks.push(bytes);
+            });
+            upstreamResponse.once('error', fail);
+            upstreamResponse.once('aborted', () => fail(new Error('rate-limit service response was aborted')));
+            upstreamResponse.once('end', () => finish(() => {
+              const statusCode = upstreamResponse.statusCode ?? Number(firstHeaderValue(upstreamResponse.headers, ':status') ?? 0);
+              const grpcStatus = firstHeaderValue(upstreamResponse.trailers, 'grpc-status');
+              if (statusCode !== 200 || grpcStatus !== '0') {
+                reject(new Error(`rate-limit service gRPC request failed with HTTP ${statusCode} and gRPC status ${grpcStatus ?? 'missing'}`));
+                return;
+              }
+              try {
+                resolve(decodeRateLimitGrpcResponse(
+                  Buffer.concat(chunks, receivedBytes),
+                  config.serviceMaxReceiveMessageBytes,
+                ));
+              } catch (error) {
+                reject(error instanceof Error ? error : new Error(String(error)));
+              }
+            }));
+          },
+        );
+        upstreamRequest.once('error', fail);
+        if (config.timeoutMs > 0) {
+          timeout = setTimeout(() => {
+            fail(new Error(`rate-limit service request timed out after ${config.timeoutMs} ms`));
+            upstreamRequest?.destroy();
+          }, config.timeoutMs);
+        }
+        upstreamRequest.end(payload);
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  private sendExtAuthzCheck(
+    config: ExtAuthzConfig,
+    request: ProxyHttpRequest,
+    requestHeaders: IncomingHttpHeaders,
+    body: Buffer | undefined,
+    partialBody: boolean,
+    packAsBytes: boolean,
+    contextExtensions: Readonly<Record<string, string>>,
+    dynamicMetadata: ReadonlyMap<string, Record<string, unknown>>,
+    routeMetadata: FilterMetadata | undefined,
+  ): Promise<ExtAuthzCheckResponse> {
+    const service = config.service;
+    const runtime = this.clusters.get(service.cluster);
+    if (runtime === undefined) return Promise.reject(new Error(`ext_authz cluster ${JSON.stringify(service.cluster)} is not configured`));
+    const selected = this.selectUpstream(runtime, 'request');
+    if (selected === undefined) return Promise.reject(new Error(`ext_authz cluster ${JSON.stringify(service.cluster)} has no available endpoint`));
+
+    let method: string;
+    let path: string;
+    let headers: IncomingHttpHeaders;
+    let payload: Buffer | undefined;
+    let grpc = service.kind === 'grpc';
+    if (service.kind === 'http') {
+      method = request.method ?? firstHeaderValue(requestHeaders, ':method') ?? 'GET';
+      const requestPath = firstHeaderValue(requestHeaders, ':path') ?? request.url ?? '/';
+      path = service.pathOverride ?? `${service.pathPrefix}${requestPath}`;
+      const originalHost = firstHeaderValue(requestHeaders, 'host')
+        ?? firstHeaderValue(requestHeaders, ':authority')
+        ?? service.authority;
+      const allowed = service.allowedHeaders ?? config.allowedHeaders;
+      const isAllowed = (name: string): boolean => {
+        if ((config.disallowedHeaders ?? []).some((matcher) => headerKeyMatches(
+          matcher.kind === 'regex' ? matcher : { ...matcher, ignoreCase: true },
+          name.toLowerCase(),
+        ))) return false;
+        if (['authorization', 'content-length'].includes(name)) return true;
+        if (allowed === undefined) return false;
+        return allowed.some((matcher) => headerKeyMatches(
+          matcher.kind === 'regex' ? matcher : { ...matcher, ignoreCase: true },
+          name.toLowerCase(),
+        ));
+      };
+      headers = {
+        ...(originalHost === undefined ? {} : { host: originalHost }),
+        ':scheme': service.scheme,
+        'content-length': String(body?.length ?? 0),
+      };
+      for (const [name, value] of Object.entries(requestHeaders)) {
+        const normalizedName = name.toLowerCase();
+        if (value === undefined || normalizedName.startsWith(':') || normalizedName === 'host'
+          || normalizedName === 'content-length' || normalizedName === 'x-envoy-auth-partial-body'
+          || hopByHopHeaders.has(normalizedName) || !isAllowed(normalizedName)) continue;
+        headers[normalizedName] = Array.isArray(value) ? value.map(String) : String(value);
+      }
+      if (originalHost !== undefined) headers.host = originalHost;
+      if (body !== undefined) headers['x-envoy-auth-partial-body'] = partialBody ? 'true' : 'false';
+      for (const addition of service.headersToAdd) applyOrderedHeaderAddition(headers, addition);
+      payload = body;
+    } else {
+      if (runtime.config.upstreamProtocol !== 'HTTP2') {
+        return Promise.reject(new Error(`ext_authz gRPC cluster ${JSON.stringify(service.cluster)} must use HTTP/2`));
+      }
+      const methodValue = request.method ?? firstHeaderValue(requestHeaders, ':method') ?? 'GET';
+      const pathValue = firstHeaderValue(requestHeaders, ':path') ?? request.url ?? '/';
+      const hostValue = firstHeaderValue(requestHeaders, 'host') ?? firstHeaderValue(requestHeaders, ':authority') ?? '';
+      const schemeValue = firstHeaderValue(requestHeaders, ':scheme')
+        ?? (requestSocket(request) instanceof TLSSocket ? 'https' : 'http');
+      const socket = requestSocket(request);
+      const allowed = config.allowedHeaders;
+      const checkHeaders: Record<string, string> = {};
+      for (const [name, value] of Object.entries(requestHeaders)) {
+        const normalizedName = name.toLowerCase();
+        if (value === undefined || normalizedName === 'x-envoy-auth-partial-body'
+          || (config.disallowedHeaders ?? []).some((matcher) => headerKeyMatches(
+            matcher.kind === 'regex' ? matcher : { ...matcher, ignoreCase: true },
+            normalizedName,
+          )) || (allowed !== undefined && !allowed.some((matcher) => headerKeyMatches(
+            matcher.kind === 'regex' ? matcher : { ...matcher, ignoreCase: true },
+            normalizedName,
+          )))) continue;
+        checkHeaders[normalizedName] = Array.isArray(value) ? value.map(String).join(',') : String(value);
+      }
+      payload = encodeExtAuthzCheckRequest({
+        method: methodValue,
+        path: pathValue,
+        host: hostValue,
+        scheme: schemeValue,
+        protocol: isHttp2Request(request) ? 'HTTP/2' : 'HTTP/1.1',
+        headers: checkHeaders,
+        ...(body === undefined ? {} : { body }),
+        packAsBytes,
+        partialBody,
+        contextExtensions,
+        metadataContext: Object.fromEntries(config.metadataContextNamespaces.flatMap((namespace) => {
+          const values = dynamicMetadata.get(namespace);
+          return values === undefined ? [] : [[namespace, values]];
+        })),
+        routeMetadataContext: Object.fromEntries(config.routeMetadataContextNamespaces.flatMap((namespace) => {
+          const values = routeMetadata?.[namespace];
+          return values === undefined ? [] : [[namespace, values]];
+        })),
+        ...(socket.remoteAddress === undefined || socket.remotePort === undefined
+          ? {}
+          : { sourceAddress: { address: socket.remoteAddress, port: socket.remotePort } }),
+        ...(socket.localAddress === undefined || socket.localPort === undefined
+          ? {}
+          : { destinationAddress: { address: socket.localAddress, port: socket.localPort } }),
+      });
+      method = 'POST';
+      path = '/envoy.service.auth.v3.Authorization/Check';
+      headers = {
+        host: service.authority ?? service.cluster,
+        'content-type': 'application/grpc',
+        'grpc-accept-encoding': 'identity',
+        te: 'trailers',
+      };
+      for (const addition of service.initialMetadata) applyOrderedHeaderAddition(headers, addition);
+      payload = encodeGrpcFrame(payload);
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeout: NodeJS.Timeout | undefined;
+      let upstreamRequest: UpstreamRequest | undefined;
+      const finish = (callback: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timeout !== undefined) clearTimeout(timeout);
+        callback();
+      };
+      const fail = (error: Error): void => finish(() => reject(error));
+      try {
+        upstreamRequest = this.sendUpstreamRequest(
+          selected.runtime,
+          selected.endpointIndex,
+          method,
+          path,
+          headers,
+          (upstreamResponse) => {
+            const chunks: Buffer[] = [];
+            upstreamResponse.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+            upstreamResponse.once('error', fail);
+            upstreamResponse.once('aborted', () => fail(new Error('ext_authz response was aborted')));
+            upstreamResponse.once('end', () => finish(() => {
+              const statusCode = upstreamResponse.statusCode ?? Number(firstHeaderValue(upstreamResponse.headers, ':status') ?? 0);
+              const responseBody = Buffer.concat(chunks);
+              if (grpc) {
+                const grpcStatus = firstHeaderValue(upstreamResponse.trailers, 'grpc-status');
+                if (statusCode !== 200 || grpcStatus !== '0') {
+                  reject(new Error(`ext_authz gRPC request failed with HTTP ${statusCode} and gRPC status ${grpcStatus ?? 'missing'}`));
+                  return;
+                }
+                try {
+                  resolve(decodeExtAuthzCheckResponse(responseBody));
+                } catch (error) {
+                  reject(error instanceof Error ? error : new Error(String(error)));
+                }
+                return;
+              }
+              const rawHeaders: ExtAuthzResponseHeader[] = [];
+              for (const [name, value] of Object.entries(upstreamResponse.headers)) {
+                if (value === undefined || name.startsWith(':')) continue;
+                const values = Array.isArray(value) ? value : [value];
+                for (const headerValue of values) rawHeaders.push({
+                  key: name.toLowerCase(),
+                  value: String(headerValue),
+                  append: false,
+                });
+              }
+              const headersToRemove = statusCode === 200
+                ? rawHeaders.filter((header) => header.key === 'x-envoy-auth-headers-to-remove')
+                  .flatMap((header) => header.value.split(',').map((name) => name.trim().toLowerCase()).filter(Boolean))
+                : [];
+              const visibleHeaders = rawHeaders.filter((header) => header.key !== 'x-envoy-auth-headers-to-remove');
+              resolve({
+                allowed: statusCode === 200,
+                error: statusCode >= 500 && statusCode <= 599,
+                status: statusCode,
+                body: responseBody,
+                headers: visibleHeaders,
+                headersToRemove,
+                responseHeaders: [],
+                queryParametersToSet: [],
+                queryParametersToRemove: [],
+              });
+            }));
+          },
+        );
+        upstreamRequest.once('error', fail);
+        timeout = setTimeout(() => {
+          fail(new Error(`ext_authz request timed out after ${service.timeoutMs} ms`));
+          upstreamRequest?.destroy();
+        }, service.timeoutMs);
+        upstreamRequest.end(payload);
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  private async sendOAuth2TokenRequest(
+    config: OAuth2Config,
+    credentials: OAuth2ClientCredentials,
+    grant: OAuth2TokenGrant,
+    downstreamRequest: ProxyHttpRequest,
+  ): Promise<OAuth2TokenResponse> {
+    const runtime = this.clusters.get(config.tokenEndpoint.cluster);
+    if (runtime === undefined) throw new Error(`OAuth2 token endpoint cluster ${JSON.stringify(config.tokenEndpoint.cluster)} is not configured`);
+    const endpoint = new URL(config.tokenEndpoint.uri);
+    const path = `${endpoint.pathname || '/'}${endpoint.search}`;
+    const tokenRequest = buildOAuth2TokenRequest(config, credentials, grant);
+    const headers: IncomingHttpHeaders = {
+      ...tokenRequest.headers,
+      host: config.tokenEndpoint.authority,
+      ':scheme': config.tokenEndpoint.scheme,
+      'content-length': String(tokenRequest.body.length),
+    };
+    const outgoingRequestHeaders: IncomingHttpHeaders = {
+      ...headers,
+      ':method': 'POST',
+      ':path': path,
+      ':authority': config.tokenEndpoint.authority,
+    };
+    const retryPolicy = config.retryPolicy;
+    const requestHeadersMatch = retryPolicy === undefined || retryPolicy.retriableRequestHeaders.length === 0
+      || retryPolicy.retriableRequestHeaders.some((matcher) => responseHeaderMatch(outgoingRequestHeaders, matcher));
+    const deadline = performance.now() + config.tokenEndpoint.timeoutMs;
+    let retryNumber = 0;
+    while (true) {
+      const remainingMs = deadline - performance.now();
+      if (remainingMs <= 0) throw new Error(`OAuth2 token exchange timed out after ${config.tokenEndpoint.timeoutMs} ms`);
+      const perTryTimeoutMs = retryPolicy?.perTryTimeoutMs ?? 0;
+      const attemptTimeoutMs = perTryTimeoutMs > 0 ? Math.min(perTryTimeoutMs, remainingMs) : remainingMs;
+      const timeoutFailureKind: OAuth2TokenAttemptFailureKind = perTryTimeoutMs > 0 && remainingMs > perTryTimeoutMs
+        ? 'per_try_timeout'
+        : 'total_timeout';
+      let response: OAuth2TokenEndpointResponse;
+      try {
+        response = await this.sendOAuth2TokenRequestAttempt(
+          runtime,
+          path,
+          headers,
+          tokenRequest.body,
+          downstreamRequest,
+          attemptTimeoutMs,
+          timeoutFailureKind,
+        );
+      } catch (error) {
+        const failureKind = oauth2TokenAttemptFailureKind(error);
+        const retryOn = new Set(retryPolicy?.retryOn ?? []);
+        const retryableTransportFailure = failureKind === 'transport'
+          && (retryOn.has('connect-failure') || retryOn.has('reset') || retryOn.has('reset-before-request') || retryOn.has('refused-stream'));
+        const retryablePerTryTimeout = failureKind === 'per_try_timeout'
+          && (retryOn.has('5xx') || retryOn.has('gateway-error'));
+        if (retryPolicy === undefined || !requestHeadersMatch || retryNumber >= retryPolicy.numRetries
+          || (!retryableTransportFailure && !retryablePerTryTimeout)) throw error;
+        await this.waitForOAuth2Retry(retryPolicy, retryNumber, deadline, downstreamRequest);
+        retryNumber += 1;
+        continue;
+      }
+
+      if (response.status !== 200) {
+        const shouldRetry = retryPolicy !== undefined
+          && requestHeadersMatch
+          && retryNumber < retryPolicy.numRetries
+          && retryPolicyMatchesResponse(retryPolicy, response.status, response.headers);
+        if (!shouldRetry) throw new Error(`OAuth2 token endpoint returned HTTP ${response.status}`);
+        await this.waitForOAuth2Retry(retryPolicy, retryNumber, deadline, downstreamRequest);
+        retryNumber += 1;
+        continue;
+      }
+      return parseOAuth2TokenResponse(response.body, config);
+    }
+  }
+
+  private sendOAuth2TokenRequestAttempt(
+    runtime: ClusterRuntime,
+    path: string,
+    headers: IncomingHttpHeaders,
+    body: Buffer,
+    downstreamRequest: ProxyHttpRequest,
+    timeoutMs: number,
+    timeoutFailureKind: OAuth2TokenAttemptFailureKind,
+  ): Promise<OAuth2TokenEndpointResponse> {
+    const selected = this.selectUpstream(runtime, 'request');
+    if (selected === undefined) {
+      return Promise.reject(oauth2TokenAttemptFailure(
+        `OAuth2 token endpoint cluster ${JSON.stringify(runtime.config.name)} has no available endpoint`,
+        'transport',
+      ));
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeout: NodeJS.Timeout | undefined;
+      let upstreamRequest: UpstreamRequest | undefined;
+      const downstreamSocket = requestSocket(downstreamRequest);
+      const cleanup = (): void => {
+        if (timeout !== undefined) clearTimeout(timeout);
+        downstreamRequest.removeListener('aborted', abortForDownstream);
+        if (isHttp2Request(downstreamRequest)) downstreamRequest.stream.removeListener('close', abortForDownstream);
+        else downstreamSocket.removeListener('close', abortForDownstream);
+      };
+      const finish = (callback: () => void): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        callback();
+      };
+      const fail = (error: Error): void => finish(() => reject(error));
+      const abortForDownstream = (): void => {
+        fail(oauth2TokenAttemptFailure('OAuth2 token exchange was cancelled because the downstream request closed', 'cancelled'));
+        upstreamRequest?.destroy();
+      };
+      if (downstreamRequest.aborted || downstreamRequest.destroyed) {
+        reject(oauth2TokenAttemptFailure('OAuth2 token exchange was cancelled because the downstream request is closed', 'cancelled'));
+        return;
+      }
+      downstreamRequest.once('aborted', abortForDownstream);
+      if (isHttp2Request(downstreamRequest)) downstreamRequest.stream.once('close', abortForDownstream);
+      else downstreamSocket.once('close', abortForDownstream);
+      try {
+        upstreamRequest = this.sendUpstreamRequest(
+          selected.runtime,
+          selected.endpointIndex,
+          'POST',
+          path,
+          headers,
+          (upstreamResponse) => {
+            const chunks: Buffer[] = [];
+            upstreamResponse.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+            upstreamResponse.once('error', (error) => fail(oauth2TokenAttemptFailure(error.message, 'transport')));
+            upstreamResponse.once('aborted', () => fail(oauth2TokenAttemptFailure('OAuth2 token endpoint response was aborted', 'transport')));
+            upstreamResponse.once('end', () => finish(() => {
+              const status = upstreamResponse.statusCode ?? Number(firstHeaderValue(upstreamResponse.headers, ':status') ?? 0);
+              resolve({ status, headers: upstreamResponse.headers, body: Buffer.concat(chunks) });
+            }));
+          },
+        );
+        upstreamRequest.once('error', (error) => fail(oauth2TokenAttemptFailure(error.message, 'transport')));
+        timeout = setTimeout(() => {
+          fail(oauth2TokenAttemptFailure(`OAuth2 token exchange timed out after ${timeoutMs} ms`, timeoutFailureKind));
+          upstreamRequest?.destroy();
+        }, timeoutMs);
+        upstreamRequest.end(body);
+      } catch (error) {
+        fail(oauth2TokenAttemptFailure(error instanceof Error ? error.message : String(error), 'transport'));
+      }
+    });
+  }
+
+  private waitForOAuth2Retry(
+    policy: RetryPolicy,
+    retryNumber: number,
+    deadline: number,
+    downstreamRequest: ProxyHttpRequest,
+  ): Promise<void> {
+    const delayMs = retryDelayMs(policy, retryNumber + 1);
+    if (deadline - performance.now() <= delayMs) {
+      return Promise.reject(oauth2TokenAttemptFailure('OAuth2 token exchange timed out during retry backoff', 'total_timeout'));
+    }
+    const retryDeadline = performance.now() + delayMs;
+    const downstreamSocket = requestSocket(downstreamRequest);
+    return new Promise((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+      let settled = false;
+      const cleanup = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        downstreamRequest.removeListener('aborted', abortForDownstream);
+        if (isHttp2Request(downstreamRequest)) downstreamRequest.stream.removeListener('close', abortForDownstream);
+        else downstreamSocket.removeListener('close', abortForDownstream);
+      };
+      const finish = (callback: () => void): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        callback();
+      };
+      const abortForDownstream = (): void => finish(() => reject(oauth2TokenAttemptFailure(
+        'OAuth2 token exchange was cancelled because the downstream request closed',
+        'cancelled',
+      )));
+      const schedule = (): void => {
+        const remainingMs = retryDeadline - performance.now();
+        if (remainingMs <= 0) {
+          finish(resolve);
+          return;
+        }
+        timer = setTimeout(schedule, Math.min(remainingMs, 2_147_483_647));
+      };
+      if (downstreamRequest.aborted || downstreamRequest.destroyed) {
+        abortForDownstream();
+        return;
+      }
+      downstreamRequest.once('aborted', abortForDownstream);
+      if (isHttp2Request(downstreamRequest)) downstreamRequest.stream.once('close', abortForDownstream);
+      else downstreamSocket.once('close', abortForDownstream);
+      schedule();
+    });
+  }
+
+  private oauth2Credentials(config: OAuth2Config): { hmacSecret: Buffer; client: OAuth2ClientCredentials } | undefined {
+    const hmacSecret = this.oauth2Secrets.get(config.hmacSecret.name)?.secret;
+    if (hmacSecret === undefined || hmacSecret.length === 0) return undefined;
+    if (!oauth2AuthTypeRequiresSecret(config.authType)) return { hmacSecret, client: {} };
+    if (config.tokenSecret === undefined) return undefined;
+    const tokenSecret = this.oauth2Secrets.get(config.tokenSecret.name);
+    if (tokenSecret === undefined) return undefined;
+    if (config.authType === 'PRIVATE_KEY_JWT') {
+      const privateKey = tokenSecret.entries.get('private_key') ?? tokenSecret.secret;
+      if (privateKey === undefined || privateKey.length === 0) return undefined;
+      const keyId = tokenSecret.entries.get('key_id')?.toString('utf8');
+      return { hmacSecret, client: { privateKey, ...(keyId === undefined ? {} : { keyId }) } };
+    }
+    if (tokenSecret.secret === undefined || tokenSecret.secret.length === 0) return undefined;
+    return { hmacSecret, client: { secret: tokenSecret.secret.toString('utf8') } };
+  }
+
+  private buildOAuth2SessionCookies(
+    config: OAuth2Config,
+    secret: Buffer,
+    domain: string,
+    tokenResponse: OAuth2TokenResponse,
+    previousCookies: ReadonlyMap<string, string>,
+    useGcmEncryption: boolean,
+  ): string[] | undefined {
+    const now = Math.floor(Date.now() / 1000);
+    const accessToken = config.disableAccessTokenSetCookie ? '' : tokenResponse.accessToken;
+    const idToken = config.disableIdTokenSetCookie ? '' : tokenResponse.idToken;
+    const refreshToken = config.useRefreshToken && !config.disableRefreshTokenSetCookie
+      ? tokenResponse.refreshToken
+      : '';
+    const accessExpiresAt = String(now + tokenResponse.expiresInSeconds);
+    const cookieDomain = config.cookieDomain || domain;
+    const hmac = oauth2CookieHmac(secret, cookieDomain, accessExpiresAt, accessToken, idToken, refreshToken);
+    const output: string[] = [];
+    const tokenCookies: Array<{ name: string; value: string; key: keyof OAuth2Config['cookieConfigs']; maxAge: number }> = [
+      { name: config.cookieNames.bearerToken, value: accessToken, key: 'bearerToken', maxAge: tokenResponse.expiresInSeconds },
+      {
+        name: config.cookieNames.idToken,
+        value: idToken,
+        key: 'idToken',
+        maxAge: config.useAccessTokenExpiryForIdTokenCookie
+          ? tokenResponse.expiresInSeconds
+          : Math.max(0, (jwtExpirationSeconds(idToken) ?? (now + tokenResponse.expiresInSeconds)) - now),
+      },
+      {
+        name: config.cookieNames.refreshToken,
+        value: refreshToken,
+        key: 'refreshToken',
+        maxAge: config.useRefreshToken
+          ? Math.max(0, (jwtExpirationSeconds(refreshToken) ?? (now + config.defaultRefreshTokenExpiresInMs / 1000)) - now)
+          : tokenResponse.expiresInSeconds,
+      },
+    ];
+    const tokenOutputs = new Map<string, string[]>();
+    for (const tokenCookie of tokenCookies) {
+      if (tokenCookie.value === '') {
+        tokenOutputs.set(tokenCookie.name, []);
+        continue;
+      }
+      const encrypted = config.disableTokenEncryption
+        ? tokenCookie.value
+        : encryptOAuth2Token(tokenCookie.value, secret, useGcmEncryption);
+      const written = writeOAuth2TokenCookies(
+        tokenCookie.name,
+        encrypted,
+        oauth2CookieConfig(config, tokenCookie.key),
+        config.cookieDomain,
+        tokenCookie.maxAge,
+        config.tokenCookieChunking,
+      );
+      if (written === undefined) return undefined;
+      tokenOutputs.set(tokenCookie.name, written);
+    }
+    for (const tokenCookie of tokenCookies) {
+      const newNames = new Set((tokenOutputs.get(tokenCookie.name) ?? []).map((value) => value.slice(0, value.indexOf('='))));
+      for (const previousName of previousCookies.keys()) {
+        const chunkSuffix = previousName.slice(tokenCookie.name.length + 1);
+        if (previousName !== tokenCookie.name
+          && !previousName.startsWith(`${tokenCookie.name}_`)) continue;
+        if (previousName !== tokenCookie.name && !/^\d+$/.test(chunkSuffix)
+          && previousName !== `${tokenCookie.name}_chunks`) continue;
+        if (newNames.has(previousName)) continue;
+        output.push(buildOAuth2DeleteCookie(previousName, oauth2CookieConfig(config, tokenCookie.key), config.cookieDomain));
+      }
+    }
+    output.push(buildOAuth2SetCookie(
+      config.cookieNames.oauthHmac,
+      hmac,
+      oauth2CookieConfig(config, 'oauthHmac'),
+      config.cookieDomain,
+      tokenResponse.expiresInSeconds,
+    ));
+    output.push(buildOAuth2SetCookie(
+      config.cookieNames.oauthExpires,
+      accessExpiresAt,
+      oauth2CookieConfig(config, 'oauthExpires'),
+      config.cookieDomain,
+      tokenResponse.expiresInSeconds,
+    ));
+    for (const tokenCookie of tokenCookies) output.push(...(tokenOutputs.get(tokenCookie.name) ?? []));
+    return output;
+  }
+
+  private async evaluateOAuth2Filter(
+    config: OAuth2Config,
+    request: ProxyHttpRequest,
+    inputHeaders: IncomingHttpHeaders,
+    listener: HttpListener,
+    runtimeLayers: ProxyConfig['runtimeLayers'],
+    preferEffectiveHeaderMatches: boolean,
+  ): Promise<OAuth2FilterEvaluation> {
+    const headers: IncomingHttpHeaders = { ...inputHeaders };
+    delete headers['x-envoy-oauth-status'];
+    delete headers['x-envoy-oauth-failure-reason'];
+    const target = firstHeaderValue(headers, ':path') ?? request.url ?? '';
+    const targetParts = requestTargetParts(target);
+    const method = request.method ?? firstHeaderValue(headers, ':method') ?? 'GET';
+    const authority = firstHeaderValue(headers, ':authority') ?? firstHeaderValue(headers, 'host') ?? authorityHeader(headers);
+    const matchAny = (matchers: readonly HeaderMatch[]): boolean => matchers.some((matcher) => headerMatches(
+      request,
+      headers,
+      [matcher],
+      method,
+      authority,
+      `${targetParts.path}${targetParts.query}`,
+      preferEffectiveHeaderMatches,
+    ));
+    const statPrefix = `http.${listener.statPrefix}.oauth2${config.statPrefix === '' ? '' : `.${config.statPrefix}`}`;
+    const reply = (status: number, body: string, responseHeaders: IncomingHttpHeaders = {}): OAuth2FilterEvaluation => ({
+      headers,
+      reply: { status, body: Buffer.from(body), headers: responseHeaders },
+    });
+    const tokenCookieNames = [config.cookieNames.bearerToken, config.cookieNames.idToken, config.cookieNames.refreshToken];
+    const flowCookieNames = [config.cookieNames.oauthNonce, config.cookieNames.codeVerifier];
+    const cookieHeader = (): void => {
+      const value = serializeOAuth2Cookies(cookies);
+      if (value === '') delete headers.cookie;
+      else headers.cookie = value;
+    };
+    const responseCookieHeader = (values: readonly string[]): IncomingHttpHeaders => ({ 'set-cookie': [...values] });
+    const deleteFlowCookies = (flowId: string): string[] => {
+      const result: string[] = [];
+      for (const [name, key] of [
+        [config.cookieNames.oauthNonce, 'oauthNonce'],
+        [config.cookieNames.codeVerifier, 'codeVerifier'],
+      ] as const) {
+        const cookie = oauth2CookieConfig(config, key);
+        if (flowId !== '') result.push(buildOAuth2DeleteCookie(`${name}.${flowId}`, cookie, config.cookieDomain));
+        result.push(buildOAuth2DeleteCookie(name, cookie, config.cookieDomain));
+      }
+      return result;
+    };
+    const clearOAuthCookieHeaders = (existingCookieNames: ReadonlySet<string>, flowId = ''): string[] => {
+      const result: string[] = [];
+      const tokenCookieConfigs = [
+        [config.cookieNames.bearerToken, 'bearerToken'],
+        [config.cookieNames.idToken, 'idToken'],
+        [config.cookieNames.refreshToken, 'refreshToken'],
+      ] as const;
+      for (const [name, key] of tokenCookieConfigs) {
+        const matching = [...existingCookieNames].filter((cookieName) => cookieName === name
+          || cookieName === `${name}_chunks`
+          || (cookieName.startsWith(`${name}_`) && /^[0-9]+$/.test(cookieName.slice(name.length + 1))));
+        if (!matching.includes(name)) matching.push(name);
+        for (const cookieName of matching) result.push(buildOAuth2DeleteCookie(
+          cookieName,
+          oauth2CookieConfig(config, key),
+          config.cookieDomain,
+        ));
+      }
+      result.push(buildOAuth2DeleteCookie(config.cookieNames.oauthHmac, oauth2CookieConfig(config, 'oauthHmac'), config.cookieDomain));
+      result.push(buildOAuth2DeleteCookie(config.cookieNames.oauthExpires, oauth2CookieConfig(config, 'oauthExpires'), config.cookieDomain));
+      const flowNames = new Set<string>(flowCookieNames);
+      for (const cookieName of existingCookieNames) {
+        for (const flowName of flowCookieNames) {
+          if (cookieName === flowName || cookieName.startsWith(`${flowName}.`)) flowNames.add(cookieName);
+        }
+      }
+      if (flowId !== '') {
+        flowNames.add(`${config.cookieNames.oauthNonce}.${flowId}`);
+        flowNames.add(`${config.cookieNames.codeVerifier}.${flowId}`);
+      }
+      for (const cookieName of flowNames) {
+        const key = cookieName === config.cookieNames.oauthNonce || cookieName.startsWith(`${config.cookieNames.oauthNonce}.`)
+          ? 'oauthNonce'
+          : 'codeVerifier';
+        result.push(buildOAuth2DeleteCookie(cookieName, oauth2CookieConfig(config, key), config.cookieDomain));
+      }
+      return result;
+    };
+    const removeFlowCookies = (): void => {
+      for (const name of flowCookieNames) {
+        for (const cookieName of cookies.keys()) {
+          if (cookieName === name || cookieName.startsWith(`${name}.`)) cookies.delete(cookieName);
+        }
+      }
+    };
+    const callbackState = (stateValue: string | null): OAuth2State | undefined => {
+      if (stateValue === null) return undefined;
+      const state = decodeOAuth2State(stateValue);
+      if (state === undefined || (state.flow_id !== '' && !/^[A-Za-z0-9_-]{1,64}$/.test(state.flow_id))) return undefined;
+      const cookieValue = cookies.get(state.flow_id === ''
+        ? config.cookieNames.oauthNonce
+        : `${config.cookieNames.oauthNonce}.${state.flow_id}`) ?? cookies.get(config.cookieNames.oauthNonce);
+      if (cookieValue === undefined || !oauth2CsrfCookieMatches(state.csrf_token, cookieValue)
+        || !validateOAuth2CsrfToken(secret, state.csrf_token)) return undefined;
+      if (!oauth2HostAllowed(state.url, config.allowedRedirectDomains)) return undefined;
+      try {
+        const url = new URL(state.url);
+        if (url.username !== '' || url.password !== '') return undefined;
+      } catch {
+        return undefined;
+      }
+      return state;
+    };
+
+    if (config.forwardIdTokenHeader !== undefined && config.forwardIdTokenHeader !== 'authorization') {
+      delete headers[config.forwardIdTokenHeader];
+    }
+    if (matchAny(config.passThroughMatchers)) {
+      this.incrementCounter(`${statPrefix}.oauth_passthrough`);
+      return { headers };
+    }
+    const secretValues = this.oauth2Credentials(config);
+    if (secretValues === undefined) {
+      this.incrementCounter(`${statPrefix}.oauth_failure`);
+      return reply(503, 'Service Unavailable');
+    }
+    const { hmacSecret: secret, client: clientCredentials } = secretValues;
+    if (method === 'CONNECT' && firstHeaderValue(headers, ':path') === undefined) {
+      return reply(400, '');
+    }
+
+    const cookies: OAuth2Cookies = parseOAuth2Cookies(headers);
+    const incomingCookies = new Map(cookies);
+    const incomingCookieNames = new Set(incomingCookies.keys());
+    const useGcmEncryption = runtimeBoolean(
+      runtimeLayers ?? [],
+      'envoy.reloadable_features.oauth2_use_gcm_encryption',
+      false,
+    );
+    const legacyCbcAllowed = runtimeBoolean(
+      runtimeLayers ?? [],
+      'envoy.reloadable_features.oauth2_legacy_cbc_decrypt_compat',
+      true,
+    );
+    let tokenCookiesChanged = false;
+    const tokenCookieReads = new Map<string, ReturnType<typeof readOAuth2TokenCookie>>();
+    for (const name of tokenCookieNames) {
+      const read = readOAuth2TokenCookie(cookies, name);
+      const orphanChunkCookiesPresent = [...cookies.keys()].some((cookieName) =>
+        cookieName.startsWith(`${name}_`) && /^[0-9]+$/.test(cookieName.slice(name.length + 1)));
+      tokenCookieReads.set(name, read);
+      removeOAuth2TokenCookie(cookies, name, read);
+      if (read.singlePresent || read.chunksPresent || orphanChunkCookiesPresent) tokenCookiesChanged = true;
+      if (read.value === '') continue;
+      const decoded = config.disableTokenEncryption
+        ? read.value
+        : decryptOAuth2Token(read.value, secret, legacyCbcAllowed) ?? read.value;
+      if (!config.disableTokenEncryption && legacyCbcAllowed && !read.value.startsWith('gcm.') && decoded !== read.value) {
+        this.incrementCounter(`${statPrefix}.oauth_legacy_cbc_decrypt`);
+      }
+      cookies.set(name, decoded);
+    }
+    if (tokenCookiesChanged) cookieHeader();
+    if (!config.preserveAuthorizationHeader) delete headers.authorization;
+
+    const isCallback = stringMatcherMatches(config.redirectPathMatcher, `${targetParts.path}${targetParts.query}`);
+    const hmacCookie = cookies.get(config.cookieNames.oauthHmac) ?? '';
+    const expiresCookie = cookies.get(config.cookieNames.oauthExpires) ?? '';
+    const accessToken = cookies.get(config.cookieNames.bearerToken) ?? '';
+    const idToken = cookies.get(config.cookieNames.idToken) ?? '';
+    const refreshToken = cookies.get(config.cookieNames.refreshToken) ?? '';
+    const domain = config.cookieDomain || authority;
+    const hmacMatches = matchOAuth2CookieHmac(
+      hmacCookie,
+      secret,
+      domain,
+      expiresCookie,
+      accessToken,
+      idToken,
+      refreshToken,
+    );
+    const sessionIsValid = hmacMatches && validateOAuth2CookieHmac(
+      hmacCookie,
+      secret,
+      domain,
+      expiresCookie,
+      accessToken,
+      idToken,
+      refreshToken,
+    );
+
+    if (stringMatcherMatches(config.signoutPath, `${targetParts.path}${targetParts.query}`)) {
+      const scheme = firstHeaderValue(headers, ':scheme') ?? requestScheme(request, headers);
+      const defaultRedirect = `${scheme}://${authority}/`;
+      let location = defaultRedirect;
+      if (config.endSessionEndpoint !== undefined) {
+        const endSession = new URL(config.endSessionEndpoint);
+        endSession.searchParams.set('id_token_hint', idToken);
+        endSession.searchParams.set('client_id', config.clientId);
+        if (config.postLogoutRedirectUri?.kind !== 'disabled') {
+          const redirectUri = config.postLogoutRedirectUri?.kind === 'uri'
+            ? formatRequestHeaderTemplate(config.postLogoutRedirectUri.value, headers, request)
+            : defaultRedirect;
+          endSession.searchParams.set('post_logout_redirect_uri', redirectUri);
+        }
+        location = endSession.toString();
+      }
+      this.incrementCounter(`${statPrefix}.oauth_sign_out`);
+      return reply(302, '', {
+        ...responseCookieHeader(clearOAuthCookieHeaders(new Set([...incomingCookieNames, ...cookies.keys()]))),
+        location,
+      });
+    }
+
+    if (sessionIsValid) {
+      if (isCallback) {
+        const url = new URL(target, 'http://oauth2.invalid');
+        const state = callbackState(url.searchParams.get('state'));
+        if (state === undefined) return reply(401, 'OAuth flow failed.');
+        const stateUrl = new URL(state.url);
+        if (stringMatcherMatches(config.redirectPathMatcher, `${stateUrl.pathname}${stateUrl.search}`)) {
+          return reply(401, 'OAuth flow failed.', responseCookieHeader(deleteFlowCookies(state.flow_id)));
+        }
+        this.incrementCounter(`${statPrefix}.oauth_race_redirect`);
+        return reply(302, '', { location: state.url, ...responseCookieHeader(deleteFlowCookies(state.flow_id)) });
+      }
+      removeFlowCookies();
+      cookies.delete(config.cookieNames.oauthHmac);
+      cookies.delete(config.cookieNames.oauthExpires);
+      cookies.delete(config.cookieNames.refreshToken);
+      cookieHeader();
+      if (config.forwardBearerToken && accessToken !== '') headers.authorization = `Bearer ${accessToken}`;
+      if (config.forwardIdTokenHeader !== undefined && idToken !== '') {
+        headers[config.forwardIdTokenHeader] = config.forwardIdTokenHeader === 'authorization' ? `Bearer ${idToken}` : idToken;
+      }
+      this.incrementCounter(`${statPrefix}.oauth_success`);
+      return { headers };
+    }
+
+    if (isCallback) {
+      const url = new URL(target, 'http://oauth2.invalid');
+      const state = callbackState(url.searchParams.get('state'));
+      if (url.searchParams.has('error') || state === undefined) {
+        const deletion = state === undefined ? [] : deleteFlowCookies(state.flow_id);
+        this.incrementCounter(`${statPrefix}.oauth_failure`);
+        return reply(401, 'OAuth flow failed.', deletion.length === 0 ? {} : responseCookieHeader(deletion));
+      }
+      const code = url.searchParams.get('code');
+      if (code === null || code === '') {
+        this.incrementCounter(`${statPrefix}.oauth_failure`);
+        return reply(401, 'OAuth flow failed.', responseCookieHeader(deleteFlowCookies(state.flow_id)));
+      }
+      const codeCookieName = state.flow_id === ''
+        ? config.cookieNames.codeVerifier
+        : `${config.cookieNames.codeVerifier}.${state.flow_id}`;
+      const encryptedVerifier = cookies.get(codeCookieName) ?? cookies.get(config.cookieNames.codeVerifier);
+      const codeVerifier = encryptedVerifier === undefined
+        ? undefined
+        : decryptOAuth2Token(encryptedVerifier, secret, legacyCbcAllowed);
+      if (codeVerifier !== undefined && legacyCbcAllowed && encryptedVerifier !== undefined && !encryptedVerifier.startsWith('gcm.')) {
+        this.incrementCounter(`${statPrefix}.oauth_legacy_cbc_decrypt`);
+      }
+      if (codeVerifier === undefined) {
+        this.incrementCounter(`${statPrefix}.oauth_failure`);
+        return reply(401, 'OAuth flow failed.', responseCookieHeader(deleteFlowCookies(state.flow_id)));
+      }
+      const redirectUri = formatRequestHeaderTemplate(config.redirectUri, headers, request);
+      if (!oauth2HostAllowed(redirectUri, config.allowedRedirectDomains)) {
+        this.incrementCounter(`${statPrefix}.oauth_failure`);
+        return reply(401, 'OAuth flow failed.', responseCookieHeader(deleteFlowCookies(state.flow_id)));
+      }
+      let tokenResponse: OAuth2TokenResponse;
+      try {
+        tokenResponse = await this.sendOAuth2TokenRequest(config, clientCredentials, {
+          kind: 'authorization_code',
+          code,
+          redirectUri,
+          codeVerifier,
+        }, request);
+      } catch {
+        this.incrementCounter(`${statPrefix}.oauth_failure`);
+        return reply(401, 'OAuth flow failed.', responseCookieHeader(deleteFlowCookies(state.flow_id)));
+      }
+      const sessionCookies = this.buildOAuth2SessionCookies(
+        config,
+        secret,
+        authority,
+        tokenResponse,
+        incomingCookies,
+        useGcmEncryption,
+      );
+      if (sessionCookies === undefined) {
+        this.incrementCounter(`${statPrefix}.oauth_token_cookie_oversized`);
+        return reply(503, 'Service Unavailable', responseCookieHeader(deleteFlowCookies(state.flow_id)));
+      }
+      this.incrementCounter(`${statPrefix}.oauth_success`);
+      return reply(302, '', {
+        location: state.url,
+        ...responseCookieHeader([...sessionCookies, ...deleteFlowCookies(state.flow_id)]),
+      });
+    }
+
+    if (config.useRefreshToken && hmacMatches && refreshToken !== '') {
+      let tokenResponse: OAuth2TokenResponse | undefined;
+      try {
+        tokenResponse = await this.sendOAuth2TokenRequest(config, clientCredentials, {
+          kind: 'refresh_token',
+          refreshToken,
+        }, request);
+      } catch {
+        tokenResponse = undefined;
+      }
+      if (tokenResponse !== undefined) {
+        tokenResponse = {
+          ...tokenResponse,
+          idToken: tokenResponse.idToken || idToken,
+          refreshToken: tokenResponse.refreshToken || refreshToken,
+        };
+        const sessionCookies = this.buildOAuth2SessionCookies(
+          config,
+          secret,
+          authority,
+          tokenResponse,
+          incomingCookies,
+          useGcmEncryption,
+        );
+        if (sessionCookies === undefined) {
+          this.incrementCounter(`${statPrefix}.oauth_token_cookie_oversized`);
+          return reply(503, 'Service Unavailable');
+        }
+        cookies.set(config.cookieNames.bearerToken, tokenResponse.accessToken);
+        if (tokenResponse.idToken !== '') cookies.set(config.cookieNames.idToken, tokenResponse.idToken);
+        removeFlowCookies();
+        cookies.delete(config.cookieNames.oauthHmac);
+        cookies.delete(config.cookieNames.oauthExpires);
+        cookies.delete(config.cookieNames.refreshToken);
+        cookieHeader();
+        if (config.forwardBearerToken && tokenResponse.accessToken !== '') headers.authorization = `Bearer ${tokenResponse.accessToken}`;
+        if (config.forwardIdTokenHeader !== undefined && tokenResponse.idToken !== '') {
+          headers[config.forwardIdTokenHeader] = config.forwardIdTokenHeader === 'authorization'
+            ? `Bearer ${tokenResponse.idToken}`
+            : tokenResponse.idToken;
+        }
+        this.incrementCounter(`${statPrefix}.oauth_refreshtoken_success`);
+        return { headers, responseCookies: sessionCookies };
+      }
+      this.incrementCounter(`${statPrefix}.oauth_refreshtoken_failure`);
+    }
+
+    if (matchAny(config.allowFailedMatchers)) {
+      for (const name of tokenCookieNames) removeOAuth2TokenCookie(cookies, name, tokenCookieReads.get(name)!);
+      removeFlowCookies();
+      cookies.delete(config.cookieNames.oauthHmac);
+      cookies.delete(config.cookieNames.oauthExpires);
+      cookieHeader();
+      headers['x-envoy-oauth-status'] = 'failed';
+      headers['x-envoy-oauth-failure-reason'] = 'unauthorized';
+      this.incrementCounter(`${statPrefix}.oauth_allow_failed_passthrough`);
+      return { headers };
+    }
+    if (matchAny(config.denyRedirectMatchers)) {
+      this.incrementCounter(`${statPrefix}.oauth_unauthorized_rq`);
+      return reply(401, 'OAuth flow failed.');
+    }
+
+    const requestSchemeValue = firstHeaderValue(headers, ':scheme') ?? requestScheme(request, headers);
+    const scheme = requestSchemeValue.toLowerCase() === 'http' ? 'http' : 'https';
+    let baseUri = `${scheme}://${authority}`;
+    if (config.originalRequestUri !== undefined) {
+      baseUri = formatRequestHeaderTemplate(config.originalRequestUri, headers, request);
+    }
+    if (!oauth2HostAllowed(baseUri, config.allowedRedirectDomains)) {
+      this.incrementCounter(`${statPrefix}.oauth_unauthorized_rq`);
+      return reply(401, 'OAuth flow failed.');
+    }
+    const originalUrl = `${baseUri}${target}`;
+    const flowId = randomBytes(8).toString('hex');
+    const csrfToken = generateOAuth2CsrfToken(secret, flowId);
+    const codeVerifier = randomBytes(32).toString('base64url');
+    const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+    const state = encodeOAuth2State({ url: originalUrl, csrf_token: csrfToken, flow_id: flowId });
+    const redirectUri = formatRequestHeaderTemplate(config.redirectUri, headers, request);
+    if (!oauth2HostAllowed(redirectUri, config.allowedRedirectDomains)) {
+      this.incrementCounter(`${statPrefix}.oauth_unauthorized_rq`);
+      return reply(401, 'OAuth flow failed.');
+    }
+    const authorization = new URL(config.authorizationEndpoint);
+    authorization.searchParams.set('client_id', config.clientId);
+    authorization.searchParams.set('response_type', 'code');
+    authorization.searchParams.set('scope', (config.authScopes.length === 0 ? ['user'] : config.authScopes).join(' '));
+    authorization.searchParams.set('state', state);
+    authorization.searchParams.set('redirect_uri', redirectUri);
+    authorization.searchParams.set('code_challenge', codeChallenge);
+    authorization.searchParams.set('code_challenge_method', 'S256');
+    for (const resource of config.resources) authorization.searchParams.append('resource', resource);
+    const nonceCookie = oauth2CookieConfig(config, 'oauthNonce');
+    const verifierCookie = oauth2CookieConfig(config, 'codeVerifier');
+    const encryptedVerifier = encryptOAuth2Token(codeVerifier, secret, useGcmEncryption);
+    const flowCookies = [
+      buildOAuth2SetCookie(`${config.cookieNames.oauthNonce}.${flowId}`, csrfToken, nonceCookie, config.cookieDomain, config.csrfTokenExpiresInMs / 1000),
+      buildOAuth2SetCookie(config.cookieNames.oauthNonce, csrfToken, nonceCookie, config.cookieDomain, config.csrfTokenExpiresInMs / 1000),
+      buildOAuth2SetCookie(`${config.cookieNames.codeVerifier}.${flowId}`, encryptedVerifier, verifierCookie, config.cookieDomain, config.codeVerifierTokenExpiresInMs / 1000),
+      buildOAuth2SetCookie(config.cookieNames.codeVerifier, encryptedVerifier, verifierCookie, config.cookieDomain, config.codeVerifierTokenExpiresInMs / 1000),
+    ];
+    this.incrementCounter(`${statPrefix}.oauth_unauthorized_rq`);
+    return reply(302, '', { location: authorization.toString(), ...responseCookieHeader(flowCookies) });
+  }
+
   private respondToRbacFilterReply(
     request: ProxyHttpRequest,
     result: CorsDecodeResult,
@@ -13339,6 +17751,61 @@ export class EnvoyProxy {
     return true;
   }
 
+  private respondToBasicAuthFilterReply(
+    request: ProxyHttpRequest,
+    result: CorsDecodeResult,
+    writeReply: (context: CorsRequestContext | undefined, reply: BasicAuthReply) => void,
+  ): boolean {
+    if (result.basicAuthReply === undefined) return false;
+    request.resume();
+    writeReply(result.context, result.basicAuthReply);
+    return true;
+  }
+
+  private respondToApiKeyAuthFilterReply(
+    request: ProxyHttpRequest,
+    result: CorsDecodeResult,
+    writeReply: (context: CorsRequestContext | undefined, reply: { status: 401 | 403; body: Buffer }) => void,
+  ): boolean {
+    if (result.apiKeyAuthReply === undefined) return false;
+    request.resume();
+    writeReply(result.context, result.apiKeyAuthReply);
+    return true;
+  }
+
+  private respondToJwtAuthFilterReply(
+    request: ProxyHttpRequest,
+    result: CorsDecodeResult,
+    writeReply: (context: CorsRequestContext | undefined, reply: JwtAuthReply) => void,
+  ): boolean {
+    if (result.jwtAuthReply === undefined) return false;
+    request.resume();
+    writeReply(result.context, result.jwtAuthReply);
+    return true;
+  }
+
+  private respondToExtAuthzFilterReply(
+    request: ProxyHttpRequest,
+    result: CorsDecodeResult,
+    writeReply: (context: CorsRequestContext | undefined, reply: ExtAuthzFilterReply) => void,
+  ): boolean {
+    if (result.extAuthzReply === undefined) return false;
+    request.resume();
+    writeReply(result.context, result.extAuthzReply);
+    return true;
+  }
+
+  private respondToOAuth2FilterReply(
+    request: ProxyHttpRequest,
+    result: CorsDecodeResult,
+    writeReply: (context: CorsRequestContext | undefined, reply: OAuth2FilterReply) => void,
+  ): boolean {
+    if (result.oauth2Reply === undefined) return false;
+    request.resume();
+    writeReply(result.context, result.oauth2Reply);
+    return true;
+  }
+
   private async decodeUnmatchedHttpFilters(
     listener: HttpListener,
     request: ProxyHttpRequest,
@@ -13352,7 +17819,8 @@ export class EnvoyProxy {
         || filter.kind === 'grpc_stats'
         || filter.kind === 'header_to_metadata' || filter.kind === 'set_metadata' || filter.kind === 'set_filter_state' || filter.kind === 'ip_tagging'
         || filter.kind === 'rbac' || filter.kind === 'csrf' || filter.kind === 'cdn_loop'
-        || filter.kind === 'header_mutation' || filter.kind === 'credential_injector')
+        || filter.kind === 'header_mutation' || filter.kind === 'credential_injector' || filter.kind === 'basic_auth'
+        || filter.kind === 'api_key_auth' || filter.kind === 'jwt_authn' || filter.kind === 'ext_authz' || filter.kind === 'oauth2')
       && filter.enabled)) {
       return undefined;
     }
@@ -13381,11 +17849,11 @@ export class EnvoyProxy {
       : configuredHttpFilters.some((filter) => filter.kind === 'cors' && filter.enabled);
     const initialRequestTarget = request.url;
     const downstreamRemote = formatterDownstreamRemoteAddress(request, listener);
-    const routeClusterName = route?.action.kind === 'cluster'
+    let routeClusterName = route?.action.kind === 'cluster'
       ? route.action.cluster
       : route?.action.kind === 'weighted_clusters' ? weightedCluster?.name : undefined;
-    const faultRouteClusterName = route?.action.kind === 'cluster' ? route.action.cluster : undefined;
-    const routeClusterMetadata = routeClusterName === undefined
+    let faultRouteClusterName = route?.action.kind === 'cluster' ? route.action.cluster : undefined;
+    let routeClusterMetadata = routeClusterName === undefined
       ? undefined
       : this.clusters.get(routeClusterName)?.config.metadata;
     const hasRequestPath = request.method !== 'CONNECT'
@@ -13395,64 +17863,234 @@ export class EnvoyProxy {
       ...(hasRequestPath && initialRequestTarget !== undefined ? { ':path': initialRequestTarget } : {}),
     };
     let corsResult: CorsDecodeResult = {};
-    const canUseCors = corsFilterEnabled
+    let preferEffectiveHeaderMatches = filterPreview?.preferEffectiveHeaderMatches ?? false;
+    let useFilterPreviewRouteOverrides = true;
+    let canUseCors = corsFilterEnabled
       && virtualHost !== undefined
       && route !== undefined
       && (route.action.kind === 'cluster' || route.action.kind === 'weighted_clusters');
-    const routeConfigScopes = [
+    let routeConfigScopes = [
       route?.headerMutationPerRouteConfig,
       virtualHost?.headerMutationPerRouteConfig,
       listener.headerMutationPerRouteConfig,
     ];
-    const compressorRouteConfig = [
+    let compressorRouteConfig = [
       weightedCluster?.compressorPerRouteConfig,
       route?.compressorPerRouteConfig,
       virtualHost?.compressorPerRouteConfig,
       listener.compressorPerRouteConfig,
     ].find((config): config is CompressorPerRouteConfig => config !== undefined);
-    const bufferRouteConfig = [
+    let bufferRouteConfig = [
       weightedCluster?.bufferPerRouteConfig,
       route?.bufferPerRouteConfig,
       virtualHost?.bufferPerRouteConfig,
       listener.bufferPerRouteConfig,
     ].find((config) => config !== undefined);
-    const bodySizeLimitRouteConfig = [
+    let bodySizeLimitRouteConfig = [
       weightedCluster?.bodySizeLimitPerRouteConfig,
       route?.bodySizeLimitPerRouteConfig,
       virtualHost?.bodySizeLimitPerRouteConfig,
       listener.bodySizeLimitPerRouteConfig,
     ].find((config): config is BodySizeLimitPerRouteConfig => config !== undefined);
-    const localRateLimitRouteConfig = [
+    let localRateLimitRouteConfig = [
       weightedCluster?.localRateLimitPerRouteConfig,
       route?.localRateLimitPerRouteConfig,
       virtualHost?.localRateLimitPerRouteConfig,
       listener.localRateLimitPerRouteConfig,
     ].find((config) => config !== undefined);
-    const rbacRouteConfig = [
+    let rbacRouteConfig = [
       weightedCluster?.rbacPerRouteConfig,
       route?.rbacPerRouteConfig,
       virtualHost?.rbacPerRouteConfig,
       listener.rbacPerRouteConfig,
     ].find((config) => config !== undefined);
-    const faultRouteConfig = [
+    let faultRouteConfig = [
       weightedCluster?.faultPerRouteConfig,
       route?.faultPerRouteConfig,
       virtualHost?.faultPerRouteConfig,
       listener.faultPerRouteConfig,
     ].find((config) => config !== undefined);
-    const csrfRouteConfig = [
+    let csrfRouteConfig = [
       weightedCluster?.csrfPerRouteConfig,
       route?.csrfPerRouteConfig,
       virtualHost?.csrfPerRouteConfig,
       listener.csrfPerRouteConfig,
     ].find((config) => config !== undefined);
-    const jsonToMetadataRouteConfig = filterPreview?.jsonToMetadataPerRouteConfig ?? [
+    let jsonToMetadataRouteConfig = filterPreview?.jsonToMetadataPerRouteConfig ?? [
       weightedCluster?.jsonToMetadataPerRouteConfig,
       route?.jsonToMetadataPerRouteConfig,
       virtualHost?.jsonToMetadataPerRouteConfig,
       listener.jsonToMetadataPerRouteConfig,
     ].find((config): config is JsonToMetadataPerRouteConfig => config !== undefined);
-    const mostSpecificRouteConfig = routeConfigScopes.find((config) => config !== undefined);
+    let basicAuthRouteConfig = filterPreview?.basicAuthPerRouteConfig ?? [
+      weightedCluster?.basicAuthPerRouteConfig,
+      route?.basicAuthPerRouteConfig,
+      virtualHost?.basicAuthPerRouteConfig,
+      listener.basicAuthPerRouteConfig,
+    ].find((config): config is BasicAuthPerRouteConfig => config !== undefined);
+    let apiKeyAuthRouteConfig: ApiKeyAuthPerRouteConfig | undefined = [
+      weightedCluster?.apiKeyAuthPerRouteConfig,
+      route?.apiKeyAuthPerRouteConfig,
+      virtualHost?.apiKeyAuthPerRouteConfig,
+      listener.apiKeyAuthPerRouteConfig,
+    ].find((config): config is ApiKeyAuthPerRouteConfig => config !== undefined);
+    let jwtAuthnRouteConfig = filterPreview?.jwtAuthnPerRouteConfig ?? [
+      weightedCluster?.jwtAuthnPerRouteConfig,
+      route?.jwtAuthnPerRouteConfig,
+      virtualHost?.jwtAuthnPerRouteConfig,
+      listener.jwtAuthnPerRouteConfig,
+    ].find((config): config is JwtAuthnPerRouteConfig => config !== undefined);
+    let oauth2RouteConfigs: Array<OAuth2PerRouteConfig | undefined> = [
+      weightedCluster?.oauth2PerRouteConfig,
+      route?.oauth2PerRouteConfig,
+      virtualHost?.oauth2PerRouteConfig,
+      listener.oauth2PerRouteConfig,
+    ];
+    let oauth2RouteConfig = oauth2RouteConfigs.find((config): config is OAuth2PerRouteConfig => config !== undefined);
+    let extAuthzRouteConfigs = [
+      weightedCluster?.extAuthzPerRouteConfig,
+      route?.extAuthzPerRouteConfig,
+      virtualHost?.extAuthzPerRouteConfig,
+      listener.extAuthzPerRouteConfig,
+    ];
+    let extAuthzRouteConfig = extAuthzRouteConfigs.find((config) => config !== undefined);
+    let extAuthzCheckSettings = extAuthzRouteConfigs
+      .flatMap((config) => config?.disabled === false && config.checkSettings !== undefined ? [config.checkSettings] : [])
+      .at(0);
+    let extAuthzContextExtensions: Record<string, string> = {};
+    for (const config of [...extAuthzRouteConfigs].reverse()) {
+      if (config?.disabled !== false || config.checkSettings === undefined) continue;
+      Object.assign(extAuthzContextExtensions, config.checkSettings.contextExtensions);
+    }
+    let rateLimitRouteConfigs = [
+      weightedCluster?.rateLimitPerRouteConfig,
+      route?.rateLimitPerRouteConfig,
+      virtualHost?.rateLimitPerRouteConfig,
+      listener.rateLimitPerRouteConfig,
+    ];
+    let rateLimitRouteConfig = rateLimitRouteConfigs.find((config): config is RateLimitPerRouteConfig => config !== undefined);
+    let mostSpecificRouteConfig = routeConfigScopes.find((config) => config !== undefined);
+    const refreshRouteDependentConfigs = (): void => {
+      routeClusterName = route?.action.kind === 'cluster'
+        ? route.action.cluster
+        : route?.action.kind === 'weighted_clusters' ? weightedCluster?.name : undefined;
+      faultRouteClusterName = route?.action.kind === 'cluster' ? route.action.cluster : undefined;
+      routeClusterMetadata = routeClusterName === undefined
+        ? undefined
+        : this.clusters.get(routeClusterName)?.config.metadata;
+      canUseCors = corsFilterEnabled
+        && virtualHost !== undefined
+        && route !== undefined
+        && (route.action.kind === 'cluster' || route.action.kind === 'weighted_clusters');
+      routeConfigScopes = [
+        route?.headerMutationPerRouteConfig,
+        virtualHost?.headerMutationPerRouteConfig,
+        listener.headerMutationPerRouteConfig,
+      ];
+      compressorRouteConfig = [
+        weightedCluster?.compressorPerRouteConfig,
+        route?.compressorPerRouteConfig,
+        virtualHost?.compressorPerRouteConfig,
+        listener.compressorPerRouteConfig,
+      ].find((config): config is CompressorPerRouteConfig => config !== undefined);
+      bufferRouteConfig = [
+        weightedCluster?.bufferPerRouteConfig,
+        route?.bufferPerRouteConfig,
+        virtualHost?.bufferPerRouteConfig,
+        listener.bufferPerRouteConfig,
+      ].find((config) => config !== undefined);
+      bodySizeLimitRouteConfig = [
+        weightedCluster?.bodySizeLimitPerRouteConfig,
+        route?.bodySizeLimitPerRouteConfig,
+        virtualHost?.bodySizeLimitPerRouteConfig,
+        listener.bodySizeLimitPerRouteConfig,
+      ].find((config): config is BodySizeLimitPerRouteConfig => config !== undefined);
+      localRateLimitRouteConfig = [
+        weightedCluster?.localRateLimitPerRouteConfig,
+        route?.localRateLimitPerRouteConfig,
+        virtualHost?.localRateLimitPerRouteConfig,
+        listener.localRateLimitPerRouteConfig,
+      ].find((config) => config !== undefined);
+      rbacRouteConfig = [
+        weightedCluster?.rbacPerRouteConfig,
+        route?.rbacPerRouteConfig,
+        virtualHost?.rbacPerRouteConfig,
+        listener.rbacPerRouteConfig,
+      ].find((config) => config !== undefined);
+      faultRouteConfig = [
+        weightedCluster?.faultPerRouteConfig,
+        route?.faultPerRouteConfig,
+        virtualHost?.faultPerRouteConfig,
+        listener.faultPerRouteConfig,
+      ].find((config) => config !== undefined);
+      csrfRouteConfig = [
+        weightedCluster?.csrfPerRouteConfig,
+        route?.csrfPerRouteConfig,
+        virtualHost?.csrfPerRouteConfig,
+        listener.csrfPerRouteConfig,
+      ].find((config) => config !== undefined);
+      const jsonToMetadataRouteConfigs = [
+        weightedCluster?.jsonToMetadataPerRouteConfig,
+        route?.jsonToMetadataPerRouteConfig,
+        virtualHost?.jsonToMetadataPerRouteConfig,
+        listener.jsonToMetadataPerRouteConfig,
+      ];
+      jsonToMetadataRouteConfig = (useFilterPreviewRouteOverrides ? filterPreview?.jsonToMetadataPerRouteConfig : undefined)
+        ?? jsonToMetadataRouteConfigs.find((config): config is JsonToMetadataPerRouteConfig => config !== undefined);
+      const basicAuthRouteConfigs = [
+        weightedCluster?.basicAuthPerRouteConfig,
+        route?.basicAuthPerRouteConfig,
+        virtualHost?.basicAuthPerRouteConfig,
+        listener.basicAuthPerRouteConfig,
+      ];
+      basicAuthRouteConfig = (useFilterPreviewRouteOverrides ? filterPreview?.basicAuthPerRouteConfig : undefined)
+        ?? basicAuthRouteConfigs.find((config): config is BasicAuthPerRouteConfig => config !== undefined);
+      const apiKeyAuthRouteConfigs = [
+        weightedCluster?.apiKeyAuthPerRouteConfig,
+        route?.apiKeyAuthPerRouteConfig,
+        virtualHost?.apiKeyAuthPerRouteConfig,
+        listener.apiKeyAuthPerRouteConfig,
+      ];
+      apiKeyAuthRouteConfig = apiKeyAuthRouteConfigs.find((config): config is ApiKeyAuthPerRouteConfig => config !== undefined);
+      const jwtAuthnRouteConfigs = [
+        weightedCluster?.jwtAuthnPerRouteConfig,
+        route?.jwtAuthnPerRouteConfig,
+        virtualHost?.jwtAuthnPerRouteConfig,
+        listener.jwtAuthnPerRouteConfig,
+      ];
+      jwtAuthnRouteConfig = (useFilterPreviewRouteOverrides ? filterPreview?.jwtAuthnPerRouteConfig : undefined)
+        ?? jwtAuthnRouteConfigs.find((config): config is JwtAuthnPerRouteConfig => config !== undefined);
+      oauth2RouteConfigs = [
+        weightedCluster?.oauth2PerRouteConfig,
+        route?.oauth2PerRouteConfig,
+        virtualHost?.oauth2PerRouteConfig,
+        listener.oauth2PerRouteConfig,
+      ];
+      oauth2RouteConfig = oauth2RouteConfigs.find((config): config is OAuth2PerRouteConfig => config !== undefined);
+      extAuthzRouteConfigs = [
+        weightedCluster?.extAuthzPerRouteConfig,
+        route?.extAuthzPerRouteConfig,
+        virtualHost?.extAuthzPerRouteConfig,
+        listener.extAuthzPerRouteConfig,
+      ];
+      extAuthzRouteConfig = extAuthzRouteConfigs.find((config) => config !== undefined);
+      extAuthzCheckSettings = extAuthzRouteConfigs
+        .flatMap((config) => config?.disabled === false && config.checkSettings !== undefined ? [config.checkSettings] : [])
+        .at(0);
+      extAuthzContextExtensions = {};
+      for (const config of [...extAuthzRouteConfigs].reverse()) {
+        if (config?.disabled !== false || config.checkSettings === undefined) continue;
+        Object.assign(extAuthzContextExtensions, config.checkSettings.contextExtensions);
+      }
+      rateLimitRouteConfigs = [
+        weightedCluster?.rateLimitPerRouteConfig,
+        route?.rateLimitPerRouteConfig,
+        virtualHost?.rateLimitPerRouteConfig,
+        listener.rateLimitPerRouteConfig,
+      ];
+      rateLimitRouteConfig = rateLimitRouteConfigs.find((config): config is RateLimitPerRouteConfig => config !== undefined);
+      mostSpecificRouteConfig = routeConfigScopes.find((config) => config !== undefined);
+    };
     let compressorRequest: {
       config: HttpCompressorConfig;
       enabled: boolean;
@@ -13462,6 +18100,8 @@ export class EnvoyProxy {
     } | undefined;
     const requestBodyTransforms: HttpBodyTransform[] = [];
     let bufferedRequestBody: Buffer | undefined = filterPreview?.bufferedRequestBody;
+    let bufferedRequestBodyPartial = false;
+    let bufferedRequestBodyContinuation: BufferedRequestBodyContinuation | undefined;
     let bufferedRequestDecompressionMetrics: DecompressionByteTotals[] | undefined;
     let bufferFailure: Exclude<BufferRequestBodyResult, { kind: 'buffered' }> | undefined = filterPreview?.bufferFailure;
     let bufferFailureResponseFilterCount: number | undefined;
@@ -13472,10 +18112,15 @@ export class EnvoyProxy {
     let dynamicMetadata = new Map<string, Record<string, unknown>>();
     const filterState = new Map<string, string>();
     let typedDynamicMetadata = new Map<string, Record<string, unknown>>();
+    const extAuthzResponseHeaders = new Map<ExtAuthzConfig, ExtAuthzResponseHeader[]>();
+    const oauth2ResponseCookies = new Map<HttpFilterConfig, string[]>();
     const requestMutationStages = new Map<HttpFilterConfig, HeaderMutationLayer[]>();
     const routeConfiguredFaultFilters = new WeakSet<object>();
     const runtimeLayers = this.config.runtimeLayers ?? [];
-    const httpFilters = (configuredHttpFilters ?? []).map((configuredFilter): HttpFilterConfig => {
+    let httpFilters: HttpFilterConfig[] = [];
+    const buildHttpFilters = (preserveThroughIndex = -1): HttpFilterConfig[] => {
+      return (configuredHttpFilters ?? []).map((configuredFilter, index): HttpFilterConfig => {
+      if (index <= preserveThroughIndex && httpFilters[index] !== undefined) return httpFilters[index];
       const filter = resolveHttpFilterRuntime(configuredFilter, runtimeLayers);
       if (filter.kind === 'fault' && faultRouteConfig !== undefined) {
         const effectiveFilter = { ...filter, config: faultRouteConfig };
@@ -13519,6 +18164,9 @@ export class EnvoyProxy {
         if (jsonToMetadataRouteConfig?.disabled === false) return { ...filter, config: jsonToMetadataRouteConfig.config };
         return filter;
       }
+      if (filter.kind === 'ext_authz') {
+        return extAuthzRouteConfig?.disabled === true ? { ...filter, enabled: false } : filter;
+      }
       if (filter.kind !== 'header_mutation') return filter;
       const enabled = filter.enabled && mostSpecificRouteConfig?.disabled !== true;
       if (!enabled) return { ...filter, enabled: false };
@@ -13551,7 +18199,9 @@ export class EnvoyProxy {
       };
       requestMutationStages.set(effectiveFilter, [filter.mutations, ...scopedMutations]);
       return effectiveFilter;
-    });
+      });
+    };
+    httpFilters = buildHttpFilters();
     let passThroughHealthCheckFilter: Extract<HttpFilterConfig, { kind: 'health_check' }> | undefined;
     const decorateFilterContext = (
       context: CorsRequestContext,
@@ -13579,11 +18229,17 @@ export class EnvoyProxy {
         context.compressorRemoveAcceptEncodingHeader = compressorRequest.removeAcceptEncodingHeader;
         context.acceptEncoding = compressorRequest.acceptEncoding;
       }
+      if (extAuthzResponseHeaders.size > 0) context.extAuthzResponseHeaders = extAuthzResponseHeaders;
+      if (oauth2ResponseCookies.size > 0) context.oauth2ResponseCookies = oauth2ResponseCookies;
       context.requestBodyTransforms = requestBodyTransforms;
       context.grpcWebRequest = grpcWebRequest;
       context.grpcWebFilter = grpcWebFilter;
       if (grpcHttp1Bridge !== undefined) context.grpcHttp1Bridge = grpcHttp1Bridge;
       if (bufferedRequestBody !== undefined) context.bufferedRequestBody = bufferedRequestBody;
+      if (bufferedRequestBodyPartial) context.bufferedRequestBodyPartial = true;
+      if (bufferedRequestBodyContinuation !== undefined) {
+        context.bufferedRequestBodyContinuation = bufferedRequestBodyContinuation;
+      }
       if (bufferedRequestDecompressionMetrics !== undefined) {
         context.bufferedRequestDecompressionMetrics = bufferedRequestDecompressionMetrics;
       }
@@ -13826,6 +18482,381 @@ export class EnvoyProxy {
         if (result.denied) {
           corsResult.credentialDenied = true;
           break;
+        }
+      } else if (filter.kind === 'api_key_auth' && filter.enabled) {
+        if (apiKeyAuthRouteConfig?.disabled === true) continue;
+        const decision = authenticateApiKey(filter.config, apiKeyAuthRouteConfig, effectiveHeaders);
+        if (decision.kind !== 'allowed') {
+          const forbidden = decision.kind === 'client_not_allowed';
+          this.incrementCounter(`http.${listener.statPrefix}.api_key_auth.${forbidden ? 'forbidden' : 'unauthorized'}`);
+          const context = corsResult.context ?? { originAllowed: false, policies: [] };
+          corsResult.context = decorateFilterContext(context, effectiveHeaders, index + 1);
+          corsResult.apiKeyAuthReply = {
+            status: forbidden ? 403 : 401,
+            body: Buffer.from(forbidden ? 'Client is forbidden.' : 'Client authentication failed.'),
+          };
+          break;
+        }
+        this.incrementCounter(`http.${listener.statPrefix}.api_key_auth.allowed`);
+        const updatedRequestPath = firstHeaderValue(effectiveHeaders, ':path');
+        if (updatedRequestPath !== undefined) request.url = updatedRequestPath;
+      } else if (filter.kind === 'basic_auth' && filter.enabled) {
+        if (basicAuthRouteConfig?.disabled === true) continue;
+        const usersSource = basicAuthRouteConfig?.disabled === false
+          ? basicAuthRouteConfig.config.users
+          : filter.config.users;
+        const authorization = firstHeaderValue(effectiveHeaders, filter.config.authenticationHeader || 'authorization');
+        const users = await loadBasicAuthUsers(usersSource);
+        const authResult = checkBasicAuthCredentials(users, authorization);
+        if ((authResult.kind === 'missing' || authResult.kind === 'invalid_scheme') && filter.config.allowMissing) continue;
+        if (authResult.kind !== 'allowed') {
+          this.incrementCounter(`http.${listener.statPrefix}.basic_auth.denied`);
+          const realm = basicAuthEffectiveRealm(filter.config, basicAuthRouteConfig, request, effectiveHeaders);
+          const context = corsResult.context ?? { originAllowed: false, policies: [] };
+          corsResult.context = decorateFilterContext(context, effectiveHeaders, index + 1);
+          corsResult.basicAuthReply = {
+            body: Buffer.from(basicAuthFailureMessage(authResult.kind)),
+            challenge: `Basic realm="${escapeBasicAuthRealm(realm)}"`,
+          };
+          break;
+        }
+        this.incrementCounter(`http.${listener.statPrefix}.basic_auth.allowed`);
+        if (filter.config.forwardUsernameHeader !== '') {
+          effectiveHeaders[filter.config.forwardUsernameHeader] = authResult.username;
+        }
+        if (filter.config.emitDynamicMetadata) {
+          dynamicMetadata.set(filter.config.metadataNamespace, { username: authResult.username });
+        }
+      } else if (filter.kind === 'jwt_authn' && filter.enabled) {
+        sanitizeAllJwtOutputHeaders(filter.config, effectiveHeaders);
+        if (jwtAuthnRouteConfig?.disabled === true) continue;
+        if (filter.config.bypassCorsPreflight
+          && request.method === 'OPTIONS'
+          && firstHeaderValue(effectiveHeaders, 'origin') !== undefined
+          && firstHeaderValue(effectiveHeaders, 'access-control-request-method') !== undefined) continue;
+        const requirement = jwtRequirementForRequest(
+          filter.config,
+          jwtAuthnRouteConfig,
+          listener,
+          request,
+          effectiveHeaders,
+          runtimeLayers,
+          dynamicMetadata,
+          filterState,
+          preferEffectiveHeaderMatches,
+        );
+        if (requirement === undefined) {
+          if (jwtAuthnRouteConfig?.disabled === false
+            && filter.config.requirementMap[jwtAuthnRouteConfig.requirementName] === undefined) {
+            const statsPrefix = filter.config.statPrefix === '' ? '' : `${filter.config.statPrefix}.`;
+            this.incrementCounter(`http.${listener.statPrefix}.jwt_authn.${statsPrefix}denied`);
+            const context = corsResult.context ?? { originAllowed: false, policies: [] };
+            corsResult.context = decorateFilterContext(context, effectiveHeaders, index + 1);
+            corsResult.jwtAuthReply = {
+              status: 403,
+              body: filter.config.stripFailureResponse
+                ? Buffer.alloc(0)
+                : Buffer.from(`Failed JWT authentication: Wrong requirement_name: ${jwtAuthnRouteConfig.requirementName}`),
+            };
+            break;
+          }
+          continue;
+        }
+        const authResult = await evaluateJwtRequirement(
+          filter.config,
+          requirement,
+          effectiveHeaders,
+          jwtRequestTarget(request, effectiveHeaders),
+          this.jwtJwksResolver,
+        );
+        const statsPrefix = filter.config.statPrefix === '' ? '' : `${filter.config.statPrefix}.`;
+        if (authResult.kind !== 'allowed') {
+          this.incrementCounter(`http.${listener.statPrefix}.jwt_authn.${statsPrefix}denied`);
+          const context = corsResult.context ?? { originAllowed: false, policies: [] };
+          corsResult.context = decorateFilterContext(context, effectiveHeaders, index + 1);
+          corsResult.jwtAuthReply = jwtAuthReply(filter.config, authResult, request, effectiveHeaders);
+          break;
+        }
+        this.incrementCounter(`http.${listener.statPrefix}.jwt_authn.${statsPrefix}ok`);
+        setJwtVerifiedMetadata(filter.config, authResult.verified, dynamicMetadata);
+        const target = applyVerifiedJwtRequestChanges(authResult.verified, effectiveHeaders, jwtRequestTarget(request, effectiveHeaders));
+        if (target !== (request.url ?? '')) request.url = target;
+      } else if (filter.kind === 'oauth2' && filter.enabled) {
+        delete effectiveHeaders['x-envoy-oauth-status'];
+        delete effectiveHeaders['x-envoy-oauth-failure-reason'];
+        if (oauth2RouteConfig?.disabled === true) continue;
+        const config = oauth2RouteConfig?.disabled === false ? oauth2RouteConfig.config : filter.config;
+        if (config === undefined) continue;
+        const evaluation = await this.evaluateOAuth2Filter(
+          config,
+          request,
+          effectiveHeaders,
+          listener,
+          runtimeLayers,
+          preferEffectiveHeaderMatches,
+        );
+        effectiveHeaders = evaluation.headers;
+        if (evaluation.responseCookies !== undefined) oauth2ResponseCookies.set(filter, evaluation.responseCookies);
+        if (evaluation.reply !== undefined) {
+          const context = corsResult.context ?? { originAllowed: false, policies: [] };
+          corsResult.context = decorateFilterContext(context, effectiveHeaders, index + 1);
+          corsResult.oauth2Reply = evaluation.reply;
+          break;
+        }
+      } else if (filter.kind === 'ext_authz' && filter.enabled) {
+        const config = filter.config;
+        const bodySettings = extAuthzCheckSettings?.withRequestBody ?? config.withRequestBody;
+        const disableBodyBuffering = extAuthzCheckSettings?.disableRequestBodyBuffering === true;
+        let authorizationBody: Buffer | undefined;
+        let partialBody = false;
+        if (bodySettings !== undefined && !disableBodyBuffering && requestHasBody(request, headers)) {
+          if (bufferedRequestBody === undefined) {
+            const result = await bufferRequestBody(
+              request,
+              requestBodyTransforms,
+              bodySettings.maxRequestBytes,
+              (metrics) => { requestBodyDecompressionMetrics = metrics; },
+              bodySettings.allowPartialMessage,
+            );
+            if (result.kind !== 'buffered') {
+              bufferFailure = result;
+              bufferFailureResponseFilterCount = index + 1;
+              break;
+            }
+            bufferedRequestBody = result.body;
+            partialBody = result.partial === true;
+            bufferedRequestBodyPartial = partialBody;
+            bufferedRequestBodyContinuation = result.continuation;
+            authorizationBody = result.body;
+          } else if (bodySettings.allowPartialMessage) {
+            if (requestBodyTransforms.length > 0) {
+              const metrics: DecompressionByteTotals[] = [];
+              try {
+                bufferedRequestBody = transformBodySync(
+                  bufferedRequestBody,
+                  requestBodyTransforms,
+                  (totals) => { metrics.push(...totals); },
+                );
+              } catch (error) {
+                bufferFailure = { kind: 'transform_error', error: error instanceof Error ? error : new Error(String(error)) };
+                bufferFailureResponseFilterCount = index + 1;
+                break;
+              }
+              if (metrics.length > 0) bufferedRequestDecompressionMetrics = [
+                ...(bufferedRequestDecompressionMetrics ?? []),
+                ...metrics,
+              ];
+              requestBodyTransforms.length = 0;
+            }
+            authorizationBody = bufferedRequestBody.length > bodySettings.maxRequestBytes
+              ? bufferedRequestBody.subarray(0, bodySettings.maxRequestBytes)
+              : bufferedRequestBody;
+            partialBody = authorizationBody.length < bufferedRequestBody.length;
+          } else {
+            const result = await bufferExistingRequestBody(
+              bufferedRequestBody,
+              requestBodyTransforms,
+              bodySettings.maxRequestBytes,
+              (metrics) => { requestBodyDecompressionMetrics = metrics; },
+            );
+            if (result.kind !== 'buffered') {
+              bufferFailure = result;
+              bufferFailureResponseFilterCount = index + 1;
+              break;
+            }
+            bufferedRequestBody = result.body;
+            authorizationBody = result.body;
+          }
+          requestBodyTransforms.length = 0;
+          if (!partialBody && firstHeaderValue(effectiveHeaders, 'content-length') === undefined
+            && runtimeBoolean(runtimeLayers, 'envoy.reloadable_features.buffer_filter_populate_content_length', true)) {
+            effectiveHeaders['content-length'] = String(bufferedRequestBody.length);
+          }
+        }
+
+        const context = corsResult.context ?? { originAllowed: false, policies: [] };
+        context.responseFilterCount = index + 1;
+        corsResult.context = decorateFilterContext(context, effectiveHeaders, index + 1);
+        const startedAt = performance.now();
+        let authorizationResponse: ExtAuthzCheckResponse;
+        try {
+          authorizationResponse = await this.sendExtAuthzCheck(
+            config,
+            request,
+            effectiveHeaders,
+            authorizationBody,
+            partialBody,
+            bodySettings?.packAsBytes ?? false,
+            extAuthzContextExtensions,
+            dynamicMetadata,
+            route?.metadata,
+          );
+        } catch {
+          const statPrefix = `http.${listener.statPrefix}.ext_authz${config.statPrefix === '' ? '' : `.${config.statPrefix}`}`;
+          this.incrementCounter(`${statPrefix}.error`);
+          this.recordHistogram(`${statPrefix}.latency`, Math.max(0, performance.now() - startedAt));
+          if (config.failureModeAllow) {
+            this.incrementCounter(`${statPrefix}.failure_mode_allowed`);
+            if (config.failureModeAllowHeaderAdd) effectiveHeaders['x-envoy-auth-failure-mode-allowed'] = 'true';
+            continue;
+          }
+          corsResult.extAuthzReply = { status: config.statusOnError, body: Buffer.alloc(0), headers: {} };
+          break;
+        }
+
+        if (authorizationResponse.dynamicMetadata !== undefined) {
+          dynamicMetadata.set('envoy.filters.http.ext_authz', {
+            ...(dynamicMetadata.get('envoy.filters.http.ext_authz') ?? {}),
+            ...authorizationResponse.dynamicMetadata,
+          });
+        }
+        if (config.service.kind === 'http' && !authorizationResponse.error) {
+          for (const header of authorizationResponse.headers) {
+            if (!config.service.responseHeaders.dynamicMetadataFromHeaders?.some((matcher) => extAuthzHeaderMatches(matcher, header.key))) continue;
+            dynamicMetadata.set('envoy.filters.http.ext_authz', {
+              ...(dynamicMetadata.get('envoy.filters.http.ext_authz') ?? {}),
+              [header.key]: header.value,
+            });
+          }
+        }
+        const statPrefix = `http.${listener.statPrefix}.ext_authz${config.statPrefix === '' ? '' : `.${config.statPrefix}`}`;
+        this.recordHistogram(`${statPrefix}.latency`, Math.max(0, performance.now() - startedAt));
+        if (authorizationResponse.error) {
+          this.incrementCounter(`${statPrefix}.error`);
+          if (config.failureModeAllow) {
+            this.incrementCounter(`${statPrefix}.failure_mode_allowed`);
+            if (config.failureModeAllowHeaderAdd) effectiveHeaders['x-envoy-auth-failure-mode-allowed'] = 'true';
+            continue;
+          }
+          corsResult.extAuthzReply = {
+            status: config.service.kind === 'http'
+              ? config.statusOnError
+              : authorizationResponse.status || config.statusOnError,
+            body: config.service.kind === 'http' ? Buffer.alloc(0) : authorizationResponse.body,
+            headers: config.service.kind === 'http' ? {} : extAuthzReplyHeaders(authorizationResponse.headers),
+          };
+          break;
+        }
+        if (!authorizationResponse.allowed) {
+          this.incrementCounter(`${statPrefix}.denied`);
+          const deniedHeaders = config.service.kind === 'http'
+            ? extAuthzHttpDeniedHeaders(authorizationResponse.headers, config.service.responseHeaders.allowedClientHeaders)
+            : extAuthzReplyHeaders(authorizationResponse.headers);
+          corsResult.extAuthzReply = {
+            status: authorizationResponse.status || 403,
+            body: authorizationResponse.body,
+            headers: deniedHeaders,
+          };
+          break;
+        }
+
+        this.incrementCounter(`${statPrefix}.ok`);
+        const mutatedHeaderNames = [...authorizationResponse.headersToRemove];
+        const hasQueryParameterMutations = authorizationResponse.queryParametersToSet.length > 0
+          || authorizationResponse.queryParametersToRemove.length > 0;
+        if (config.service.kind === 'http') {
+          for (const headerName of authorizationResponse.headersToRemove) {
+            removeExtAuthzRequestHeader(effectiveHeaders, headerName);
+          }
+          for (const header of authorizationResponse.headers) {
+            if (config.service.responseHeaders.allowedUpstreamHeaders?.some((matcher) => extAuthzHeaderMatches(matcher, header.key))) {
+              effectiveHeaders[header.key] = header.value;
+              mutatedHeaderNames.push(header.key);
+            }
+            if (config.service.responseHeaders.allowedUpstreamHeadersToAppend?.some((matcher) => extAuthzHeaderMatches(matcher, header.key))) {
+              const existing = effectiveHeaders[header.key];
+              effectiveHeaders[header.key] = existing === undefined
+                ? header.value
+                : Array.isArray(existing) ? [...existing.map(String), header.value] : [String(existing), header.value];
+              mutatedHeaderNames.push(header.key);
+            }
+            if (config.service.responseHeaders.allowedClientHeadersOnSuccess?.some((matcher) => extAuthzHeaderMatches(matcher, header.key))) {
+              const list = extAuthzResponseHeaders.get(config) ?? [];
+              list.push({ ...header, append: true });
+              extAuthzResponseHeaders.set(config, list);
+            }
+          }
+        } else {
+          for (const headerName of authorizationResponse.headersToRemove) {
+            removeExtAuthzRequestHeader(effectiveHeaders, headerName);
+          }
+          for (const header of authorizationResponse.headers) {
+            if (header.append) {
+              const current = effectiveHeaders[header.key];
+              effectiveHeaders[header.key] = current === undefined
+                ? header.value
+                : Array.isArray(current) ? [...current.map(String), header.value] : [String(current), header.value];
+            } else {
+              effectiveHeaders[header.key] = header.value;
+            }
+            mutatedHeaderNames.push(header.key);
+          }
+          if (authorizationResponse.responseHeaders.length > 0) {
+            extAuthzResponseHeaders.set(config, authorizationResponse.responseHeaders);
+          }
+          if (hasRequestPath && hasQueryParameterMutations) {
+            const requestPath = firstHeaderValue(effectiveHeaders, ':path') ?? request.url ?? '/';
+            const mutations: QueryParameterMutationOperation[] = [
+              ...authorizationResponse.queryParametersToSet.map(({ key, value }) => ({
+                kind: 'append' as const,
+                key,
+                value,
+                action: 'OVERWRITE_IF_EXISTS_OR_ADD' as const,
+              })),
+              ...authorizationResponse.queryParametersToRemove.map((key) => ({ kind: 'remove' as const, key })),
+            ];
+            const updatedPath = applyQueryParameterMutations(
+              requestPath,
+              mutations,
+              effectiveHeaders,
+              request,
+              route?.name,
+              downstreamRemote,
+              dynamicMetadata,
+              {
+                routeMetadata: route?.metadata,
+                virtualHostMetadata: virtualHost?.metadata,
+                listenerMetadata: listener.listenerMetadata,
+                listenerFilterChainMetadata: listener.filterChainMetadata,
+              },
+            );
+            effectiveHeaders[':path'] = updatedPath;
+            request.url = updatedPath;
+          }
+        }
+        if (extAuthzShouldClearRouteCache(config, mutatedHeaderNames, hasQueryParameterMutations)) {
+          preferEffectiveHeaderMatches = true;
+          const rematchedHost = hostHeader(
+            request,
+            listener.ignorePortInHostMatching === true,
+            listener.vhostHeader,
+            effectiveHeaders,
+            true,
+          );
+          virtualHost = rematchedHost === undefined ? undefined : await this.selectVirtualHostForRequest(listener, rematchedHost);
+          route = selectVirtualHostRoute(
+            virtualHost,
+            request,
+            effectiveHeaders,
+            listener.ignorePathParametersInPathMatching,
+            runtimeLayers,
+            (configuredHttpFilters ?? []).some((candidate) => candidate.kind === 'grpc_web' && candidate.enabled),
+            preferEffectiveHeaderMatches,
+            dynamicMetadata,
+            filterState,
+          );
+          weightedCluster = route?.action.kind === 'weighted_clusters'
+            ? selectWeightedCluster(route.action, effectiveHeaders, request, route.hashPolicies ?? [], runtimeLayers)
+            : undefined;
+          useFilterPreviewRouteOverrides = false;
+          refreshRouteDependentConfigs();
+          httpFilters = buildHttpFilters(index);
+          corsResult.routeSelection = {
+            ...(virtualHost === undefined ? {} : { virtualHost }),
+            ...(route === undefined ? {} : { route }),
+            ...(weightedCluster === undefined ? {} : { weightedCluster }),
+          };
+          corsResult.context = decorateFilterContext(context, effectiveHeaders, index + 1);
         }
       } else if (filter.kind === 'body_size_limit' && filter.enabled) {
         if (bodySizeLimitRouteConfig?.disabled === true || filter.config.maxRequestBytes === '0') continue;
@@ -14167,6 +19198,210 @@ export class EnvoyProxy {
             request.url = updatedRequestPath;
           }
         }
+      } else if (filter.kind === 'rate_limit' && filter.enabled) {
+        const config = filter.config;
+        if (rateLimitRouteConfig?.disabled === true) continue;
+        const isInternalRequest = firstHeaderValue(effectiveHeaders, 'x-envoy-internal')?.trim().toLowerCase() === 'true';
+        if ((config.requestType === 'INTERNAL' && !isInternalRequest)
+          || (config.requestType === 'EXTERNAL' && isInternalRequest)) continue;
+        const enabledFraction = config.filterEnabled === undefined
+          ? runtimeFractionPerMillion(runtimeLayers, 'ratelimit.http_filter_enabled', 1_000_000)
+          : config.filterEnabled.runtimeKey === undefined
+            ? config.filterEnabled.fractionPerMillion
+            : runtimeFractionPerMillion(runtimeLayers, config.filterEnabled.runtimeKey, config.filterEnabled.fractionPerMillion);
+        if (!corsFractionIncludes(enabledFraction)) continue;
+        const selectedPolicies = selectHttpRateLimitPolicies(config, rateLimitRouteConfig, route, virtualHost);
+        if (selectedPolicies.policies.length === 0) continue;
+        const rateLimitMetadataContext = {
+          routeMetadata: route?.metadata,
+          virtualHostMetadata: virtualHost?.metadata,
+          listenerMetadata: listener.listenerMetadata,
+          listenerFilterChainMetadata: listener.filterChainMetadata,
+          clusterMetadata: routeClusterMetadata,
+        };
+        const streamDonePolicies = selectedPolicies.policies.filter((policy) => policy.applyOnStreamDone === true);
+        if (streamDonePolicies.length > 0) {
+          const streamDoneSelection: SelectedHttpRateLimitPolicies = {
+            ...selectedPolicies,
+            policies: streamDonePolicies,
+          };
+          const streamDoneRoute = route;
+          const streamDoneWeightedCluster = weightedCluster;
+          const streamDoneVirtualHost = virtualHost;
+          const streamDoneMetadataContext = rateLimitMetadataContext;
+          const domain = rateLimitRouteConfig?.domain ?? config.domain;
+          const statPrefix = config.statPrefix.length === 0 ? '' : `${config.statPrefix}.`;
+          const context = corsResult.context ?? { originAllowed: false, policies: [] };
+          context.rateLimitStreamDoneChecks ??= [];
+          context.rateLimitStreamDoneChecks.push((responseHeaders, responseCode) => {
+            const populated = populateHttpRateLimitRequestDescriptors(
+              streamDoneSelection,
+              config,
+              true,
+              request,
+              effectiveHeaders,
+              streamDoneRoute,
+              streamDoneWeightedCluster,
+              downstreamRemote,
+              dynamicMetadata,
+              streamDoneMetadataContext,
+              this.config.clusterName ?? '',
+              runtimeLayers,
+              filterState,
+              responseHeaders,
+              responseCode,
+            );
+            if (populated.descriptors.length === 0) return;
+            void this.sendRateLimitServiceCheck(config, domain, populated.descriptors, populated.hitsAddend).catch(() => {});
+          });
+          corsResult.context = context;
+        }
+        const requestPolicies: SelectedHttpRateLimitPolicies = {
+          ...selectedPolicies,
+          policies: selectedPolicies.policies.filter((policy) => policy.applyOnStreamDone !== true),
+        };
+        const populated = populateHttpRateLimitRequestDescriptors(
+          requestPolicies,
+          config,
+          false,
+          request,
+          effectiveHeaders,
+          route,
+          weightedCluster,
+          downstreamRemote,
+          dynamicMetadata,
+          rateLimitMetadataContext,
+          this.config.clusterName ?? '',
+          runtimeLayers,
+          filterState,
+        );
+        if (populated.descriptors.length === 0) continue;
+        const statsPrefix = `http.${listener.statPrefix}.ratelimit.${config.statPrefix.length === 0 ? '' : `${config.statPrefix}.`}`;
+        let serviceResponse: RateLimitServiceResponse;
+        try {
+          serviceResponse = await this.sendRateLimitServiceCheck(
+            config,
+            rateLimitRouteConfig?.domain ?? config.domain,
+            populated.descriptors,
+            populated.hitsAddend,
+          );
+        } catch {
+          this.incrementCounter(`${statsPrefix}error`);
+          const context = corsResult.context ?? { originAllowed: false, policies: [] };
+          context.rateLimitResponseContexts ??= new Map();
+          context.rateLimitResponseContexts.set(filter, { config, enforcedOverLimit: false });
+          corsResult.context = context;
+          const failureDenyFraction = config.failureModeDenyPercent === undefined
+            ? undefined
+            : config.failureModeDenyPercent.runtimeKey === undefined
+              ? config.failureModeDenyPercent.fractionPerMillion
+              : runtimeFractionPerMillion(
+                runtimeLayers,
+                config.failureModeDenyPercent.runtimeKey,
+                config.failureModeDenyPercent.fractionPerMillion,
+              );
+          const denyOnFailure = failureDenyFraction === undefined
+            ? config.failureModeDeny
+            : corsFractionIncludes(failureDenyFraction);
+          if (!denyOnFailure) {
+            this.incrementCounter(`${statsPrefix}failure_mode_allowed`);
+            continue;
+          }
+          context.responseFilterCount = index + 1;
+          corsResult.rateLimitReply = { status: config.statusOnError, body: Buffer.alloc(0) };
+          break;
+        }
+        if (serviceResponse.overallCode === 'UNKNOWN') {
+          this.incrementCounter(`${statsPrefix}error`);
+          const context = corsResult.context ?? { originAllowed: false, policies: [] };
+          context.rateLimitResponseContexts ??= new Map();
+          context.rateLimitResponseContexts.set(filter, { config, enforcedOverLimit: false });
+          corsResult.context = context;
+          const failureDenyFraction = config.failureModeDenyPercent === undefined
+            ? undefined
+            : config.failureModeDenyPercent.runtimeKey === undefined
+              ? config.failureModeDenyPercent.fractionPerMillion
+              : runtimeFractionPerMillion(
+                runtimeLayers,
+                config.failureModeDenyPercent.runtimeKey,
+                config.failureModeDenyPercent.fractionPerMillion,
+              );
+          const denyOnFailure = failureDenyFraction === undefined
+            ? config.failureModeDeny
+            : corsFractionIncludes(failureDenyFraction);
+          if (!denyOnFailure) {
+            this.incrementCounter(`${statsPrefix}failure_mode_allowed`);
+            continue;
+          }
+          context.responseFilterCount = index + 1;
+          corsResult.rateLimitReply = { status: config.statusOnError, body: Buffer.alloc(0) };
+          break;
+        }
+        if (serviceResponse.dynamicMetadata !== undefined) {
+          const metadata = {
+            ...(dynamicMetadata.get(config.metadataNamespace) ?? {}),
+            ...serviceResponse.dynamicMetadata,
+          };
+          dynamicMetadata.set(config.metadataNamespace, metadata);
+          typedDynamicMetadata.set(config.metadataNamespace, metadata);
+        }
+        const context = corsResult.context ?? { originAllowed: false, policies: [] };
+        context.rateLimitResponseContexts ??= new Map();
+        const descriptorXRateLimitOptions = populated.descriptors.map((descriptor) => descriptor.xRateLimitOption);
+        if (serviceResponse.overallCode === 'OK') {
+          for (const header of serviceResponse.requestHeadersToAdd) {
+            applyOrderedHeaderAddition(effectiveHeaders, {
+              name: header.key.toLowerCase(),
+              value: header.value,
+              appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+              keepEmptyValue: true,
+            });
+          }
+          this.incrementCounter(`${statsPrefix}ok`);
+          context.rateLimitResponseContexts.set(filter, {
+            config,
+            serviceResponse,
+            descriptorXRateLimitOptions,
+            enforcedOverLimit: false,
+          });
+        } else {
+          this.incrementCounter(`${statsPrefix}over_limit`);
+          const enforcedFraction = config.filterEnforced === undefined
+            ? runtimeFractionPerMillion(runtimeLayers, 'ratelimit.http_filter_enforcing', 1_000_000)
+            : config.filterEnforced.runtimeKey === undefined
+              ? config.filterEnforced.fractionPerMillion
+              : runtimeFractionPerMillion(runtimeLayers, config.filterEnforced.runtimeKey, config.filterEnforced.fractionPerMillion);
+          const enforced = corsFractionIncludes(enforcedFraction);
+          if (!enforced) {
+            for (const header of serviceResponse.requestHeadersToAdd) {
+              applyOrderedHeaderAddition(effectiveHeaders, {
+                name: header.key.toLowerCase(),
+                value: header.value,
+                appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+                keepEmptyValue: true,
+              });
+            }
+          }
+          context.rateLimitResponseContexts.set(filter, {
+            config,
+            serviceResponse,
+            descriptorXRateLimitOptions,
+            enforcedOverLimit: enforced,
+            ...(enforced && config.enableRetryAfterHeader && config.rateLimitedStatus === 429
+              ? { retryAfterSeconds: rateLimitRetryAfterSeconds(serviceResponse) }
+              : {}),
+          });
+          if (!enforced) {
+            this.incrementCounter(`${statsPrefix}shadow_over_limit`);
+          } else {
+            context.responseFilterCount = index + 1;
+            corsResult.rateLimitReply = config.rateLimitedAsResourceExhausted && isGrpcRequest(effectiveHeaders)
+              ? { status: 200, body: serviceResponse.rawBody, grpcStatus: 8 }
+              : { status: config.rateLimitedStatus, body: serviceResponse.rawBody };
+          }
+        }
+        corsResult.context = context;
+        if (corsResult.rateLimitReply !== undefined) break;
       } else if (filter.kind === 'local_rate_limit' && filter.enabled) {
         const config = filter.config;
         const enabledFraction = config.filterEnabled.runtimeKey === undefined
@@ -14360,6 +19595,7 @@ export class EnvoyProxy {
 
   private async applyTlsSecretSnapshot(nextSecrets: ReadonlyMap<string, EnvoySecretConfig>): Promise<void> {
     const genericCredentialValues = await loadCredentialSecretValues(this.config.listeners, nextSecrets);
+    const oauth2Secrets = await loadOAuth2SecretValues(this.config.listeners, nextSecrets);
     const upstreamUpdates: Array<{ runtime: ClusterRuntime; options: ConnectionOptions | undefined }> = [];
     for (const runtime of this.clusters.values()) {
       if (runtime.config.upstreamTls === undefined) continue;
@@ -14396,6 +19632,8 @@ export class EnvoyProxy {
     for (const [name, secret] of nextSecrets) this.tlsSecrets.set(name, secret);
     this.genericCredentialValues.clear();
     for (const [name, value] of genericCredentialValues) this.genericCredentialValues.set(name, value);
+    this.oauth2Secrets.clear();
+    for (const [name, value] of oauth2Secrets) this.oauth2Secrets.set(name, value);
     for (const { runtime, options } of upstreamUpdates) {
       this.stopOrcaOobReportingForRuntime(runtime);
       runtime.httpsAgents?.DEFAULT.destroy();
@@ -14451,13 +19689,33 @@ export class EnvoyProxy {
     runtime: ClusterRuntime,
     endpointIndex: number,
     priority: 'DEFAULT' | 'HIGH',
+    proxyProtocolAddresses?: ProxyProtocolAddressTuple,
+    receivedProxyProtocolTlvs?: readonly ProxyProtocolTlv[],
+    formatterContext?: HeaderMutationFormatterContext,
+    allowConnect = runtime.config.http2ProtocolOptions.allowConnect,
   ): Http2UpstreamSession | undefined | null {
+    const endpoint = runtime.config.endpoints[endpointIndex];
+    const proxyProtocolTlvs = runtime.config.upstreamProxyProtocol === undefined
+      ? []
+      : proxyProtocolAddedTlvs(
+        runtime.config.upstreamProxyProtocol.addedTlvs,
+        endpoint.proxyProtocolAddedTlvs,
+        receivedProxyProtocolTlvs,
+        runtime.config.upstreamProxyProtocol.passThroughTlvs,
+        formatterContext,
+      );
+    const proxyProtocolKey = proxyProtocolAddressKey(proxyProtocolAddresses, proxyProtocolTlvs);
     const configuredLimit = runtime.config.http2ProtocolOptions.maxConcurrentStreams;
     const maxConnections = runtime.config.circuitBreakerMaxConnections[priority];
     const sessions = (runtime.http2Sessions.get(endpointIndex) ?? [])
       .filter((entry) => !entry.session.closed);
     const hostConnectionKey = endpointHostConnectionKey(runtime, endpointIndex);
-    const hostSessions = sessions.filter((entry) => entry.priority === priority);
+    const hostSessions = sessions.filter((entry) => entry.priority === priority
+      && entry.allowConnect === allowConnect
+      && (runtime.config.upstreamProxyProtocol === undefined
+        || entry.poolKey.endsWith(`\u0000proxy-protocol:${proxyProtocolKey}`)));
+    const allHostSessions = sessions.filter((entry) => entry.priority === priority
+      && entry.allowConnect === allowConnect);
     const prioritySessions = [...runtime.http2Sessions.values()]
       .flat()
       .filter((entry) => entry.priority === priority && !entry.session.closed);
@@ -14471,13 +19729,17 @@ export class EnvoyProxy {
       && entry.activeStreams < entry.maxConcurrentStreams);
     if (reusable !== undefined) return reusable;
 
-    const hasUsableHostSession = hostSessions.some((entry) => !entry.draining && !entry.session.destroyed);
+    const hasUsableHostSession = allHostSessions.some((entry) => !entry.draining && !entry.session.destroyed);
     const hostConnections = runtime.activeConnectionsByHost.get(hostConnectionKey) ?? 0;
     const maxConnectionsPerHost = runtime.config.circuitBreakerMaxConnectionsPerHost[priority]
       ?? Number.POSITIVE_INFINITY;
     const canCreateByHostLimit = hostConnections < maxConnectionsPerHost || !hasUsableHostSession;
     if ((activeConnections < maxConnections || !hasUsableHostSession) && canCreateByHostLimit) {
-      const poolKey = `http2:${runtime.outlierEndpointKeys[endpointIndex] ?? endpointIndex}`;
+      const poolKey = `http2:${runtime.outlierEndpointKeys[endpointIndex] ?? endpointIndex}`
+        + (runtime.config.upstreamProxyProtocol === undefined
+          ? ''
+          : `\u0000proxy-protocol:${proxyProtocolKey}`)
+        + `\u0000connect-protocol:${allowConnect}`;
       const poolAcquired = runtime.connectionPoolLimiter.acquire(priority, poolKey, {
         isIdle: () => [...runtime.http2Sessions.values()]
           .flat()
@@ -14490,7 +19752,18 @@ export class EnvoyProxy {
         },
       });
       if (!poolAcquired) return null;
-      return this.createUpstreamHttp2Session(runtime, endpointIndex, priority, poolKey, sessions, configuredLimit);
+      return this.createUpstreamHttp2Session(
+        runtime,
+        endpointIndex,
+        priority,
+        poolKey,
+        sessions,
+        configuredLimit,
+        proxyProtocolAddresses,
+        receivedProxyProtocolTlvs,
+        formatterContext,
+        allowConnect,
+      );
     }
 
     return hostSessions.find((entry) => !entry.ready
@@ -14506,6 +19779,10 @@ export class EnvoyProxy {
     poolKey: string,
     sessions: Http2UpstreamSession[],
     configuredLimit: number,
+    proxyProtocolAddresses?: ProxyProtocolAddressTuple,
+    receivedProxyProtocolTlvs?: readonly ProxyProtocolTlv[],
+    formatterContext?: HeaderMutationFormatterContext,
+    allowConnect = runtime.config.http2ProtocolOptions.allowConnect,
   ): Http2UpstreamSession {
     const endpoint = runtime.config.endpoints[endpointIndex];
     const tls = runtime.config.upstreamTls;
@@ -14519,34 +19796,54 @@ export class EnvoyProxy {
           ? {}
           : { servername: this.upstreamServername(runtime, endpoint) }),
       };
+    const endpointConnectionOptions = {
+      ...endpointSocketOptions(endpoint),
+      ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
+    };
+    const createConnection = runtime.config.upstreamProxyProtocol === undefined
+      ? endpoint.kind === 'pipe'
+        ? () => tls === undefined
+          ? connectTcp({ path: nodeSocketPath(endpoint.path) })
+          : connectUpstreamTls({
+            path: nodeSocketPath(endpoint.path),
+            ...runtime.tlsOptions,
+            ALPNProtocols: ['h2'],
+            ...(this.upstreamServername(runtime, endpoint) === undefined
+              ? {}
+              : { servername: this.upstreamServername(runtime, endpoint) }),
+          })
+        : undefined
+      : () => connectUpstreamProxyProtocolSocket(
+        {
+          ...endpointConnectionOptions,
+          ...(this.upstreamServername(runtime, endpoint) === undefined
+            ? {}
+            : { servername: this.upstreamServername(runtime, endpoint) }),
+          ...(tls === undefined ? {} : { ALPNProtocols: ['h2'] }),
+        },
+        tls === undefined ? undefined : tlsSettings,
+        runtime.config.upstreamProxyProtocol!,
+        proxyProtocolAddresses,
+        endpoint.proxyProtocolAddedTlvs,
+        receivedProxyProtocolTlvs,
+        formatterContext,
+      );
     const session = connectHttp2(authority, {
       ...tlsSettings,
       ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
-      ...(endpoint.kind === 'pipe'
-        ? {
-          createConnection: () => tls === undefined
-            ? connectTcp({ path: nodeSocketPath(endpoint.path) })
-            : connectUpstreamTls({
-              path: nodeSocketPath(endpoint.path),
-              ...runtime.tlsOptions,
-              ALPNProtocols: ['h2'],
-              ...(this.upstreamServername(runtime, endpoint) === undefined
-                ? {}
-                : { servername: this.upstreamServername(runtime, endpoint) }),
-            }),
-        }
-        : {}),
+      ...(createConnection === undefined ? {} : { createConnection }),
       peerMaxConcurrentStreams: runtime.config.http2ProtocolOptions.maxConcurrentStreams,
       settings: {
         headerTableSize: runtime.config.http2ProtocolOptions.hpackTableSize,
         initialWindowSize: runtime.config.http2ProtocolOptions.initialStreamWindowSize,
-        enableConnectProtocol: runtime.config.http2ProtocolOptions.allowConnect,
+        enableConnectProtocol: allowConnect,
       },
     });
     const managed: Http2UpstreamSession = {
       session,
       endpointIndex,
       priority,
+      allowConnect,
       poolKey,
       hostConnectionKey: endpointHostConnectionKey(runtime, endpointIndex),
       ready: false,
@@ -14613,6 +19910,9 @@ export class EnvoyProxy {
     headers: IncomingHttpHeaders,
     priority: 'DEFAULT' | 'HIGH' = 'DEFAULT',
     reportOutlier = false,
+    proxyProtocolAddresses?: ProxyProtocolAddressTuple,
+    receivedProxyProtocolTlvs?: readonly ProxyProtocolTlv[],
+    formatterContext?: HeaderMutationFormatterContext,
   ): ClientRequest {
     const endpoint = runtime.config.endpoints[endpointIndex];
     const tls = runtime.config.upstreamTls;
@@ -14623,6 +19923,12 @@ export class EnvoyProxy {
     const options = {
       ...addressOptions,
       envoyHostConnectionKey: hostConnectionKey,
+      ...(proxyProtocolAddresses === undefined ? {} : { envoyProxyProtocolAddresses: proxyProtocolAddresses }),
+      ...(receivedProxyProtocolTlvs === undefined ? {} : { envoyProxyProtocolReceivedTlvs: receivedProxyProtocolTlvs }),
+      ...(formatterContext === undefined ? {} : { envoyProxyProtocolFormatterContext: formatterContext }),
+      ...(endpoint.proxyProtocolAddedTlvs === undefined
+        ? {}
+        : { envoyProxyProtocolAddedTlvs: endpoint.proxyProtocolAddedTlvs }),
       method,
       path,
       headers: normalizeHttp2Headers(headers),
@@ -14714,7 +20020,59 @@ export class EnvoyProxy {
     priority: 'DEFAULT' | 'HIGH' = 'DEFAULT',
     reportOutlier = false,
     matchUpstreamScheme = false,
+    tracing?: HttpTracingConfig,
+    traceContext?: HttpTraceContext,
+    traceOptions?: HttpUpstreamTraceOptions,
   ): UpstreamRequest {
+    const upstreamTrace = this.startHttpUpstreamTraceSpan(
+      runtime,
+      endpointIndex,
+      tracing,
+      traceContext,
+      traceOptions,
+      method,
+      path,
+      headers,
+    );
+    const proxyProtocolAddresses = traceOptions === undefined
+      ? undefined
+      : proxyProtocolAddressesForHttpRequest(traceOptions.request, traceOptions.listener);
+    const receivedProxyProtocolTlvs = traceOptions === undefined
+      ? undefined
+      : proxyProtocolTlvsForHttpRequest(traceOptions.request);
+    const endpoint = runtime.config.endpoints[endpointIndex];
+    const requestSocketValue = traceOptions === undefined ? undefined : requestSocket(traceOptions.request);
+    const proxyProtocolFormatterContext = upstreamProxyProtocolFormatterContext(
+      runtime.config,
+      endpoint,
+      {
+        ...(traceOptions === undefined ? {} : {
+          request: traceOptions.request,
+          routeName: traceOptions.routeName,
+          dynamicMetadata: traceOptions.filterContext?.dynamicMetadata,
+          filterState: traceOptions.filterContext?.stringFilterState,
+          routeMetadata: traceOptions.filterContext?.routeMetadata,
+          virtualHostMetadata: traceOptions.filterContext?.virtualHostMetadata,
+          listenerMetadata: traceOptions.filterContext?.listenerMetadata,
+          listenerFilterChainMetadata: traceOptions.filterContext?.listenerFilterChainMetadata,
+          clusterMetadata: traceOptions.filterContext?.clusterMetadata,
+          upstreamHostMetadata: traceOptions.filterContext?.upstreamHostMetadata,
+          downstreamRemote: formatterDownstreamRemoteAddress(traceOptions.request, traceOptions.listener),
+        }),
+        requestHeaders: traceOptions?.requestHeaders ?? headers,
+        ...(requestSocketValue?.localAddress === undefined && requestSocketValue?.localPort === undefined
+          ? {}
+          : { downstreamLocal: {
+            ...(requestSocketValue.localAddress === undefined ? {} : { address: requestSocketValue.localAddress }),
+            ...(requestSocketValue.localPort === undefined ? {} : { port: requestSocketValue.localPort }),
+          } }),
+      },
+    );
+    const upstreamTraceContext = upstreamTrace.context;
+    let upstreamResponseSeen = false;
+    const finishUpstreamTrace = upstreamTrace.finish;
+    let upstreamTraceResponse: UpstreamResponse | undefined;
+    const downstreamClosed = (): boolean => traceOptions?.tunnel === true && traceOptions.isDownstreamClosed?.() === true;
     let resultReported = false;
     let hostOutcomeReported = false;
     let hostRequestStarted = false;
@@ -14729,6 +20087,14 @@ export class EnvoyProxy {
       this.recordHostRequestOutcome(runtime, endpointIndex, isError);
     };
     const handleResponse = (response: UpstreamResponse): void => {
+      upstreamResponseSeen = true;
+      upstreamTraceResponse = response;
+      if (upstreamTraceContext !== undefined) {
+        response.once('end', () => finishUpstreamTrace(response));
+        response.once('aborted', () => finishUpstreamTrace(response, !downstreamClosed()));
+        response.once('error', () => finishUpstreamTrace(response, !downstreamClosed()));
+        response.once('close', () => finishUpstreamTrace(response, !response.complete && !downstreamClosed()));
+      }
       recordRequestStarted();
       this.recordOrcaLoadReport(runtime, endpointIndex, response.headers);
       response.once('end', () => this.recordOrcaLoadReport(runtime, endpointIndex, response.trailers));
@@ -14740,6 +20106,15 @@ export class EnvoyProxy {
       onResponse(response);
     };
     const trackRequest = (request: UpstreamRequest): UpstreamRequest => {
+      if (upstreamTraceContext !== undefined) {
+        request.once('error', () => {
+          if (upstreamTraceResponse !== undefined && downstreamClosed()) finishUpstreamTrace(upstreamTraceResponse);
+          else finishUpstreamTrace(undefined, true);
+        });
+        request.once('close', () => {
+          if (!upstreamResponseSeen) finishUpstreamTrace(undefined, true);
+        });
+      }
       if (reportOutlier) {
         request.once('error', (error) => {
           if (isUpstreamConnectionBreakerOverflowError(error)) return;
@@ -14754,73 +20129,99 @@ export class EnvoyProxy {
       }
       return request;
     };
-    if (runtime.config.upstreamProtocol === 'HTTP1') {
-      const request = this.createHttp1UpstreamRequest(runtime, endpointIndex, method, path, headers, priority);
-      if (reportOutlier) {
-        this.trackHttp1LocalOriginConnectSuccess(
-          request,
+    try {
+      if (runtime.config.upstreamProtocol === 'HTTP1') {
+        const request = this.createHttp1UpstreamRequest(
           runtime,
           endpointIndex,
-          runtime.config.upstreamTls !== undefined,
-          recordRequestStarted,
+          method,
+          path,
+          headers,
+          priority,
+          false,
+          proxyProtocolAddresses,
+          receivedProxyProtocolTlvs,
+          proxyProtocolFormatterContext,
         );
+        if (reportOutlier) {
+          this.trackHttp1LocalOriginConnectSuccess(
+            request,
+            runtime,
+            endpointIndex,
+            runtime.config.upstreamTls !== undefined,
+            recordRequestStarted,
+          );
+        }
+        request.once('response', handleResponse);
+        return trackRequest(request);
       }
-      request.once('response', handleResponse);
-      return trackRequest(request);
-    }
 
-    this.drainPendingHttp2Requests(runtime, priority);
-    const pendingRequests = runtime.http2PendingRequests[priority];
-    const managedSession = pendingRequests.length === 0
-      ? this.upstreamHttp2Session(runtime, endpointIndex, priority)
-      : undefined;
-    if (managedSession === null) return createUpstreamConnectionBreakerOverflowRequest();
-    if (managedSession !== undefined) {
-      return trackRequest(this.createUpstreamHttp2RequestStream(
-        runtime,
+      this.drainPendingHttp2Requests(runtime, priority);
+      const pendingRequests = runtime.http2PendingRequests[priority];
+      const managedSession = pendingRequests.length === 0
+        ? this.upstreamHttp2Session(
+          runtime,
+          endpointIndex,
+          priority,
+          proxyProtocolAddresses,
+          receivedProxyProtocolTlvs,
+          proxyProtocolFormatterContext,
+        )
+        : undefined;
+      if (managedSession === null) return trackRequest(createUpstreamConnectionBreakerOverflowRequest());
+      if (managedSession !== undefined) {
+        return trackRequest(this.createUpstreamHttp2RequestStream(
+          runtime,
+          endpointIndex,
+          managedSession,
+          method,
+          path,
+          headers,
+          handleResponse,
+          protocol,
+          getRequestTrailers,
+          undefined,
+          reportOutlier,
+          recordRequestStarted,
+          matchUpstreamScheme,
+        ));
+      }
+
+      if (totalPendingUpstreamRequestCount(runtime, priority) >= runtime.config.circuitBreakerMaxPendingRequests[priority]) {
+        return trackRequest(createUpstreamConnectionBreakerOverflowRequest());
+      }
+
+      let request: QueuedHttp2UpstreamRequest;
+      request = new QueuedHttp2UpstreamRequest(() => {
+        const queue = runtime.http2PendingRequests[priority];
+        const index = queue.findIndex((entry) => entry.request === request);
+        if (index === -1) return;
+        queue.splice(index, 1);
+        this.drainPendingHttp2Requests(runtime, priority);
+      });
+      const pendingRequest: PendingHttp2UpstreamRequest = {
+        request,
         endpointIndex,
-        managedSession,
+        ...(proxyProtocolAddresses === undefined ? {} : { proxyProtocolAddresses }),
+        ...(receivedProxyProtocolTlvs === undefined ? {} : { proxyProtocolTlvs: receivedProxyProtocolTlvs }),
+        proxyProtocolFormatterContext,
         method,
         path,
         headers,
-        handleResponse,
-        protocol,
-        getRequestTrailers,
-        undefined,
+        onResponse: handleResponse,
         reportOutlier,
-        recordRequestStarted,
+        onRequestStarted: recordRequestStarted,
         matchUpstreamScheme,
-      ));
-    }
-
-    if (totalPendingUpstreamRequestCount(runtime, priority) >= runtime.config.circuitBreakerMaxPendingRequests[priority]) {
-      return createUpstreamConnectionBreakerOverflowRequest();
-    }
-
-    let request: QueuedHttp2UpstreamRequest;
-    request = new QueuedHttp2UpstreamRequest(() => {
-      const queue = runtime.http2PendingRequests[priority];
-      const index = queue.findIndex((entry) => entry.request === request);
-      if (index === -1) return;
-      queue.splice(index, 1);
+        ...(protocol === undefined ? {} : { protocol }),
+        ...(getRequestTrailers === undefined ? {} : { getRequestTrailers }),
+      };
+      pendingRequests.push(pendingRequest);
       this.drainPendingHttp2Requests(runtime, priority);
-    });
-    const pendingRequest: PendingHttp2UpstreamRequest = {
-      request,
-      endpointIndex,
-      method,
-      path,
-      headers,
-      onResponse: handleResponse,
-      reportOutlier,
-      onRequestStarted: recordRequestStarted,
-      matchUpstreamScheme,
-      ...(protocol === undefined ? {} : { protocol }),
-      ...(getRequestTrailers === undefined ? {} : { getRequestTrailers }),
-    };
-    pendingRequests.push(pendingRequest);
-    this.drainPendingHttp2Requests(runtime, priority);
-    return trackRequest(request);
+      return trackRequest(request);
+    } catch (error) {
+      finishUpstreamTrace(undefined, true);
+      throw error;
+    }
   }
 
   private drainPendingHttp2Requests(runtime: ClusterRuntime, priority: 'DEFAULT' | 'HIGH'): void {
@@ -14834,7 +20235,14 @@ export class EnvoyProxy {
           dispatched = true;
           break;
         }
-        const managedSession = this.upstreamHttp2Session(runtime, pendingRequest.endpointIndex, priority);
+        const managedSession = this.upstreamHttp2Session(
+          runtime,
+          pendingRequest.endpointIndex,
+          priority,
+          pendingRequest.proxyProtocolAddresses,
+          pendingRequest.proxyProtocolTlvs,
+          pendingRequest.proxyProtocolFormatterContext,
+        );
         if (managedSession === null) {
           pendingRequests.splice(index, 1);
           pendingRequest.request.destroy(new UpstreamConnectionBreakerOverflowError());
@@ -14964,6 +20372,11 @@ export class EnvoyProxy {
       throw new ConfigurationError(`UDP listener ${listener.name} requires a socket address`);
     }
     const addressFamily = isIP(listener.address.host) === 6 ? 'udp6' : 'udp4';
+    if (listener.udpProxy.useOriginalSrcIp && !supportsTransparentUdpSource(addressFamily)) {
+      throw new ConfigurationError(
+        `listener ${listener.name} UDP proxy use_original_src_ip requires Linux transparent UDP socket support and CAP_NET_ADMIN`,
+      );
+    }
     const server = createUdpSocket(addressFamily);
     const sessions = new Map<string, UdpProxySession>();
     server.on('message', (message, remote) => {
@@ -14971,7 +20384,7 @@ export class EnvoyProxy {
         this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.downstream_sess_rx_errors`);
         return;
       }
-      this.handleUdpDatagram(listener, server, sessions, message, remote);
+      this.handleUdpDatagram(listener, server, sessions, message, normalizedUdpRemoteInfo(remote));
     });
     server.on('error', () => {
       this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.downstream_sess_rx_errors`);
@@ -14979,6 +20392,7 @@ export class EnvoyProxy {
     return {
       name: listener.name,
       udpStatPrefix: listener.udpProxy.statPrefix,
+      onUdpSessionClose: (session) => this.writeUdpAccessLogs(listener, session),
       server,
       sockets: new Set(),
       udpSessions: sessions,
@@ -15013,18 +20427,34 @@ export class EnvoyProxy {
       session = undefined;
     }
     if (session === undefined) {
+      const downstreamAddress = downstream.address();
       session = {
         key,
         remoteAddress: remote.address,
         remotePort: remote.port,
         family: remote.family,
+        startTime: new Date(),
+        startedAt: now,
+        downstreamBytesReceived: 0,
+        downstreamBytesSent: 0,
+        ...(typeof downstreamAddress === 'string'
+          ? {}
+          : {
+            downstreamLocalAddress: downstreamAddress.address,
+            downstreamLocalPort: downstreamAddress.port,
+          }),
         upstreamSockets: new Map(),
+        sessionFilterChain: new UdpSessionFilterChain(config.sessionFilters),
         lastActivityAt: now,
       };
       sessions.set(key, session);
       this.incrementCounter(`${statsPrefix}.downstream_sess_total`);
+      this.scheduleUdpAccessLogFlush(listener, sessions, session);
     }
+    session.downstreamBytesReceived += message.length;
     this.touchUdpProxySession(listener, sessions, session);
+    const outgoingDatagrams = session.sessionFilterChain.onDownstreamDatagram(message);
+    if (outgoingDatagrams.length === 0) return;
 
     let clusterName = session.clusterName;
     if (clusterName === undefined) {
@@ -15069,13 +20499,13 @@ export class EnvoyProxy {
 
     let selected = config.usePerPacketLoadBalancing ? undefined : session.selectedEndpoint;
     if (selected === undefined) {
-      selected = this.selectUdpUpstream(clusterName, listener, remote);
+      selected = this.selectUdpUpstream(clusterName, listener, remote, config.tunnelingConfig !== undefined);
       if (selected === undefined) {
         this.incrementCounter(`cluster.${clusterName}.upstream_cx_none_healthy`);
         return;
       }
       const endpoint = selected.runtime.config.endpoints[selected.endpointIndex];
-      if (endpoint === undefined || endpoint.kind !== 'socket_address') {
+      if (endpoint === undefined || (config.tunnelingConfig === undefined && endpoint.kind !== 'socket_address')) {
         this.incrementCounter(`${statsPrefix}.downstream_sess_no_route`);
         return;
       }
@@ -15083,7 +20513,17 @@ export class EnvoyProxy {
       if (!config.usePerPacketLoadBalancing) session.selectedEndpoint = selected;
     }
     const endpoint = selected.endpoint;
+    if (config.tunnelingConfig !== undefined) {
+      session.upstreamHost = endpoint.kind === 'socket_address'
+        ? formatterSocketAddress(endpoint.host, endpoint.port)
+        : endpoint.path;
+      for (const datagram of outgoingDatagrams) {
+        this.sendUdpTunnelDatagram(listener, downstream, sessions, session, selected.runtime, selected.endpointIndex, datagram);
+      }
+      return;
+    }
     if (endpoint.kind !== 'socket_address') return;
+    session.upstreamHost = formatterSocketAddress(endpoint.host, endpoint.port);
     const upstreamKey = [selected.runtime.config.name, selected.endpointIndex, endpoint.host, endpoint.port].join('\u0000');
     let upstream = session.upstreamSockets.get(upstreamKey);
     if (upstream === undefined) {
@@ -15100,13 +20540,16 @@ export class EnvoyProxy {
       if (upstream === undefined) return;
       session.upstreamSockets.set(upstreamKey, upstream);
     }
-    this.sendUdpUpstreamDatagram(listener, sessions, session, upstream, message);
+    for (const datagram of outgoingDatagrams) {
+      this.sendUdpUpstreamDatagram(listener, sessions, session, upstream, datagram);
+    }
   }
 
   private selectUdpUpstream(
     clusterName: string,
     listener: UdpListener,
     remote: RemoteInfo,
+    useHttp2Tunnel = listener.udpProxy.tunnelingConfig !== undefined,
   ): { runtime: ClusterRuntime; endpointIndex: number; endpoint: NetworkAddress } | undefined {
     const rootRuntime = this.clusters.get(clusterName);
     if (rootRuntime === undefined) return undefined;
@@ -15123,9 +20566,330 @@ export class EnvoyProxy {
       hashPolicy,
       filterState,
     });
-    if (selected === undefined || selected.runtime.config.upstreamTls !== undefined) return undefined;
+    if (selected === undefined
+      || (useHttp2Tunnel
+        ? selected.runtime.config.upstreamProtocol !== 'HTTP2'
+        : selected.runtime.config.upstreamTls !== undefined)) return undefined;
     const endpoint = selected.runtime.config.endpoints[selected.endpointIndex];
+    if (endpoint !== undefined && !useHttp2Tunnel && endpoint.kind !== 'socket_address') return undefined;
     return endpoint === undefined ? undefined : { ...selected, endpoint };
+  }
+
+  private sendUdpTunnelDatagram(
+    listener: UdpListener,
+    downstream: DgramSocket,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+    runtime: ClusterRuntime,
+    endpointIndex: number,
+    datagram: Buffer,
+  ): void {
+    let tunnel = session.tunnel;
+    if (tunnel === undefined) {
+      tunnel = {
+        runtime,
+        endpointIndex,
+        ready: false,
+        released: false,
+        attempts: 0,
+        attemptId: 0,
+        canSend: true,
+        bufferedDatagrams: [],
+        bufferedBytes: 0,
+      };
+      session.tunnel = tunnel;
+      this.openUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel);
+    }
+    if (tunnel.released || sessions.get(session.key) !== session) return;
+    if (!tunnel.ready || !tunnel.canSend || tunnel.stream === undefined) {
+      this.bufferUdpTunnelDatagram(listener, sessions, session, tunnel, datagram);
+      return;
+    }
+    this.writeUdpTunnelDatagram(listener, downstream, sessions, session, tunnel, datagram);
+  }
+
+  private bufferUdpTunnelDatagram(
+    listener: UdpListener,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+    tunnel: UdpHttp2Tunnel,
+    datagram: Buffer,
+  ): void {
+    const config = listener.udpProxy.tunnelingConfig;
+    if (config === undefined || !config.bufferEnabled) return;
+    if (tunnel.bufferedDatagrams.length >= config.maxBufferedDatagrams
+      || tunnel.bufferedBytes + datagram.length > config.maxBufferedBytes) {
+      this.incrementCounter(`cluster.${tunnel.runtime.config.name}.udp.sess_tunnel_buffer_overflow`);
+      return;
+    }
+    tunnel.bufferedDatagrams.push(Buffer.from(datagram));
+    tunnel.bufferedBytes += datagram.length;
+    this.touchUdpProxySession(listener, sessions, session);
+  }
+
+  private writeUdpTunnelDatagram(
+    listener: UdpListener,
+    downstream: DgramSocket,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+    tunnel: UdpHttp2Tunnel,
+    datagram: Buffer,
+  ): void {
+    const stream = tunnel.stream;
+    if (stream === undefined || tunnel.released || !tunnel.ready) return;
+    try {
+      const accepted = stream.write(datagram);
+      if (!accepted) tunnel.canSend = false;
+    } catch {
+      this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, tunnel.attemptId, stream);
+      return;
+    }
+    this.touchUdpProxySession(listener, sessions, session);
+    this.incrementCounter(`cluster.${tunnel.runtime.config.name}.udp.sess_tx_datagrams`);
+    this.incrementCounter(`cluster.${tunnel.runtime.config.name}.upstream_cx_tx_bytes_total`, datagram.length);
+  }
+
+  private flushUdpTunnelBuffer(
+    listener: UdpListener,
+    downstream: DgramSocket,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+    tunnel: UdpHttp2Tunnel,
+  ): void {
+    while (tunnel.canSend && tunnel.ready && tunnel.bufferedDatagrams.length > 0) {
+      const datagram = tunnel.bufferedDatagrams.shift()!;
+      tunnel.bufferedBytes = Math.max(0, tunnel.bufferedBytes - datagram.length);
+      this.writeUdpTunnelDatagram(listener, downstream, sessions, session, tunnel, datagram);
+    }
+  }
+
+  private openUdpHttp2TunnelAttempt(
+    listener: UdpListener,
+    downstream: DgramSocket,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+    tunnel: UdpHttp2Tunnel,
+  ): void {
+    if (tunnel.released || sessions.get(session.key) !== session) return;
+    const attemptId = ++tunnel.attemptId;
+    tunnel.attempts += 1;
+    const managedSession = this.upstreamHttp2Session(
+      tunnel.runtime,
+      tunnel.endpointIndex,
+      'DEFAULT',
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+    if (managedSession === null) {
+      this.incrementCounter(`cluster.${tunnel.runtime.config.name}.upstream_cx_overflow`);
+      this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId);
+      return;
+    }
+    if (managedSession === undefined) {
+      this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId);
+      return;
+    }
+    tunnel.managedSession = managedSession;
+    managedSession.activeStreams += 1;
+    managedSession.requestsStarted += 1;
+    tunnel.ready = false;
+    tunnel.canSend = true;
+
+    const config = listener.udpProxy.tunnelingConfig;
+    if (config === undefined) {
+      this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId);
+      return;
+    }
+    const formatterContext: HeaderMutationFormatterContext = {
+      downstreamRemote: { address: session.remoteAddress, port: session.remotePort },
+      ...(session.downstreamLocalAddress === undefined && session.downstreamLocalPort === undefined
+        ? {}
+        : { downstreamLocal: { address: session.downstreamLocalAddress, port: session.downstreamLocalPort } }),
+      missingValueFallback: '-',
+      unknownFormatterValuesAreEmpty: true,
+    };
+    const proxyHost = formatHeaderMutationTemplate(config.proxyHost, formatterContext);
+    const authority = config.proxyPort === undefined ? proxyHost : `${proxyHost}:${config.proxyPort}`;
+    const targetHost = encodeURIComponent(formatHeaderMutationTemplate(config.targetHost, formatterContext))
+      .replace(/%3A/gi, ':');
+    const headers: IncomingHttpHeaders = {
+      ':method': config.usePost ? 'POST' : 'CONNECT',
+      ':path': config.usePost
+        ? config.postPath
+        : `/.well-known/masque/udp/${targetHost}/${config.defaultTargetPort}/`,
+      ':scheme': tunnel.runtime.config.upstreamTls === undefined ? 'http' : 'https',
+      ':authority': authority,
+      ...(config.usePost ? {} : { ':protocol': 'connect-udp', 'capsule-protocol': '?1' }),
+    };
+    for (const addition of config.headersToAdd) {
+      const value = addition.formatValue
+        ? formatHeaderMutationTemplate(addition.value, formatterContext)
+        : addition.value;
+      applyOrderedHeaderAddition(headers, { ...addition, value });
+    }
+
+    let stream: ClientHttp2Stream;
+    try {
+      stream = managedSession.session.request(
+        headers as Record<string, string | string[] | number | undefined>,
+      );
+    } catch {
+      this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId);
+      return;
+    }
+    tunnel.stream = stream;
+    if (tunnel.runtime.config.maxRequestsPerConnection !== undefined
+      && tunnel.runtime.config.maxRequestsPerConnection > 0
+      && managedSession.requestsStarted >= tunnel.runtime.config.maxRequestsPerConnection) {
+      managedSession.draining = true;
+      const closeAfterStreamIsReady = (): void => {
+        if (!managedSession.session.closed && !managedSession.session.destroyed) managedSession.session.close();
+      };
+      if (stream.id === undefined) stream.once('ready', closeAfterStreamIsReady);
+      else setImmediate(closeAfterStreamIsReady);
+    }
+    stream.once('response', (responseHeaders, flags) => {
+      if (tunnel.released || tunnel.attemptId !== attemptId || tunnel.stream !== stream) return;
+      const normalizedHeaders = normalizeHttp2Headers(responseHeaders);
+      if (config.propagateResponseHeaders) {
+        session.sessionFilterChain.setFilterState(
+          UDP_PROXY_PROPAGATE_RESPONSE_HEADERS_FILTER_STATE_KEY,
+          immutableHttp2Headers(normalizedHeaders),
+        );
+      }
+      const status = Number(responseHeaders[':status']);
+      const validResponse = config.usePost
+        ? status >= 200 && status < 300
+        : status === 200 && firstHeaderValue(normalizedHeaders, 'capsule-protocol')?.trim() === '?1';
+      const endStream = (flags & http2Constants.NGHTTP2_FLAG_END_STREAM) !== 0;
+      if (!validResponse || endStream) {
+        this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId, stream);
+        return;
+      }
+      tunnel.ready = true;
+      this.incrementCounter(`cluster.${tunnel.runtime.config.name}.udp.sess_tunnel_success`);
+      if (listener.udpProxy.flushAccessLogOnTunnelConnected && !session.tunnelConnectedLogged) {
+        session.tunnelConnectedLogged = true;
+        this.writeUdpAccessLogs(listener, session);
+      }
+      this.flushUdpTunnelBuffer(listener, downstream, sessions, session, tunnel);
+    });
+    stream.on('trailers', (trailers) => {
+      if (config.propagateResponseTrailers && tunnel.attemptId === attemptId && tunnel.stream === stream) {
+        session.sessionFilterChain.setFilterState(
+          UDP_PROXY_PROPAGATE_RESPONSE_TRAILERS_FILTER_STATE_KEY,
+          immutableHttp2Headers(normalizeHttp2Headers(trailers)),
+        );
+      }
+    });
+    stream.on('data', (chunk: Buffer | Uint8Array) => {
+      if (tunnel.released || tunnel.attemptId !== attemptId || tunnel.stream !== stream || !tunnel.ready) return;
+      const data = Buffer.from(chunk);
+      this.incrementCounter(`cluster.${tunnel.runtime.config.name}.udp.sess_rx_datagrams`);
+      this.incrementCounter(`cluster.${tunnel.runtime.config.name}.upstream_cx_rx_bytes_total`, data.length);
+      this.touchUdpProxySession(listener, sessions, session);
+      for (const datagram of session.sessionFilterChain.onUpstreamData(data)) {
+        if (datagram.length > listener.downstreamMaxRxDatagramSize) {
+          this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.downstream_sess_tx_errors`);
+          continue;
+        }
+        downstream.send(
+          datagram,
+          session.remotePort,
+          udpAddressForSocket(session.remoteAddress, downstream),
+          (error) => {
+            if (error !== null) {
+              this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.downstream_sess_tx_errors`);
+              return;
+            }
+            session.downstreamBytesSent += datagram.length;
+            this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.downstream_sess_tx_datagrams`);
+            this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.downstream_sess_tx_bytes`, datagram.length);
+          },
+        );
+      }
+    });
+    stream.on('drain', () => {
+      if (tunnel.released || tunnel.attemptId !== attemptId || tunnel.stream !== stream) return;
+      tunnel.canSend = true;
+      this.flushUdpTunnelBuffer(listener, downstream, sessions, session, tunnel);
+    });
+    stream.on('error', () => {
+      this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId, stream);
+    });
+    stream.once('close', () => {
+      if (tunnel.released || tunnel.attemptId !== attemptId || tunnel.stream !== stream) return;
+      if (!tunnel.ready) {
+        this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId, stream);
+        return;
+      }
+      this.expireUdpProxySession(listener, sessions, session, false);
+    });
+  }
+
+  private failUdpHttp2TunnelAttempt(
+    listener: UdpListener,
+    downstream: DgramSocket,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+    tunnel: UdpHttp2Tunnel,
+    attemptId: number,
+    stream?: ClientHttp2Stream,
+  ): void {
+    if (tunnel.released || tunnel.attemptId !== attemptId || (stream !== undefined && tunnel.stream !== stream)) return;
+    const attemptStream = tunnel.stream;
+    const managedSession = tunnel.managedSession;
+    tunnel.stream = undefined;
+    tunnel.managedSession = undefined;
+    tunnel.ready = false;
+    tunnel.canSend = true;
+    if (managedSession !== undefined) {
+      managedSession.activeStreams = Math.max(0, managedSession.activeStreams - 1);
+      this.drainPendingHttp2Requests(tunnel.runtime, managedSession.priority);
+    }
+    if (attemptStream !== undefined && !attemptStream.closed && !attemptStream.destroyed) {
+      attemptStream.close(http2Constants.NGHTTP2_CANCEL);
+    }
+    if (sessions.get(session.key) !== session) return;
+    this.incrementCounter(`cluster.${tunnel.runtime.config.name}.udp.sess_tunnel_failure`);
+    const config = listener.udpProxy.tunnelingConfig;
+    if (config === undefined || tunnel.attempts >= config.maxConnectAttempts) {
+      this.incrementCounter(`cluster.${tunnel.runtime.config.name}.upstream_cx_connect_attempts_exceeded`);
+      this.expireUdpProxySession(listener, sessions, session, false);
+      return;
+    }
+    if (tunnel.retryTimer !== undefined) clearTimeout(tunnel.retryTimer);
+    const baseIntervalMs = config.retryBaseIntervalMs ?? 0;
+    const maxIntervalMs = config.retryMaxIntervalMs ?? baseIntervalMs;
+    const delayMs = baseIntervalMs === 0
+      ? 0
+      : udpTunnelRetryDelayMs(baseIntervalMs, maxIntervalMs, tunnel.attempts);
+    tunnel.retryTimer = setTimeout(() => {
+      tunnel.retryTimer = undefined;
+      this.openUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel);
+    }, delayMs);
+    if (delayMs > 0) tunnel.retryTimer.unref();
+  }
+
+  private disposeUdpHttp2Tunnel(tunnel: UdpHttp2Tunnel): void {
+    if (tunnel.released) return;
+    tunnel.released = true;
+    if (tunnel.retryTimer !== undefined) clearTimeout(tunnel.retryTimer);
+    const stream = tunnel.stream;
+    const managedSession = tunnel.managedSession;
+    tunnel.stream = undefined;
+    tunnel.managedSession = undefined;
+    tunnel.bufferedDatagrams = [];
+    tunnel.bufferedBytes = 0;
+    if (managedSession !== undefined) {
+      managedSession.activeStreams = Math.max(0, managedSession.activeStreams - 1);
+      this.drainPendingHttp2Requests(tunnel.runtime, managedSession.priority);
+    }
+    if (stream !== undefined && !stream.closed && !stream.destroyed) {
+      stream.close(http2Constants.NGHTTP2_CANCEL);
+    }
   }
 
   private createUdpUpstreamSocket(
@@ -15152,12 +20916,33 @@ export class EnvoyProxy {
       this.incrementCounter(`cluster.${runtime.config.name}.upstream_cx_overflow`);
       return undefined;
     }
-    const socket = createUdpSocket(isIP(endpoint.host) === 6 ? 'udp6' : 'udp4');
+    const sourceAddress = config.useOriginalSrcIp ? session.remoteAddress : undefined;
+    const socketFamily = sourceAddress === undefined
+      ? isIP(endpoint.host) === 6 ? 'udp6' : 'udp4'
+      : isIP(sourceAddress) === 6 ? 'udp6' : 'udp4';
+    let socket: DgramSocket;
+    let fileDescriptor: number | undefined;
+    let transparentSocketIsListening = false;
+    try {
+      if (config.useOriginalSrcIp) {
+        const transparentSocket = createTransparentUdpSocket(socketFamily);
+        socket = transparentSocket.socket;
+        fileDescriptor = transparentSocket.fileDescriptor;
+        transparentSocketIsListening = transparentSocket.isListening;
+      } else {
+        socket = createUdpSocket(socketFamily);
+      }
+    } catch {
+      this.incrementCounter(`cluster.${runtime.config.name}.udp.sess_tx_errors`);
+      return undefined;
+    }
     const upstream: UdpUpstreamSocket = {
       socket,
       runtimeName: runtime.config.name,
       ready: false,
       queuedDatagrams: [],
+      ...(fileDescriptor === undefined ? {} : { fileDescriptor }),
+      ...(sourceAddress === undefined ? {} : { sourceAddress }),
       released: false,
       release: () => undefined,
     };
@@ -15178,16 +20963,24 @@ export class EnvoyProxy {
       this.incrementCounter(`cluster.${runtime.config.name}.udp.sess_rx_datagrams`);
       this.incrementCounter(`cluster.${runtime.config.name}.upstream_cx_rx_bytes_total`, message.length);
       this.touchUdpProxySession(listener, sessions, session);
-      downstream.send(message, session.remotePort, session.remoteAddress, (error) => {
-        if (error !== null) {
+      for (const datagram of session.sessionFilterChain.onUpstreamData(message)) {
+        if (datagram.length > listener.downstreamMaxRxDatagramSize) {
           this.incrementCounter(`${statsPrefix}.downstream_sess_tx_errors`);
-          return;
+          continue;
         }
-        this.incrementCounter(`${statsPrefix}.downstream_sess_tx_datagrams`);
-        this.incrementCounter(`${statsPrefix}.downstream_sess_tx_bytes`, message.length);
-      });
+        downstream.send(datagram, session.remotePort, udpAddressForSocket(session.remoteAddress, downstream), (error) => {
+          if (error !== null) {
+            this.incrementCounter(`${statsPrefix}.downstream_sess_tx_errors`);
+            return;
+          }
+          session.downstreamBytesSent += datagram.length;
+          this.incrementCounter(`${statsPrefix}.downstream_sess_tx_datagrams`);
+          this.incrementCounter(`${statsPrefix}.downstream_sess_tx_bytes`, datagram.length);
+        });
+      }
     });
     socket.on('error', () => {
+      if (upstream.released) return;
       this.incrementCounter(`cluster.${runtime.config.name}.udp.sess_rx_errors`);
       if (session.upstreamSockets.get(upstreamKey) === upstream) session.upstreamSockets.delete(upstreamKey);
       try {
@@ -15195,22 +20988,45 @@ export class EnvoyProxy {
       } catch {}
       upstream.release();
     });
-    socket.once('connect', () => {
+    const markReady = (): void => {
       if (upstream.released) return;
       upstream.ready = true;
       for (const queued of upstream.queuedDatagrams.splice(0)) {
         this.sendUdpUpstreamDatagram(listener, sessions, session, upstream, queued);
       }
-    });
-    try {
-      socket.connect(endpoint.port, endpoint.host);
-    } catch {
-      this.incrementCounter(`cluster.${runtime.config.name}.udp.sess_tx_errors`);
+    };
+    if (config.useOriginalSrcIp) {
+      const resolveDestination = (): void => {
+        resolveUdpEndpointAddress(runtime, endpoint.host, (error, address) => {
+          if (upstream.released || sessions.get(session.key) !== session) return;
+          if (error !== null || address === undefined) {
+            this.incrementCounter(`cluster.${runtime.config.name}.udp.sess_tx_errors`);
+            if (session.upstreamSockets.get(upstreamKey) === upstream) session.upstreamSockets.delete(upstreamKey);
+            try {
+              socket.close();
+            } catch {}
+            upstream.release();
+            return;
+          }
+          upstream.destinationAddress = address;
+          upstream.destinationPort = endpoint.port;
+          markReady();
+        });
+      };
+      if (transparentSocketIsListening) resolveDestination();
+      else socket.once('listening', resolveDestination);
+    } else {
+      socket.once('connect', markReady);
       try {
-        socket.close();
-      } catch {}
-      upstream.release();
-      return undefined;
+        socket.connect(endpoint.port, endpoint.host);
+      } catch {
+        this.incrementCounter(`cluster.${runtime.config.name}.udp.sess_tx_errors`);
+        try {
+          socket.close();
+        } catch {}
+        upstream.release();
+        return undefined;
+      }
     }
     this.incrementCounter(`cluster.${runtime.config.name}.upstream_cx_total`);
     return upstream;
@@ -15234,6 +21050,58 @@ export class EnvoyProxy {
     this.destroyRetiredRuntimeIfIdle(runtime);
   }
 
+  private writeUdpAccessLogs(listener: UdpListener, session: UdpProxySession): void {
+    const formatterContext: HeaderMutationFormatterContext = {
+      startTime: session.startTime.toISOString(),
+      durationMs: Math.max(0, performance.now() - session.startedAt),
+      bytesReceived: session.downstreamBytesReceived,
+      bytesSent: session.downstreamBytesSent,
+      upstreamCluster: session.clusterName,
+      upstreamHost: session.upstreamHost,
+      downstreamRemote: { address: session.remoteAddress, port: session.remotePort },
+      ...(session.downstreamLocalAddress === undefined && session.downstreamLocalPort === undefined
+        ? {}
+        : { downstreamLocal: { address: session.downstreamLocalAddress, port: session.downstreamLocalPort } }),
+    };
+    for (const accessLog of listener.udpProxy.accessLogs ?? []) {
+      const line = accessLog.jsonFormat === undefined
+        ? formatHeaderMutationTemplate(accessLog.formatString ?? '', {
+          ...formatterContext,
+          missingValueFallback: accessLog.omitEmptyValues ? '' : '-',
+        })
+        : formatFileAccessLogJson(accessLog.jsonFormat, formatterContext, accessLog.omitEmptyValues);
+      const previous = this.pendingAccessLogWrites.get(accessLog.path) ?? Promise.resolve();
+      const pending = previous.then(() => appendFile(accessLog.path, line)).catch(() => {
+        this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.access_log.write_error`);
+      });
+      this.pendingAccessLogWrites.set(accessLog.path, pending);
+    }
+  }
+
+  private scheduleUdpAccessLogFlush(
+    listener: UdpListener,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+  ): void {
+    const intervalMs = listener.udpProxy.accessLogFlushIntervalMs;
+    if (intervalMs === undefined || intervalMs <= 0 || (listener.udpProxy.accessLogs?.length ?? 0) === 0) return;
+    const deadline = performance.now() + intervalMs;
+    const flush = (): void => {
+      if (sessions.get(session.key) !== session) return;
+      const remainingMs = deadline - performance.now();
+      if (remainingMs > 0) {
+        session.accessLogTimer = setTimeout(flush, Math.min(remainingMs, 2_147_483_647));
+        session.accessLogTimer.unref();
+        return;
+      }
+      session.accessLogTimer = undefined;
+      this.writeUdpAccessLogs(listener, session);
+      this.scheduleUdpAccessLogFlush(listener, sessions, session);
+    };
+    session.accessLogTimer = setTimeout(flush, Math.min(intervalMs, 2_147_483_647));
+    session.accessLogTimer.unref();
+  }
+
   private sendUdpUpstreamDatagram(
     listener: UdpListener,
     sessions: Map<string, UdpProxySession>,
@@ -15249,6 +21117,28 @@ export class EnvoyProxy {
         return;
       }
       upstream.queuedDatagrams.push(Buffer.from(message));
+      return;
+    }
+    if (upstream.fileDescriptor !== undefined
+      && upstream.destinationAddress !== undefined
+      && upstream.destinationPort !== undefined
+      && upstream.sourceAddress !== undefined) {
+      try {
+        sendUdpDatagramWithSource(
+          upstream.fileDescriptor,
+          message,
+          upstream.destinationAddress,
+          upstream.destinationPort,
+          upstream.sourceAddress,
+        );
+      } catch {
+        this.incrementCounter(`cluster.${upstream.runtimeName}.udp.sess_tx_errors`);
+        return;
+      }
+      if (sessions.get(session.key) !== session) return;
+      this.touchUdpProxySession(listener, sessions, session);
+      this.incrementCounter(`cluster.${upstream.runtimeName}.udp.sess_tx_datagrams`);
+      this.incrementCounter(`cluster.${upstream.runtimeName}.upstream_cx_tx_bytes_total`, message.length);
       return;
     }
     upstream.socket.send(message, (error) => {
@@ -15289,10 +21179,14 @@ export class EnvoyProxy {
     listener: UdpListener,
     sessions: Map<string, UdpProxySession>,
     session: UdpProxySession,
+    idleTimeout = true,
   ): void {
     if (sessions.get(session.key) !== session) return;
     sessions.delete(session.key);
     if (session.idleTimer !== undefined) clearTimeout(session.idleTimer);
+    if (session.accessLogTimer !== undefined) clearTimeout(session.accessLogTimer);
+    this.writeUdpAccessLogs(listener, session);
+    if (session.tunnel !== undefined) this.disposeUdpHttp2Tunnel(session.tunnel);
     for (const upstream of session.upstreamSockets.values()) {
       try {
         upstream.socket.close();
@@ -15300,7 +21194,7 @@ export class EnvoyProxy {
       upstream.release();
     }
     session.upstreamSockets.clear();
-    this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.idle_timeout`);
+    if (idleTimeout) this.incrementCounter(`udp.${listener.udpProxy.statPrefix}.idle_timeout`);
   }
 
   private async createListener(listener: ProxyListener): Promise<RunningListener> {
@@ -15877,6 +21771,24 @@ export class EnvoyProxy {
       server.on('unknownProtocol', (value: unknown) => (value as Socket).destroy());
     };
 
+    const proxyProtocolStatesByConnectionKey = new Map<string, InboundProxyProtocolState>();
+    const rememberProxyProtocolState = (socket: Socket, state: InboundProxyProtocolState): void => {
+      const key = proxyProtocolPhysicalConnectionKey(socket);
+      proxyProtocolStatesByConnectionKey.set(key, state);
+      applyInboundProxyProtocolState(socket, state);
+      socket.once('close', () => {
+        if (proxyProtocolStatesByConnectionKey.get(key) === state) proxyProtocolStatesByConnectionKey.delete(key);
+      });
+    };
+    const transferProxyProtocolState = (socket: Socket): void => {
+      const key = proxyProtocolPhysicalConnectionKey(socket);
+      const state = proxyProtocolStatesByConnectionKey.get(key);
+      if (state === undefined) return;
+      applyInboundProxyProtocolState(socket, state);
+      socket.once('close', () => {
+        if (proxyProtocolStatesByConnectionKey.get(key) === state) proxyProtocolStatesByConnectionKey.delete(key);
+      });
+    };
     const tlsServers = new Map<ProxyFilterChain, TlsServer[]>();
     const tlsCertificateMetadata = new Map<ProxyFilterChain, DownstreamTlsCertificateMetadata[]>();
     const http2Servers = new Map<ProxyFilterChain, EventEmitter[]>();
@@ -15913,6 +21825,7 @@ export class EnvoyProxy {
               settings,
             } as Parameters<typeof createHttp2SecureServer>[0] & { maxHeaderSize: number };
             const secureServer = createHttp2SecureServer(secureServerOptions);
+            secureServer.on('secureConnection', (socket: TLSSocket) => transferProxyProtocolState(socket));
             Object.assign(secureServer, { maxHeaderSize: http1MaxHeaderSize, maxHeadersCount: 0 });
             configureClientCertificateGuard(secureServer, chain);
             configureDownstreamSessionCache(secureServer, chain.tls!);
@@ -15929,6 +21842,7 @@ export class EnvoyProxy {
       if (chain.tls === undefined) continue;
       const downstream = await downstreamTlsOptions(chain.tls, this.tlsSecrets);
       const secureServers = downstream.certificateOptions.map((options) => createTlsServer(options, (secureSocket) => {
+        transferProxyProtocolState(secureSocket);
         const policy = downstreamClientCertificatePolicy(chain.tls!, this.tlsSecrets);
         if (policy.requestCertificate) {
           if (!downstreamPeerCertificateIsAllowed(policy, secureSocket)) {
@@ -15959,6 +21873,26 @@ export class EnvoyProxy {
       || allChains.some((chain) => (chain.tls?.certificates.length ?? 0) > 1);
     const server = createTcpServer({ pauseOnConnect: true }, (downstream) => {
       void (async () => {
+        if (listener.proxyProtocol !== undefined) {
+          const listenerFilterSettings: ListenerFilterSettings = listener.listenerFilters ?? {
+            timeoutMs: 15_000,
+            continueOnTimeout: false,
+          };
+          const parsed = await readProxyProtocolHeader(downstream, {
+            allowRequestsWithoutProxyProtocol: listener.proxyProtocol.allowRequestsWithoutProxyProtocol,
+            disallowedVersions: new Set(listener.proxyProtocol.disallowedVersions),
+            timeoutMs: listenerFilterSettings.timeoutMs,
+            continueOnTimeout: listenerFilterSettings.continueOnTimeout,
+          });
+          if (parsed !== undefined) {
+            rememberProxyProtocolState(downstream, {
+              ...(parsed.addresses === undefined ? {} : { addresses: parsed.addresses }),
+              tlvs: listenerProxyProtocolTlvs(parsed.tlvs, listener.proxyProtocol.passThroughTlvs),
+              ...(downstream.remoteAddress === undefined ? {} : { directSourceAddress: downstream.remoteAddress }),
+              ...(downstream.remotePort === undefined ? {} : { directSourcePort: downstream.remotePort }),
+            });
+          }
+        }
         let inspection: ClientHelloInfo | undefined;
         if (requiresCertificateInspection) {
           const configuredListenerFilterSettings: ListenerFilterSettings = listener.listenerFilters ?? {
@@ -16145,6 +22079,48 @@ export class EnvoyProxy {
     const streamIdleTimeout = this.createHttpStreamIdleTimeout(listener, request, response);
     const requestTimeout = this.createHttpRequestTimeout(listener, request, response);
     listener = await this.listenerForScopedRequest(listener, request);
+    const downstreamRequestStartedAt = performance.now();
+    const accessLogStartTime = new Date();
+    let connectionHeaders = this.getHcmRequestHeaders(request, listener);
+    const traceContext = createRequestTraceContext(
+      listener,
+      connectionHeaders,
+      this.config.runtimeLayers,
+      request.method ?? 'GET',
+      request.url ?? '/',
+      this.xraySamplingStrategy(listener),
+    );
+    let accessLogRouteName: string | undefined;
+    let traceRouteTracing: HttpRouteTracingConfig | undefined;
+    let traceFilterContext: CorsRequestContext | undefined;
+    let accessLogsRecorded = false;
+    const recordAccessLogs = (): void => {
+      if (accessLogsRecorded) return;
+      accessLogsRecorded = true;
+      this.writeHttpAccessLogs(
+        listener,
+        request,
+        response,
+        downstreamRequestStartedAt,
+        accessLogStartTime,
+        connectionHeaders,
+        accessLogRouteName,
+      );
+      this.recordHttpTraceSpan(
+        listener,
+        request,
+        response,
+        traceContext,
+        downstreamRequestStartedAt,
+        accessLogStartTime,
+        connectionHeaders,
+        accessLogRouteName,
+        traceRouteTracing,
+        traceFilterContext,
+      );
+    };
+    response.once('finish', recordAccessLogs);
+    response.once('close', recordAccessLogs);
     let requestTrailersRejected = false;
     const rejectExcessiveRequestTrailers = (): boolean => {
       if (requestTrailersRejected) return true;
@@ -16180,7 +22156,6 @@ export class EnvoyProxy {
     };
     request.once('end', rejectExcessiveRequestTrailers);
     if (request.readableEnded && rejectExcessiveRequestTrailers()) return;
-    const downstreamRequestStartedAt = performance.now();
     let downstreamRequestRecorded = false;
     const recordDownstreamRequestDuration = (): void => {
       if (downstreamRequestRecorded) return;
@@ -16190,9 +22165,14 @@ export class EnvoyProxy {
     response.once('finish', recordDownstreamRequestDuration);
     response.once('close', recordDownstreamRequestDuration);
     const pathPolicy = applyHttpPathPolicy(request, listener);
-    let connectionHeaders = this.getHcmRequestHeaders(request, listener);
     if (pathPolicy.kind !== 'continue') {
       writeHttpPathPolicyResponse(response, pathPolicy, listener, connectionHeaders);
+      return;
+    }
+    const originalIpRejectStatus = originalIpDetectionResult(request, listener).rejectStatus;
+    if (originalIpRejectStatus !== undefined) {
+      request.resume();
+      responseError(response, originalIpRejectStatus, '', listener, connectionHeaders);
       return;
     }
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
@@ -16202,6 +22182,8 @@ export class EnvoyProxy {
       connectionHeaders,
       this.config.runtimeLayers,
       this.genericCredentialValues,
+      undefined,
+      this.jwtJwksResolver,
     );
     if (routeFilterPreview.credentialDenied) {
       request.resume();
@@ -16233,7 +22215,7 @@ export class EnvoyProxy {
     if (healthCheckFilter !== undefined
       && this.handleHealthCheckFilterRequest(listener, request, response, connectionHeaders, healthCheckFilter)) return;
     const host = hostHeader(request, listener.ignorePortInHostMatching === true, listener.vhostHeader, routeFilterPreview.headers);
-    const virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
+    let virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
     let route = selectVirtualHostRoute(
       virtualHost,
       request,
@@ -16245,7 +22227,7 @@ export class EnvoyProxy {
       routeFilterPreview.dynamicMetadata,
       routeFilterPreview.filterState,
     );
-    const routeSelection = refreshRouteForJsonToMetadataPerRouteConfig(
+    const routeSelection = await refreshRouteForJsonToMetadataPerRouteConfig(
       listener,
       request,
       connectionHeaders,
@@ -16254,10 +22236,15 @@ export class EnvoyProxy {
       routeFilterPreview,
       virtualHost,
       route,
+      undefined,
+      this.jwtJwksResolver,
     );
     routeFilterPreview = routeSelection.preview;
     route = routeSelection.route;
-    const weightedCluster = routeSelection.weightedCluster;
+    applyResolvedRouteTraceConfig(listener, route, connectionHeaders, traceContext, this.config.runtimeLayers);
+    accessLogRouteName = route?.name;
+    traceRouteTracing = route?.tracing;
+    let weightedCluster = routeSelection.weightedCluster;
     if (!route) {
       const unmatchedFilterResult = await this.decodeUnmatchedHttpFilters(
         listener,
@@ -16266,6 +22253,7 @@ export class EnvoyProxy {
         undefined,
         routeFilterPreview,
       );
+      traceFilterContext = unmatchedFilterResult?.context;
       releaseHttpFaultWhenResponseEnds(response, unmatchedFilterResult?.context);
       if (unmatchedFilterResult?.faultCancelled === true) return;
       if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
@@ -16282,13 +22270,30 @@ export class EnvoyProxy {
         if (this.respondToLocalRateLimitFilterReply(request, unmatchedFilterResult, (reply, context) => {
           responseError(response, reply.status, 'local_rate_limited', listener, connectionHeaders, context, reply.body);
         })) return;
+        if (this.respondToBasicAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          const challengeHeaders = { "www-authenticate": reply.challenge };
+          responseError(response, 401, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+        })) return;
+        if (this.respondToApiKeyAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          responseError(response, reply.status, reply.body.toString(), listener, connectionHeaders, context, reply.body);
+        })) return;
+        if (this.respondToJwtAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          const challengeHeaders = reply.challenge === undefined ? undefined : { "www-authenticate": reply.challenge };
+          responseError(response, reply.status, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+        })) return;
+        if (this.respondToOAuth2FilterReply(request, unmatchedFilterResult, (context, reply) => {
+          responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+        })) return;
+        if (this.respondToExtAuthzFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+        })) return;
         if (this.respondToCredentialInjectorReply(request, unmatchedFilterResult, (context) => {
           responseError(response, 401, '', listener, connectionHeaders, context);
         })) return;
-                if (this.respondToCsrfFilterReply(request, unmatchedFilterResult, (context) => {
+        if (this.respondToCsrfFilterReply(request, unmatchedFilterResult, (context) => {
           responseError(response, 403, 'Invalid origin', listener, connectionHeaders, context, Buffer.from('Invalid origin'));
         })) return;
-if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
+        if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
           responseError(response, 403, 'RBAC: access denied', listener, connectionHeaders, context, Buffer.from('RBAC: access denied'));
         })) return;
         if (requestTrailersRejected) return;
@@ -16329,12 +22334,21 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
       undefined,
       routeFilterPreview,
     );
+    this.attachRateLimitStreamDoneChecks(response, filterResult.context);
+    if (filterResult.routeSelection !== undefined) {
+      virtualHost = filterResult.routeSelection.virtualHost;
+      route = filterResult.routeSelection.route;
+      weightedCluster = filterResult.routeSelection.weightedCluster;
+      applyResolvedRouteTraceConfig(listener, route, filterResult.headers, traceContext, this.config.runtimeLayers);
+    }
+    traceRouteTracing = route?.tracing;
+    traceFilterContext = filterResult.context;
     releaseHttpFaultWhenResponseEnds(response, filterResult.context);
     if (filterResult.faultCancelled === true) return;
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
     if (request.readableEnded || !requestHasBody(request, connectionHeaders)) requestTimeout.disarm();
     connectionHeaders = filterResult.headers;
-    this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders, true);
+    if (route !== undefined) this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders, true);
     if (streamIdleTimeout.hasExpired) return;
     const corsContext = filterResult.context;
     if (filterResult.bufferFailure !== undefined) requestTrailersRejected = true;
@@ -16347,13 +22361,33 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
     if (this.respondToLocalRateLimitFilterReply(request, filterResult, (reply, context) => {
       responseError(response, reply.status, 'local_rate_limited', listener, connectionHeaders, context, reply.body);
     })) return;
+    if (this.respondToHttpRateLimitFilterReply(request, filterResult, (reply, context) => {
+      responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, reply.grpcStatus);
+    })) return;
+    if (this.respondToBasicAuthFilterReply(request, filterResult, (context, reply) => {
+      const challengeHeaders = { "www-authenticate": reply.challenge };
+      responseError(response, 401, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+    })) return;
+    if (this.respondToApiKeyAuthFilterReply(request, filterResult, (context, reply) => {
+      responseError(response, reply.status, reply.body.toString(), listener, connectionHeaders, context, reply.body);
+    })) return;
+    if (this.respondToJwtAuthFilterReply(request, filterResult, (context, reply) => {
+      const challengeHeaders = reply.challenge === undefined ? undefined : { "www-authenticate": reply.challenge };
+      responseError(response, reply.status, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+    })) return;
+    if (this.respondToOAuth2FilterReply(request, filterResult, (context, reply) => {
+      responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+    })) return;
+    if (this.respondToExtAuthzFilterReply(request, filterResult, (context, reply) => {
+      responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+    })) return;
     if (this.respondToCredentialInjectorReply(request, filterResult, (context) => {
       responseError(response, 401, '', listener, connectionHeaders, context);
     })) return;
-        if (this.respondToCsrfFilterReply(request, filterResult, (context) => {
+    if (this.respondToCsrfFilterReply(request, filterResult, (context) => {
       responseError(response, 403, 'Invalid origin', listener, connectionHeaders, context, Buffer.from('Invalid origin'));
     })) return;
-if (this.respondToRbacFilterReply(request, filterResult, (context) => {
+    if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       responseError(response, 403, 'RBAC: access denied', listener, connectionHeaders, context, Buffer.from('RBAC: access denied'));
     })) return;
     if (requestTrailersRejected) return;
@@ -16375,6 +22409,10 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     if (healthCheckFilter !== undefined && corsContext !== undefined) {
       corsContext.healthCheckRequest = true;
       corsContext.healthCheckClusterName = this.config.clusterName ?? '';
+    }
+    if (route === undefined) {
+      responseError(response, 404, '', listener, connectionHeaders, corsContext);
+      return;
     }
     if (route.action.kind === 'direct_response') {
       const body = route.action.body;
@@ -16465,6 +22503,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         requestTimeout,
         corsContext,
         rejectExcessiveRequestTrailers,
+        traceContext,
       );
       return;
     }
@@ -16775,7 +22814,15 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         });
         pipeUpstreamResponse(response, upstreamResponse, (trailers) =>
           applyHttpFilterResponseTrailers(listener, trailers, corsContext), corsContext);
-      }, undefined, requestTrailers.mayHaveTrailers ? requestTrailers.getTrailers : undefined, route.priority ?? 'DEFAULT', true, shouldMatchUpstreamScheme(listener));
+      }, undefined, requestTrailers.mayHaveTrailers ? requestTrailers.getTrailers : undefined, route.priority ?? 'DEFAULT', true, shouldMatchUpstreamScheme(listener), listener.tracing, traceContext, {
+        listener,
+        request,
+        requestHeaders: { ...connectionHeaders },
+        ...(route.name === undefined ? {} : { routeName: route.name }),
+        ...(route.tracing === undefined ? {} : { routeTracing: route.tracing }),
+        ...(corsContext === undefined ? {} : { filterContext: corsContext }),
+        retryCount: 0,
+      });
     } catch {
       release();
       responseError(response, 502, 'upstream request could not be created', listener, headers, corsContext);
@@ -16880,6 +22927,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     requestTimeout: HttpRequestTimeout,
     corsContext?: CorsRequestContext,
     requestTrailersExceedLimit?: () => boolean,
+    traceContext?: HttpTraceContext,
   ): Promise<void> {
     if (route.action.kind !== 'cluster' && route.action.kind !== 'weighted_clusters') return;
     const headerMutationLayers = weightedCluster === undefined
@@ -17388,7 +23436,15 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
           });
           pipeUpstreamResponse(response, upstreamResponse, (trailers) =>
             applyHttpFilterResponseTrailers(listener, trailers, corsContext), corsContext);
-        }, undefined, requestTrailers.mayHaveTrailers ? requestTrailers.getTrailers : undefined, route.priority ?? 'DEFAULT', true, shouldMatchUpstreamScheme(listener));
+        }, undefined, requestTrailers.mayHaveTrailers ? requestTrailers.getTrailers : undefined, route.priority ?? 'DEFAULT', true, shouldMatchUpstreamScheme(listener), listener.tracing, traceContext, {
+          listener,
+          request,
+          requestHeaders: { ...connectionHeaders },
+          ...(route.name === undefined ? {} : { routeName: route.name }),
+          ...(route.tracing === undefined ? {} : { routeTracing: route.tracing }),
+          ...(corsContext === undefined ? {} : { filterContext: corsContext }),
+          retryCount: attemptCount - 1,
+        });
       } catch {
         release();
         finishError(502, 'upstream request could not be created', headers);
@@ -17518,6 +23574,8 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     timeoutMs: number,
     release: () => void,
     streamIdleTimeout: HttpStreamIdleTimeout,
+    traceContext: HttpTraceContext | undefined,
+    traceOptions: HttpUpstreamTraceOptions,
   ): void {
     let timedOut = false;
     let connectionTimedOut = false;
@@ -17559,6 +23617,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
             responseHeaders.connection = 'Upgrade';
             responseHeaders.upgrade = firstHeaderValue(responseHeaders, 'upgrade') ?? upgradeType;
           }
+          traceOptions.recordDownstreamResponse?.(upgradeType === undefined ? status : 101, responseHeaders);
           downstream.write(serializeHttp1Response(upgradeType === undefined ? status : 101, responseHeaders, upgradeType === undefined ? undefined : 'Switching Protocols'));
           if (head.length > 0) (upstreamResponse as ClientHttp2Stream).write(head);
           pipeFaultLimitedTunnelResponse(upstreamResponse, downstream, corsContext);
@@ -17570,11 +23629,12 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         }
         responseHeaders.connection = 'close';
         delete responseHeaders['transfer-encoding'];
+        traceOptions.recordDownstreamResponse?.(status, responseHeaders);
         downstream.write(serializeHttp1Response(status, responseHeaders, undefined, true));
         upstreamResponse.once('end', release);
         upstreamResponse.once('close', release);
         pipeResponseBody(upstreamResponse, downstream, corsContext);
-      }, upgradeType, undefined, priority, true, shouldMatchUpstreamScheme(listener));
+      }, upgradeType, undefined, priority, true, shouldMatchUpstreamScheme(listener), listener.tracing, traceContext, traceOptions);
     } catch {
       release();
       connectErrorResponse(downstream, 502, 'upstream request could not be created', listener, headers, corsContext);
@@ -17649,8 +23709,46 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     listener = await this.listenerForScopedRequest(listener, request);
     const pathPolicy = applyHttpPathPolicy(request, listener);
     let connectionHeaders = this.getHcmRequestHeaders(request, listener);
+    const downstreamRequestStartedAt = performance.now();
+    const accessLogStartTime = new Date();
+    const traceContext = createRequestTraceContext(
+      listener,
+      connectionHeaders,
+      this.config.runtimeLayers,
+      request.method ?? 'GET',
+      request.url ?? '/',
+      this.xraySamplingStrategy(listener),
+    );
+    let traceRouteName: string | undefined;
+    let traceRouteTracing: HttpRouteTracingConfig | undefined;
+    let traceFilterContext: CorsRequestContext | undefined;
+    let traceRecorded = false;
+    const recordTrace = (): void => {
+      if (traceRecorded) return;
+      traceRecorded = true;
+      this.recordHttpTraceSpan(
+        listener,
+        request,
+        response,
+        traceContext,
+        downstreamRequestStartedAt,
+        accessLogStartTime,
+        connectionHeaders,
+        traceRouteName,
+        traceRouteTracing,
+        traceFilterContext,
+      );
+    };
+    response.once('finish', recordTrace);
+    response.once('close', recordTrace);
     if (pathPolicy.kind !== 'continue') {
       writeHttpPathPolicyResponse(response, pathPolicy, listener, connectionHeaders);
+      return;
+    }
+    const originalIpRejectStatus = originalIpDetectionResult(request, listener).rejectStatus;
+    if (originalIpRejectStatus !== undefined) {
+      request.resume();
+      responseError(response, originalIpRejectStatus, '', listener, connectionHeaders);
       return;
     }
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
@@ -17662,6 +23760,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       this.config.runtimeLayers,
       this.genericCredentialValues,
       routeFilterUpgradeType,
+      this.jwtJwksResolver,
     );
     if (routeFilterPreview.credentialDenied) {
       request.resume();
@@ -17669,7 +23768,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       return;
     }
     const host = hostHeader(request, listener.ignorePortInHostMatching === true, listener.vhostHeader, routeFilterPreview.headers);
-    const virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
+    let virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
     let route = selectVirtualHostRoute(
       virtualHost,
       request,
@@ -17681,7 +23780,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       routeFilterPreview.dynamicMetadata,
       routeFilterPreview.filterState,
     );
-    const routeSelection = refreshRouteForJsonToMetadataPerRouteConfig(
+    const routeSelection = await refreshRouteForJsonToMetadataPerRouteConfig(
       listener,
       request,
       connectionHeaders,
@@ -17691,9 +23790,13 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       virtualHost,
       route,
       routeFilterUpgradeType,
+      this.jwtJwksResolver,
     );
     routeFilterPreview = routeSelection.preview;
     route = routeSelection.route;
+    applyResolvedRouteTraceConfig(listener, route, connectionHeaders, traceContext, this.config.runtimeLayers);
+    traceRouteName = route?.name;
+    traceRouteTracing = route?.tracing;
     if (!route) {
       const unmatchedFilterResult = await this.decodeUnmatchedHttpFilters(
         listener,
@@ -17717,13 +23820,30 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         if (this.respondToLocalRateLimitFilterReply(request, unmatchedFilterResult, (reply, context) => {
           responseError(response, reply.status, 'local_rate_limited', listener, connectionHeaders, context, reply.body);
         })) return;
+        if (this.respondToBasicAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          const challengeHeaders = { "www-authenticate": reply.challenge };
+          responseError(response, 401, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+        })) return;
+        if (this.respondToApiKeyAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          responseError(response, reply.status, reply.body.toString(), listener, connectionHeaders, context, reply.body);
+        })) return;
+        if (this.respondToJwtAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          const challengeHeaders = reply.challenge === undefined ? undefined : { "www-authenticate": reply.challenge };
+          responseError(response, reply.status, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+        })) return;
+        if (this.respondToOAuth2FilterReply(request, unmatchedFilterResult, (context, reply) => {
+          responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+        })) return;
+        if (this.respondToExtAuthzFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+        })) return;
         if (this.respondToCredentialInjectorReply(request, unmatchedFilterResult, (context) => {
           responseError(response, 401, '', listener, connectionHeaders, context);
         })) return;
-                if (this.respondToCsrfFilterReply(request, unmatchedFilterResult, (context) => {
+        if (this.respondToCsrfFilterReply(request, unmatchedFilterResult, (context) => {
           responseError(response, 403, 'Invalid origin', listener, connectionHeaders, context, Buffer.from('Invalid origin'));
         })) return;
-if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
+        if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
           responseError(response, 403, 'RBAC: access denied', listener, connectionHeaders, context, Buffer.from('RBAC: access denied'));
         })) return;
         if (this.respondToHealthCheckFilterReply(listener, request, unmatchedFilterResult, (status) => {
@@ -17735,7 +23855,7 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
     }
     this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders);
     if (streamIdleTimeout.hasExpired) return;
-    const weightedCluster = route.action.kind === 'weighted_clusters'
+    let weightedCluster = route.action.kind === 'weighted_clusters'
       ? selectWeightedCluster(route.action, routeFilterPreview.headers, request, route.hashPolicies ?? [], this.config.runtimeLayers)
       : undefined;
     const filterResult = await this.decodeHttpFilters(
@@ -17748,12 +23868,22 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
       routeFilterUpgradeType,
       routeFilterPreview,
     );
+    this.attachRateLimitStreamDoneChecks(response, filterResult.context);
+    if (filterResult.routeSelection !== undefined) {
+      virtualHost = filterResult.routeSelection.virtualHost;
+      route = filterResult.routeSelection.route;
+      weightedCluster = filterResult.routeSelection.weightedCluster;
+      applyResolvedRouteTraceConfig(listener, route, filterResult.headers, traceContext, this.config.runtimeLayers);
+    }
+    traceRouteName = route?.name;
+    traceRouteTracing = route?.tracing;
+    traceFilterContext = filterResult.context;
     releaseHttpFaultWhenResponseEnds(response, filterResult.context);
     if (filterResult.faultCancelled === true) return;
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
     requestTimeout.disarm();
     connectionHeaders = filterResult.headers;
-    this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders, true);
+    if (route !== undefined) this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders, true);
     if (streamIdleTimeout.hasExpired) return;
     const corsContext = filterResult.context;
     const suppressEnvoyHeaders = corsContext?.suppressEnvoyHeaders ?? listener.suppressEnvoyHeaders;
@@ -17766,13 +23896,33 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
     if (this.respondToLocalRateLimitFilterReply(request, filterResult, (reply, context) => {
       responseError(response, reply.status, 'local_rate_limited', listener, connectionHeaders, context, reply.body);
     })) return;
+    if (this.respondToHttpRateLimitFilterReply(request, filterResult, (reply, context) => {
+      responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, reply.grpcStatus);
+    })) return;
+    if (this.respondToBasicAuthFilterReply(request, filterResult, (context, reply) => {
+      const challengeHeaders = { "www-authenticate": reply.challenge };
+      responseError(response, 401, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+    })) return;
+    if (this.respondToApiKeyAuthFilterReply(request, filterResult, (context, reply) => {
+      responseError(response, reply.status, reply.body.toString(), listener, connectionHeaders, context, reply.body);
+    })) return;
+    if (this.respondToJwtAuthFilterReply(request, filterResult, (context, reply) => {
+      const challengeHeaders = reply.challenge === undefined ? undefined : { "www-authenticate": reply.challenge };
+      responseError(response, reply.status, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+    })) return;
+    if (this.respondToOAuth2FilterReply(request, filterResult, (context, reply) => {
+      responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+    })) return;
+    if (this.respondToExtAuthzFilterReply(request, filterResult, (context, reply) => {
+      responseError(response, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+    })) return;
     if (this.respondToCredentialInjectorReply(request, filterResult, (context) => {
       responseError(response, 401, '', listener, connectionHeaders, context);
     })) return;
-        if (this.respondToCsrfFilterReply(request, filterResult, (context) => {
+    if (this.respondToCsrfFilterReply(request, filterResult, (context) => {
       responseError(response, 403, 'Invalid origin', listener, connectionHeaders, context, Buffer.from('Invalid origin'));
     })) return;
-if (this.respondToRbacFilterReply(request, filterResult, (context) => {
+    if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       responseError(response, 403, 'RBAC: access denied', listener, connectionHeaders, context, Buffer.from('RBAC: access denied'));
     })) return;
     if (this.respondToHealthCheckFilterReply(listener, request, filterResult, (status) => {
@@ -17786,6 +23936,10 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       }, connectionHeaders, listener), listener);
       writeHttpResponseHead(response, 200, applyHttpFilterResponseHeaders(listener, responseHeaders, corsContext, 200));
       response.end();
+      return;
+    }
+    if (route === undefined) {
+      responseError(response, 404, '', listener, connectionHeaders, corsContext);
       return;
     }
     if (route.action.kind !== 'redirect' && !upgradeEnabled(listener, route, upgradeType ?? 'connect')) {
@@ -17879,6 +24033,21 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         route.action.timeoutMs,
         release,
         streamIdleTimeout,
+        traceContext,
+        {
+          listener,
+          request,
+          requestHeaders: connectionHeaders,
+          ...(route.name === undefined ? {} : { routeName: route.name }),
+          ...(route.tracing === undefined ? {} : { routeTracing: route.tracing }),
+          ...(corsContext === undefined ? {} : { filterContext: corsContext }),
+          retryCount: 0,
+          tunnel: true,
+          isDownstreamClosed: () => response.destroyed
+            || response.writableEnded
+            || response.stream.destroyed
+            || response.stream.closed,
+        },
       );
       return;
     }
@@ -17897,6 +24066,17 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       route.action.timeoutMs,
       release,
       streamIdleTimeout,
+      traceContext,
+      {
+        listener,
+        request,
+        requestHeaders: connectionHeaders,
+        ...(route.name === undefined ? {} : { routeName: route.name }),
+        ...(route.tracing === undefined ? {} : { routeTracing: route.tracing }),
+        ...(corsContext === undefined ? {} : { filterContext: corsContext }),
+        retryCount: 0,
+        tunnel: true,
+      },
     );
   }
 
@@ -17915,6 +24095,8 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     timeoutMs: number,
     release: () => void,
     streamIdleTimeout: HttpStreamIdleTimeout,
+    traceContext: HttpTraceContext | undefined,
+    traceOptions: HttpUpstreamTraceOptions,
   ): void {
     let timedOut = false;
     let connectionTimedOut = false;
@@ -17956,7 +24138,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         }
         upstreamResponse.once('end', release);
         upstreamResponse.once('close', release);
-      }, upgradeType, undefined, priority, true, shouldMatchUpstreamScheme(listener));
+      }, upgradeType, undefined, priority, true, shouldMatchUpstreamScheme(listener), listener.tracing, traceContext, traceOptions);
     } catch {
       release();
       request.resume();
@@ -18024,6 +24206,8 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     timeoutMs: number,
     release: () => void,
     streamIdleTimeout: HttpStreamIdleTimeout,
+    traceContext: HttpTraceContext | undefined,
+    traceOptions: HttpUpstreamTraceOptions,
   ): void {
     let timedOut = false;
     let connectionTimedOut = false;
@@ -18044,7 +24228,13 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       applyResponseHeaderMutations(stripHopByHop(rawHeaders), headerMutationLayers, corsContext, status),
       corsContext,
     ), headers, listener), listener));
-    const startTunnel = (status: number, rawHeaders: IncomingHttpHeaders, socket: Duplex, head: Buffer): void => {
+    const startTunnel = (
+      status: number,
+      rawHeaders: IncomingHttpHeaders,
+      socket: Duplex,
+      head: Buffer,
+      upstreamResponse: IncomingMessage,
+    ): void => {
       if (streamIdleTimeout.hasExpired) {
         socket.destroy();
         return;
@@ -18058,22 +24248,46 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       upstreamSocket = socket;
       request.pipe(socket);
       pipeFaultLimitedTunnelResponse(socket, response, corsContext, head);
-      socket.once('close', release);
+      socket.once('close', () => {
+        upstreamTrace.finish(upstreamResponse);
+        release();
+      });
       response.once('close', () => {
         socket.destroy();
         release();
       });
     };
     request.pause();
+    const method = upgradeType === undefined ? 'CONNECT' : 'GET';
+    const upstreamTrace = this.startHttpUpstreamTraceSpan(
+      runtime,
+      endpointIndex,
+      listener.tracing,
+      traceContext,
+      traceOptions,
+      method,
+      path,
+      headers,
+    );
     try {
-      const method = upgradeType === undefined ? 'CONNECT' : 'GET';
       const upstreamHeaders = { ...headers };
       if (upgradeType !== undefined) {
         upstreamHeaders.connection = 'Upgrade';
         upstreamHeaders.upgrade = upgradeType;
       }
-      upstreamRequest = this.createHttp1UpstreamRequest(runtime, endpointIndex, method, path, upstreamHeaders, priority, true);
+      upstreamRequest = this.createHttp1UpstreamRequest(
+        runtime,
+        endpointIndex,
+        method,
+        path,
+        upstreamHeaders,
+        priority,
+        true,
+        proxyProtocolAddressesForHttpRequest(request, listener),
+        proxyProtocolTlvsForHttpRequest(request),
+      );
     } catch {
+      upstreamTrace.finish(undefined, true);
       release();
       request.resume();
       responseError(response, 502, 'upstream request could not be created', listener, headers, corsContext);
@@ -18107,7 +24321,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
           return;
         }
         if ((upstreamResponse.statusCode ?? 502) >= 200 && (upstreamResponse.statusCode ?? 502) < 300) {
-          startTunnel(upstreamResponse.statusCode ?? 502, upstreamResponse.headers, socket, head);
+          startTunnel(upstreamResponse.statusCode ?? 502, upstreamResponse.headers, socket, head, upstreamResponse);
           return;
         }
         receivedResponse = true;
@@ -18115,6 +24329,10 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         clearConnectionTimer();
         const status = upstreamResponse.statusCode ?? 502;
         writeHttpResponseHead(response, status, responseHeaders(status, upstreamResponse.headers));
+        upstreamResponse.once('end', () => upstreamTrace.finish(upstreamResponse));
+        upstreamResponse.once('aborted', () => upstreamTrace.finish(upstreamResponse, true));
+        upstreamResponse.once('error', () => upstreamTrace.finish(upstreamResponse, true));
+        upstreamResponse.once('close', () => upstreamTrace.finish(upstreamResponse, !upstreamResponse.complete));
         upstreamResponse.once('end', release);
         upstreamResponse.once('close', release);
         pipeResponseBody(upstreamResponse, response, corsContext);
@@ -18125,7 +24343,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
           socket.destroy();
           return;
         }
-        startTunnel(101, upstreamResponse.headers, socket, head);
+        startTunnel(101, upstreamResponse.headers, socket, head, upstreamResponse);
       });
     }
     upstreamRequest.once('response', (upstreamResponse) => {
@@ -18139,6 +24357,10 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       request.resume();
       const status = upstreamResponse.statusCode ?? 502;
       writeHttpResponseHead(response, status, responseHeaders(status, upstreamResponse.headers));
+      upstreamResponse.once('end', () => upstreamTrace.finish(upstreamResponse));
+      upstreamResponse.once('aborted', () => upstreamTrace.finish(upstreamResponse, true));
+      upstreamResponse.once('error', () => upstreamTrace.finish(upstreamResponse, true));
+      upstreamResponse.once('close', () => upstreamTrace.finish(upstreamResponse, !upstreamResponse.complete));
       upstreamResponse.once('end', release);
       upstreamResponse.once('close', release);
       upstreamResponse.once('aborted', () => {
@@ -18148,6 +24370,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       pipeResponseBody(upstreamResponse, response, corsContext);
     });
     upstreamRequest.once('error', (error) => {
+      if (!receivedResponse) upstreamTrace.finish(undefined, true);
       clearRequestTimer();
       clearConnectionTimer();
       release();
@@ -18175,6 +24398,9 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       upstreamSocket?.destroy();
       release();
     });
+    upstreamRequest.once('close', () => {
+      if (!receivedResponse) upstreamTrace.finish(undefined, true);
+    });
     upstreamRequest.end();
   }
 
@@ -18186,8 +24412,16 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     const upgradeType = requestUpgradeType(request);
     const pathPolicy = applyHttpPathPolicy(request, listener);
     let connectionHeaders = this.getHcmRequestHeaders(request, listener);
+    const traceRecorder = this.createHttpSocketTraceRecorder(listener, request, downstream, connectionHeaders);
+    const traceContext = traceRecorder.context;
     if (pathPolicy.kind !== 'continue') {
       writeSocketPathPolicyResponse(downstream, pathPolicy, listener, connectionHeaders);
+      return;
+    }
+    const originalIpRejectStatus = originalIpDetectionResult(request, listener).rejectStatus;
+    if (originalIpRejectStatus !== undefined) {
+      request.resume();
+      connectErrorResponse(downstream, originalIpRejectStatus, '', listener, connectionHeaders);
       return;
     }
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
@@ -18198,6 +24432,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       this.config.runtimeLayers,
       this.genericCredentialValues,
       upgradeType,
+      this.jwtJwksResolver,
     );
     if (routeFilterPreview.credentialDenied) {
       request.resume();
@@ -18205,7 +24440,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       return;
     }
     const host = hostHeader(request, listener.ignorePortInHostMatching === true, listener.vhostHeader, routeFilterPreview.headers);
-    const virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
+    let virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
     let route = selectVirtualHostRoute(
       virtualHost,
       request,
@@ -18217,7 +24452,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       routeFilterPreview.dynamicMetadata,
       routeFilterPreview.filterState,
     );
-    const routeSelection = refreshRouteForJsonToMetadataPerRouteConfig(
+    const routeSelection = await refreshRouteForJsonToMetadataPerRouteConfig(
       listener,
       request,
       connectionHeaders,
@@ -18227,9 +24462,11 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       virtualHost,
       route,
       upgradeType,
+      this.jwtJwksResolver,
     );
     routeFilterPreview = routeSelection.preview;
     route = routeSelection.route;
+    traceRecorder.updateRoute(route, connectionHeaders);
     if (!route) {
       const unmatchedFilterResult = await this.decodeUnmatchedHttpFilters(
         listener,
@@ -18253,13 +24490,30 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         if (this.respondToLocalRateLimitFilterReply(request, unmatchedFilterResult, (reply, context) => {
           connectErrorResponse(downstream, reply.status, 'local_rate_limited', listener, connectionHeaders, context, reply.body);
         })) return;
+        if (this.respondToBasicAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          const challengeHeaders = { "www-authenticate": reply.challenge };
+          connectErrorResponse(downstream, 401, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+        })) return;
+        if (this.respondToApiKeyAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          connectErrorResponse(downstream, reply.status, reply.body.toString(), listener, connectionHeaders, context, reply.body);
+        })) return;
+        if (this.respondToJwtAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          const challengeHeaders = reply.challenge === undefined ? undefined : { "www-authenticate": reply.challenge };
+          connectErrorResponse(downstream, reply.status, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+        })) return;
+        if (this.respondToOAuth2FilterReply(request, unmatchedFilterResult, (context, reply) => {
+          connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+        })) return;
+        if (this.respondToExtAuthzFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+        })) return;
         if (this.respondToCredentialInjectorReply(request, unmatchedFilterResult, (context) => {
           connectErrorResponse(downstream, 401, '', listener, connectionHeaders, context);
         })) return;
-                if (this.respondToCsrfFilterReply(request, unmatchedFilterResult, (context) => {
+        if (this.respondToCsrfFilterReply(request, unmatchedFilterResult, (context) => {
           connectErrorResponse(downstream, 403, 'Invalid origin', listener, connectionHeaders, context, Buffer.from('Invalid origin'));
         })) return;
-if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
+        if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
           connectErrorResponse(downstream, 403, 'RBAC: access denied', listener, connectionHeaders, context, Buffer.from('RBAC: access denied'));
         })) return;
         if (this.respondToHealthCheckFilterReply(listener, request, unmatchedFilterResult, (status) => {
@@ -18271,7 +24525,7 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
     }
     this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders);
     if (streamIdleTimeout.hasExpired) return;
-    const weightedCluster = route.action.kind === 'weighted_clusters'
+    let weightedCluster = route.action.kind === 'weighted_clusters'
       ? selectWeightedCluster(route.action, routeFilterPreview.headers, request, route.hashPolicies ?? [], this.config.runtimeLayers)
       : undefined;
     const filterResult = await this.decodeHttpFilters(
@@ -18284,12 +24538,19 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
       upgradeType,
       routeFilterPreview,
     );
+    this.attachRateLimitStreamDoneChecks(downstream, filterResult.context);
+    if (filterResult.routeSelection !== undefined) {
+      virtualHost = filterResult.routeSelection.virtualHost;
+      route = filterResult.routeSelection.route;
+      weightedCluster = filterResult.routeSelection.weightedCluster;
+    }
+    traceRecorder.updateRoute(route, filterResult.headers, filterResult.context);
     releaseHttpFaultWhenResponseEnds(downstream, filterResult.context);
     if (filterResult.faultCancelled === true) return;
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
     requestTimeout.disarm();
     connectionHeaders = filterResult.headers;
-    this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders, true);
+    if (route !== undefined) this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders, true);
     if (streamIdleTimeout.hasExpired) return;
     const corsContext = filterResult.context;
     const suppressEnvoyHeaders = corsContext?.suppressEnvoyHeaders ?? listener.suppressEnvoyHeaders;
@@ -18302,13 +24563,33 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
     if (this.respondToLocalRateLimitFilterReply(request, filterResult, (reply, context) => {
       connectErrorResponse(downstream, reply.status, 'local_rate_limited', listener, connectionHeaders, context, reply.body);
     })) return;
+    if (this.respondToHttpRateLimitFilterReply(request, filterResult, (reply, context) => {
+      connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, reply.grpcStatus);
+    })) return;
+    if (this.respondToBasicAuthFilterReply(request, filterResult, (context, reply) => {
+      const challengeHeaders = { "www-authenticate": reply.challenge };
+      connectErrorResponse(downstream, 401, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+    })) return;
+    if (this.respondToApiKeyAuthFilterReply(request, filterResult, (context, reply) => {
+      connectErrorResponse(downstream, reply.status, reply.body.toString(), listener, connectionHeaders, context, reply.body);
+    })) return;
+    if (this.respondToJwtAuthFilterReply(request, filterResult, (context, reply) => {
+      const challengeHeaders = reply.challenge === undefined ? undefined : { "www-authenticate": reply.challenge };
+      connectErrorResponse(downstream, reply.status, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+    })) return;
+    if (this.respondToOAuth2FilterReply(request, filterResult, (context, reply) => {
+      connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+    })) return;
+    if (this.respondToExtAuthzFilterReply(request, filterResult, (context, reply) => {
+      connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+    })) return;
     if (this.respondToCredentialInjectorReply(request, filterResult, (context) => {
       connectErrorResponse(downstream, 401, '', listener, connectionHeaders, context);
     })) return;
-        if (this.respondToCsrfFilterReply(request, filterResult, (context) => {
+    if (this.respondToCsrfFilterReply(request, filterResult, (context) => {
       connectErrorResponse(downstream, 403, 'Invalid origin', listener, connectionHeaders, context, Buffer.from('Invalid origin'));
     })) return;
-if (this.respondToRbacFilterReply(request, filterResult, (context) => {
+    if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       connectErrorResponse(downstream, 403, 'RBAC: access denied', listener, connectionHeaders, context, Buffer.from('RBAC: access denied'));
     })) return;
     if (this.respondToHealthCheckFilterReply(listener, request, filterResult, (status) => {
@@ -18321,6 +24602,10 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         'content-length': '0',
       }, connectionHeaders, listener), listener);
       socketHttpResponse(downstream, 200, applyHttpFilterResponseHeaders(listener, responseHeaders, corsContext, 200), Buffer.alloc(0));
+      return;
+    }
+    if (route === undefined) {
+      connectErrorResponse(downstream, 404, '', listener, connectionHeaders, corsContext);
       return;
     }
     if (route.action.kind !== 'redirect' && (upgradeType === undefined || !upgradeEnabled(listener, route, upgradeType))) {
@@ -18415,6 +24700,19 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         route.action.timeoutMs,
         release,
         streamIdleTimeout,
+        traceContext,
+        {
+          listener,
+          request,
+          requestHeaders: connectionHeaders,
+          ...(route.name === undefined ? {} : { routeName: route.name }),
+          ...(route.tracing === undefined ? {} : { routeTracing: route.tracing }),
+          ...(corsContext === undefined ? {} : { filterContext: corsContext }),
+          retryCount: 0,
+          tunnel: true,
+          isDownstreamClosed: () => downstream.destroyed || downstream.writableEnded,
+          recordDownstreamResponse: traceRecorder.recordDownstreamResponse,
+        },
       );
       return;
     }
@@ -18435,9 +24733,39 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       connectionTimer = undefined;
     };
     let upstreamRequest;
+    const upstreamTrace = this.startHttpUpstreamTraceSpan(
+      runtime,
+      selected,
+      listener.tracing,
+      traceContext,
+      {
+        listener,
+        request,
+        requestHeaders: connectionHeaders,
+        ...(route.name === undefined ? {} : { routeName: route.name }),
+        ...(route.tracing === undefined ? {} : { routeTracing: route.tracing }),
+        ...(corsContext === undefined ? {} : { filterContext: corsContext }),
+        retryCount: 0,
+        recordDownstreamResponse: traceRecorder.recordDownstreamResponse,
+      },
+      request.method ?? 'GET',
+      upstreamPath,
+      headers,
+    );
     try {
-      upstreamRequest = this.createHttp1UpstreamRequest(runtime, selected, request.method ?? 'GET', upstreamPath, headers, route.priority ?? 'DEFAULT', true);
+      upstreamRequest = this.createHttp1UpstreamRequest(
+        runtime,
+        selected,
+        request.method ?? 'GET',
+        upstreamPath,
+        headers,
+        route.priority ?? 'DEFAULT',
+        true,
+        proxyProtocolAddressesForHttpRequest(request, listener),
+        proxyProtocolTlvsForHttpRequest(request),
+      );
     } catch {
+      upstreamTrace.finish(undefined, true);
       release();
       connectErrorResponse(downstream, 502, 'upstream request could not be created', listener, headers, corsContext);
       return;
@@ -18486,6 +24814,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       responseHeaders.connection = 'Upgrade';
       responseHeaders.upgrade = responseUpgrade;
       downstream.write(serializeHttp1Response(response.statusCode ?? 502, responseHeaders, response.statusMessage));
+      traceRecorder.recordDownstreamResponse(response.statusCode ?? 502, responseHeaders);
       if (head.length > 0) socket.write(head);
       downstream.pipe(socket);
       pipeFaultLimitedTunnelResponse(socket, downstream, corsContext, upstreamHead);
@@ -18497,6 +24826,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         release();
       });
       socket.once('close', () => {
+        upstreamTrace.finish(response);
         downstream.destroy();
         release();
       });
@@ -18519,6 +24849,11 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       responseHeaders = stripHopByHop(applyServerHeader(applyRequestIdResponse(responseHeaders, headers, listener), listener));
       delete responseHeaders['transfer-encoding'];
       downstream.write(serializeHttp1Response(response.statusCode ?? 502, responseHeaders, response.statusMessage, true));
+      traceRecorder.recordDownstreamResponse(response.statusCode ?? 502, responseHeaders);
+      response.once('end', () => upstreamTrace.finish(response));
+      response.once('aborted', () => upstreamTrace.finish(response, true));
+      response.once('error', () => upstreamTrace.finish(response, true));
+      response.once('close', () => upstreamTrace.finish(response, !response.complete));
       response.once('end', release);
       response.once('close', release);
       response.once('aborted', () => {
@@ -18528,6 +24863,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       pipeResponseBody(response, downstream, corsContext);
     });
     upstreamRequest.once('error', (error) => {
+      if (!receivedUpstreamResponse) upstreamTrace.finish(undefined, true);
       clearRequestTimer();
       clearConnectionTimer();
       release();
@@ -18559,6 +24895,9 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       upstreamSocket?.destroy();
       release();
     });
+    upstreamRequest.once('close', () => {
+      if (!receivedUpstreamResponse) upstreamTrace.finish(undefined, true);
+    });
     upstreamRequest.end();
   }
 
@@ -18569,8 +24908,16 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     listener = await this.listenerForScopedRequest(listener, request);
     const pathPolicy = applyHttpPathPolicy(request, listener);
     let connectionHeaders = this.getHcmRequestHeaders(request, listener);
+    const traceRecorder = this.createHttpSocketTraceRecorder(listener, request, downstream, connectionHeaders);
+    const traceContext = traceRecorder.context;
     if (pathPolicy.kind !== 'continue') {
       writeSocketPathPolicyResponse(downstream, pathPolicy, listener, connectionHeaders);
+      return;
+    }
+    const originalIpRejectStatus = originalIpDetectionResult(request, listener).rejectStatus;
+    if (originalIpRejectStatus !== undefined) {
+      request.resume();
+      connectErrorResponse(downstream, originalIpRejectStatus, '', listener, connectionHeaders);
       return;
     }
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
@@ -18581,6 +24928,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       this.config.runtimeLayers,
       this.genericCredentialValues,
       'connect',
+      this.jwtJwksResolver,
     );
     if (routeFilterPreview.credentialDenied) {
       request.resume();
@@ -18588,7 +24936,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       return;
     }
     const host = hostHeader(request, listener.ignorePortInHostMatching === true, listener.vhostHeader, routeFilterPreview.headers);
-    const virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
+    let virtualHost = host === undefined ? undefined : await this.selectVirtualHostForRequest(listener, host);
     let route = selectVirtualHostRoute(
       virtualHost,
       request,
@@ -18600,7 +24948,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       routeFilterPreview.dynamicMetadata,
       routeFilterPreview.filterState,
     );
-    const routeSelection = refreshRouteForJsonToMetadataPerRouteConfig(
+    const routeSelection = await refreshRouteForJsonToMetadataPerRouteConfig(
       listener,
       request,
       connectionHeaders,
@@ -18610,9 +24958,11 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       virtualHost,
       route,
       'connect',
+      this.jwtJwksResolver,
     );
     routeFilterPreview = routeSelection.preview;
     route = routeSelection.route;
+    traceRecorder.updateRoute(route, connectionHeaders);
     if (!route) {
       const unmatchedFilterResult = await this.decodeUnmatchedHttpFilters(
         listener,
@@ -18636,13 +24986,30 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         if (this.respondToLocalRateLimitFilterReply(request, unmatchedFilterResult, (reply, context) => {
           connectErrorResponse(downstream, reply.status, 'local_rate_limited', listener, connectionHeaders, context, reply.body);
         })) return;
+        if (this.respondToBasicAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          const challengeHeaders = { "www-authenticate": reply.challenge };
+          connectErrorResponse(downstream, 401, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+        })) return;
+        if (this.respondToApiKeyAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          connectErrorResponse(downstream, reply.status, reply.body.toString(), listener, connectionHeaders, context, reply.body);
+        })) return;
+        if (this.respondToJwtAuthFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          const challengeHeaders = reply.challenge === undefined ? undefined : { "www-authenticate": reply.challenge };
+          connectErrorResponse(downstream, reply.status, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+        })) return;
+        if (this.respondToOAuth2FilterReply(request, unmatchedFilterResult, (context, reply) => {
+          connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+        })) return;
+        if (this.respondToExtAuthzFilterReply(request, unmatchedFilterResult, (context, reply) => {
+          connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+        })) return;
         if (this.respondToCredentialInjectorReply(request, unmatchedFilterResult, (context) => {
           connectErrorResponse(downstream, 401, '', listener, connectionHeaders, context);
         })) return;
-                if (this.respondToCsrfFilterReply(request, unmatchedFilterResult, (context) => {
+        if (this.respondToCsrfFilterReply(request, unmatchedFilterResult, (context) => {
           connectErrorResponse(downstream, 403, 'Invalid origin', listener, connectionHeaders, context, Buffer.from('Invalid origin'));
         })) return;
-if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
+        if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
           connectErrorResponse(downstream, 403, 'RBAC: access denied', listener, connectionHeaders, context, Buffer.from('RBAC: access denied'));
         })) return;
         if (this.respondToHealthCheckFilterReply(listener, request, unmatchedFilterResult, (status) => {
@@ -18654,7 +25021,7 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
     }
     this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders);
     if (streamIdleTimeout.hasExpired) return;
-    const weightedCluster = route.action.kind === 'weighted_clusters'
+    let weightedCluster = route.action.kind === 'weighted_clusters'
       ? selectWeightedCluster(route.action, routeFilterPreview.headers, request, route.hashPolicies ?? [], this.config.runtimeLayers)
       : undefined;
     const filterResult = await this.decodeHttpFilters(
@@ -18667,12 +25034,19 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
       'connect',
       routeFilterPreview,
     );
+    this.attachRateLimitStreamDoneChecks(downstream, filterResult.context);
+    if (filterResult.routeSelection !== undefined) {
+      virtualHost = filterResult.routeSelection.virtualHost;
+      route = filterResult.routeSelection.route;
+      weightedCluster = filterResult.routeSelection.weightedCluster;
+    }
+    traceRecorder.updateRoute(route, filterResult.headers, filterResult.context);
     releaseHttpFaultWhenResponseEnds(downstream, filterResult.context);
     if (filterResult.faultCancelled === true) return;
     if (streamIdleTimeout.hasExpired || requestTimeout.hasExpired) return;
     requestTimeout.disarm();
     connectionHeaders = filterResult.headers;
-    this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders, true);
+    if (route !== undefined) this.setRouteStreamIdleTimeout(streamIdleTimeout, route, listener, connectionHeaders, true);
     if (streamIdleTimeout.hasExpired) return;
     const corsContext = filterResult.context;
     const suppressEnvoyHeaders = corsContext?.suppressEnvoyHeaders ?? listener.suppressEnvoyHeaders;
@@ -18685,18 +25059,42 @@ if (this.respondToRbacFilterReply(request, unmatchedFilterResult, (context) => {
     if (this.respondToLocalRateLimitFilterReply(request, filterResult, (reply, context) => {
       connectErrorResponse(downstream, reply.status, 'local_rate_limited', listener, connectionHeaders, context, reply.body);
     })) return;
+    if (this.respondToHttpRateLimitFilterReply(request, filterResult, (reply, context) => {
+      connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, reply.grpcStatus);
+    })) return;
+    if (this.respondToBasicAuthFilterReply(request, filterResult, (context, reply) => {
+      const challengeHeaders = { "www-authenticate": reply.challenge };
+      connectErrorResponse(downstream, 401, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+    })) return;
+    if (this.respondToApiKeyAuthFilterReply(request, filterResult, (context, reply) => {
+      connectErrorResponse(downstream, reply.status, reply.body.toString(), listener, connectionHeaders, context, reply.body);
+    })) return;
+    if (this.respondToJwtAuthFilterReply(request, filterResult, (context, reply) => {
+      const challengeHeaders = reply.challenge === undefined ? undefined : { "www-authenticate": reply.challenge };
+      connectErrorResponse(downstream, reply.status, "", listener, connectionHeaders, context, reply.body, undefined, challengeHeaders);
+    })) return;
+    if (this.respondToOAuth2FilterReply(request, filterResult, (context, reply) => {
+      connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+    })) return;
+    if (this.respondToExtAuthzFilterReply(request, filterResult, (context, reply) => {
+      connectErrorResponse(downstream, reply.status, '', listener, connectionHeaders, context, reply.body, undefined, reply.headers);
+    })) return;
     if (this.respondToCredentialInjectorReply(request, filterResult, (context) => {
       connectErrorResponse(downstream, 401, '', listener, connectionHeaders, context);
     })) return;
-        if (this.respondToCsrfFilterReply(request, filterResult, (context) => {
+    if (this.respondToCsrfFilterReply(request, filterResult, (context) => {
       connectErrorResponse(downstream, 403, 'Invalid origin', listener, connectionHeaders, context, Buffer.from('Invalid origin'));
     })) return;
-if (this.respondToRbacFilterReply(request, filterResult, (context) => {
+    if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       connectErrorResponse(downstream, 403, 'RBAC: access denied', listener, connectionHeaders, context, Buffer.from('RBAC: access denied'));
     })) return;
     if (this.respondToHealthCheckFilterReply(listener, request, filterResult, (status) => {
       connectErrorResponse(downstream, status, '', listener, connectionHeaders, corsContext);
     })) return;
+    if (route === undefined) {
+      connectErrorResponse(downstream, 404, '', listener, connectionHeaders, corsContext);
+      return;
+    }
     if (route.action.kind !== 'redirect' && !upgradeEnabled(listener, route, 'connect')) {
       connectErrorResponse(downstream, 403, '', listener, connectionHeaders, corsContext);
       return;
@@ -18780,6 +25178,19 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         0,
         release,
         streamIdleTimeout,
+        traceContext,
+        {
+          listener,
+          request,
+          requestHeaders: connectionHeaders,
+          ...(route.name === undefined ? {} : { routeName: route.name }),
+          ...(route.tracing === undefined ? {} : { routeTracing: route.tracing }),
+          ...(corsContext === undefined ? {} : { filterContext: corsContext }),
+          retryCount: 0,
+          tunnel: true,
+          isDownstreamClosed: () => downstream.destroyed || downstream.writableEnded,
+          recordDownstreamResponse: traceRecorder.recordDownstreamResponse,
+        },
       );
       return;
     }
@@ -18788,13 +25199,44 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     let connectionTimer: NodeJS.Timeout | undefined;
     let upstreamSocket: Duplex | undefined;
     let upstreamRequest;
+    let receivedUpstreamResponse = false;
     const clearConnectionTimer = (): void => {
       if (connectionTimer) clearTimeout(connectionTimer);
       connectionTimer = undefined;
     };
+    const upstreamTrace = this.startHttpUpstreamTraceSpan(
+      runtime,
+      selected,
+      listener.tracing,
+      traceContext,
+      {
+        listener,
+        request,
+        requestHeaders: connectionHeaders,
+        ...(route.name === undefined ? {} : { routeName: route.name }),
+        ...(route.tracing === undefined ? {} : { routeTracing: route.tracing }),
+        ...(corsContext === undefined ? {} : { filterContext: corsContext }),
+        retryCount: 0,
+        recordDownstreamResponse: traceRecorder.recordDownstreamResponse,
+      },
+      'CONNECT',
+      request.url ?? '',
+      headers,
+    );
     try {
-      upstreamRequest = this.createHttp1UpstreamRequest(runtime, selected, 'CONNECT', request.url ?? '', headers, route.priority ?? 'DEFAULT', true);
+      upstreamRequest = this.createHttp1UpstreamRequest(
+        runtime,
+        selected,
+        'CONNECT',
+        request.url ?? '',
+        headers,
+        route.priority ?? 'DEFAULT',
+        true,
+        proxyProtocolAddressesForHttpRequest(request, listener),
+        proxyProtocolTlvsForHttpRequest(request),
+      );
     } catch {
+      upstreamTrace.finish(undefined, true);
       release();
       connectErrorResponse(downstream, 502, 'upstream request could not be created', listener, headers, corsContext);
       return;
@@ -18818,6 +25260,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         socket.destroy();
         return;
       }
+      receivedUpstreamResponse = true;
       clearConnectionTimer();
       upstreamSocket = socket;
       const responseHeaders = stripHopByHop(applyServerHeader(applyRequestIdResponse(applyHttpFilterResponseHeaders(listener, applyResponseHeaderMutations(
@@ -18826,7 +25269,9 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         corsContext,
         upstreamResponse.statusCode ?? 502,
       ), corsContext), headers, listener), listener));
+      traceRecorder.recordDownstreamResponse(upstreamResponse.statusCode ?? 502, responseHeaders);
       downstream.write(serializeHttp1Response(upstreamResponse.statusCode ?? 502, responseHeaders, upstreamResponse.statusMessage));
+      socket.once('close', () => upstreamTrace.finish(upstreamResponse));
       if (upstreamResponse.statusCode !== undefined && upstreamResponse.statusCode >= 200 && upstreamResponse.statusCode < 300) {
         if (head.length > 0) socket.write(head);
         downstream.pipe(socket);
@@ -18851,6 +25296,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         upstreamResponse.destroy();
         return;
       }
+      receivedUpstreamResponse = true;
       clearConnectionTimer();
       const responseHeaders = stripHopByHop(applyServerHeader(applyRequestIdResponse(applyHttpFilterResponseHeaders(listener, applyResponseHeaderMutations(
         stripHopByHop(upstreamResponse.headers),
@@ -18858,7 +25304,12 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
         corsContext,
         upstreamResponse.statusCode ?? 502,
       ), corsContext), headers, listener), listener));
+      traceRecorder.recordDownstreamResponse(upstreamResponse.statusCode ?? 502, responseHeaders);
       downstream.write(serializeHttp1Response(upstreamResponse.statusCode ?? 502, responseHeaders, upstreamResponse.statusMessage, true));
+      upstreamResponse.once('end', () => upstreamTrace.finish(upstreamResponse));
+      upstreamResponse.once('aborted', () => upstreamTrace.finish(upstreamResponse, true));
+      upstreamResponse.once('error', () => upstreamTrace.finish(upstreamResponse, true));
+      upstreamResponse.once('close', () => upstreamTrace.finish(upstreamResponse, !upstreamResponse.complete));
       upstreamResponse.once('end', release);
       upstreamResponse.once('close', release);
       upstreamResponse.once('aborted', () => {
@@ -18868,6 +25319,7 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       upstreamResponse.pipe(downstream);
     });
     upstreamRequest.once('error', (error) => {
+      if (!receivedUpstreamResponse) upstreamTrace.finish(undefined, true);
       clearConnectionTimer();
       release();
       if (!downstream.destroyed && !downstream.writableEnded) {
@@ -18893,6 +25345,9 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       upstreamSocket?.destroy();
       release();
     });
+    upstreamRequest.once('close', () => {
+      if (!receivedUpstreamResponse) upstreamTrace.finish(undefined, true);
+    });
     upstreamRequest.end();
   }
 
@@ -18914,11 +25369,49 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     }
     const runtime = selectedUpstream.runtime;
     const endpoint = runtime.config.endpoints[selectedUpstream.endpointIndex];
+    const socketRemoteAddress = downstream.remoteAddress;
+    const socketRemotePort = downstream.remotePort;
+    const socketLocalAddress = downstream.localAddress;
+    const socketLocalPort = downstream.localPort;
+    const proxyProtocolFormatterContext = upstreamProxyProtocolFormatterContext(runtime.config, endpoint, {
+      startTime: new Date().toISOString(),
+      durationMs: 0,
+      bytesReceived: downstream.bytesRead,
+      bytesSent: downstream.bytesWritten,
+      listenerMetadata: listener.listenerMetadata,
+      listenerFilterChainMetadata: listener.filterChainMetadata,
+      ...(socketRemoteAddress === undefined && socketRemotePort === undefined
+        ? {}
+        : { downstreamRemote: {
+          ...(socketRemoteAddress === undefined ? {} : { address: socketRemoteAddress }),
+          ...(socketRemotePort === undefined ? {} : { port: socketRemotePort }),
+        } }),
+      ...(socketLocalAddress === undefined && socketLocalPort === undefined
+        ? {}
+        : { downstreamLocal: {
+          ...(socketLocalAddress === undefined ? {} : { address: socketLocalAddress }),
+          ...(socketLocalPort === undefined ? {} : { port: socketLocalPort }),
+        } }),
+    });
+    const proxyProtocolTlvs = tcpProxyProtocolTlvsForConnection(
+      listener,
+      downstream,
+      proxyProtocolFormatterContext,
+    );
     const priority = 'DEFAULT';
     const endpointKey = dnsEndpointIdentity(endpoint);
     const hostConnectionKey = endpointHostConnectionKey(runtime, selectedUpstream.endpointIndex);
     if (this.canCreateTcpUpstreamConnection(runtime, priority, hostConnectionKey)) {
-      this.startTcpUpstreamConnection(runtime, priority, endpoint, hostConnectionKey, selectedUpstream.endpointIndex, downstream);
+      this.startTcpUpstreamConnection(
+        runtime,
+        priority,
+        endpoint,
+        hostConnectionKey,
+        selectedUpstream.endpointIndex,
+        downstream,
+        proxyProtocolTlvs,
+        proxyProtocolFormatterContext,
+      );
       return;
     }
     const pendingConnections = runtime.tcpPendingConnections[priority];
@@ -18926,7 +25419,12 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       downstream.destroy();
       return;
     }
-    const pendingConnection: PendingTcpUpstreamConnection = { downstream, endpointKey };
+    const pendingConnection: PendingTcpUpstreamConnection = {
+      downstream,
+      endpointKey,
+      ...(proxyProtocolTlvs === undefined ? {} : { proxyProtocolTlvs }),
+      proxyProtocolFormatterContext,
+    };
     pendingConnections.push(pendingConnection);
     downstream.once('close', () => {
       const pendingIndex = pendingConnections.indexOf(pendingConnection);
@@ -18961,6 +25459,8 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     hostConnectionKey: string,
     endpointIndex: number,
     downstream: Socket,
+    proxyProtocolTlvs?: readonly ProxyProtocolTlv[],
+    proxyProtocolFormatterContext?: HeaderMutationFormatterContext,
   ): void {
     runtime.tcpActiveConnectionsByPriority[priority] += 1;
     runtime.tcpActiveConnectionsByHostKey.set(
@@ -18996,18 +25496,43 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
     const upstreamTls = runtime.config.upstreamTls;
     try {
       const addressOptions = endpointSocketOptions(endpoint);
-      upstream = upstreamTls === undefined
+      const lookupOptions = endpoint.kind === 'socket_address' && runtime.lookup !== undefined
+        ? { lookup: runtime.lookup }
+        : {};
+      const servername = this.upstreamServername(runtime, endpoint);
+      upstream = runtime.config.upstreamProxyProtocol !== undefined
+        ? connectUpstreamProxyProtocolSocket(
+          {
+            ...addressOptions,
+            ...lookupOptions,
+            ...(servername === undefined ? {} : { servername }),
+            ...(upstreamTls === undefined || upstreamTls.alpnProtocols.length === 0
+              ? {}
+              : { ALPNProtocols: upstreamTls.alpnProtocols }),
+          },
+          upstreamTls === undefined
+            ? undefined
+            : {
+              ...runtime.tlsOptions,
+              ...(servername === undefined ? {} : { servername }),
+              ...(upstreamTls.alpnProtocols.length === 0 ? {} : { ALPNProtocols: upstreamTls.alpnProtocols }),
+            },
+          runtime.config.upstreamProxyProtocol,
+          proxyProtocolAddressesForSocket(downstream),
+          endpoint.proxyProtocolAddedTlvs,
+          proxyProtocolTlvs,
+          proxyProtocolFormatterContext,
+        )
+        : upstreamTls === undefined
         ? connectTcp({
           ...addressOptions,
-          ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
+          ...lookupOptions,
         })
         : connectUpstreamTls({
           ...addressOptions,
           ...runtime.tlsOptions,
-          ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
-          ...(this.upstreamServername(runtime, endpoint) === undefined
-            ? {}
-            : { servername: this.upstreamServername(runtime, endpoint) }),
+          ...lookupOptions,
+          ...(servername === undefined ? {} : { servername }),
           ...(upstreamTls.alpnProtocols.length === 0 ? {} : { ALPNProtocols: upstreamTls.alpnProtocols }),
         });
     } catch {
@@ -19099,6 +25624,8 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
           hostConnectionKey,
           endpointIndex,
           pendingConnection.downstream,
+          pendingConnection.proxyProtocolTlvs,
+          pendingConnection.proxyProtocolFormatterContext,
         );
         dispatched = true;
         break;
@@ -20236,21 +26763,44 @@ if (this.respondToRbacFilterReply(request, filterResult, (context) => {
       : `${scheme}://${endpointAuthorityHost(endpoint.host)}:${port ?? endpoint.port}`;
     const servername = this.upstreamServername(runtime, endpoint);
     const tlsOptions = runtime.tlsOptions;
-    const connectionOptions = {
-      ...(tlsOptions ?? {}),
+    const oobConnectionOptions = {
+      ...endpointSocketOptions(endpoint, endpoint.kind === 'socket_address' ? port : undefined),
       ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
       ...(servername === undefined ? {} : { servername }),
       ...(tlsOptions === undefined ? {} : { ALPNProtocols: ['h2'] }),
-      ...(endpoint.kind !== 'pipe' ? {} : {
-        createConnection: () => tlsOptions === undefined
+    };
+    const createOobConnection = runtime.config.upstreamProxyProtocol !== undefined
+      ? () => connectUpstreamProxyProtocolSocket(
+        oobConnectionOptions,
+        tlsOptions === undefined
+          ? undefined
+          : {
+            ...tlsOptions,
+            ALPNProtocols: ['h2'],
+            ...(servername === undefined ? {} : { servername }),
+          },
+        runtime.config.upstreamProxyProtocol!,
+        undefined,
+        endpoint.proxyProtocolAddedTlvs,
+        undefined,
+        upstreamProxyProtocolFormatterContext(runtime.config, endpoint),
+      )
+      : endpoint.kind === 'pipe'
+        ? () => tlsOptions === undefined
           ? connectTcp(endpointSocketOptions(endpoint))
           : connectUpstreamTls({
             ...tlsOptions,
             ...endpointSocketOptions(endpoint),
             ALPNProtocols: ['h2'],
             ...(servername === undefined ? {} : { servername }),
-          }),
-      }),
+          })
+        : undefined;
+    const connectionOptions = {
+      ...(tlsOptions ?? {}),
+      ...(endpoint.kind === 'socket_address' && runtime.lookup !== undefined ? { lookup: runtime.lookup } : {}),
+      ...(servername === undefined ? {} : { servername }),
+      ...(tlsOptions === undefined ? {} : { ALPNProtocols: ['h2'] }),
+      ...(createOobConnection === undefined ? {} : { createConnection: createOobConnection }),
     };
     let session: ClientHttp2Session;
     try {

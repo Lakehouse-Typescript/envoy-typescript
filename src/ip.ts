@@ -64,6 +64,24 @@ function parseIpAddress(value: string): ParsedIpAddress | undefined {
   return undefined;
 }
 
+export function ipAddressBytes(value: string): Buffer | undefined {
+  const parsed = parseIpAddress(value);
+  if (parsed === undefined) return undefined;
+  const bytes = Buffer.alloc(parsed.family === 4 ? 4 : 16);
+  let remaining = parsed.value;
+  for (let index = bytes.length - 1; index >= 0; index -= 1) {
+    bytes[index] = Number(remaining & 0xffn);
+    remaining >>= 8n;
+  }
+  return bytes;
+}
+
+export function ipv4AddressFromMappedIpv6(value: string): string | undefined {
+  const parsed = parseIpAddress(value);
+  if (parsed?.family !== 6 || !isIPv4Mapped(parsed.value)) return undefined;
+  return formatIPv4(mappedIPv4(parsed.value));
+}
+
 function isIPv4Mapped(value: bigint): boolean {
   return value >> 32n === 0xffffn;
 }
@@ -160,6 +178,21 @@ export function ipAddressIsLoopback(value: string | undefined): boolean {
   if (address.family === 4) return (address.value >> 24n) === 127n;
   if (address.value === 1n) return true;
   return isIPv4Mapped(address.value) && (mappedIPv4(address.value) >> 24n) === 127n;
+}
+
+export function ipAddressIsEnvoyInternal(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const address = parseIpAddress(value);
+  if (address === undefined) return false;
+  if (address.family === 4) {
+    const firstOctet = Number(address.value >> 24n);
+    const secondOctet = Number((address.value >> 16n) & 0xffn);
+    return firstOctet === 10
+      || (firstOctet === 172 && secondOctet >= 16 && secondOctet <= 31)
+      || (firstOctet === 192 && secondOctet === 168)
+      || address.value === 0x7f00_0001n;
+  }
+  return (address.value >> 120n) === 0xfdn || address.value === 1n;
 }
 
 export function ipAddressesEqual(leftValue: string | undefined, rightValue: string | undefined): boolean {

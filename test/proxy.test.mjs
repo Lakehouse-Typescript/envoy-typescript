@@ -18,6 +18,12 @@ import { normalizeBootstrap } from '../dist/config.js';
 import { createRingHashTable, selectConsistentHashEndpoint } from '../dist/consistent-hash.js';
 import { generateRouteHash } from '../dist/hash-policy.js';
 import { EnvoyProxy } from '../dist/proxy.js';
+import { supportsTransparentUdpSource } from '../dist/transparent-udp.js';
+import { encodeUdpDatagramCapsule } from '../dist/udp-capsule.js';
+import {
+  UDP_PROXY_PROPAGATE_RESPONSE_HEADERS_FILTER_STATE_KEY,
+  UDP_PROXY_PROPAGATE_RESPONSE_TRAILERS_FILTER_STATE_KEY,
+} from '../dist/udp-session-filter-chain.js';
 import { encodeGrpcFrame } from '../dist/xds.js';
 import { httpBootstrap, tcpBootstrap } from './fixtures.mjs';
 
@@ -31,6 +37,83 @@ async function startAtAddress(server, address, port = 0) {
   server.listen(port, address);
   await once(server, 'listening');
   return server.address().port;
+}
+
+async function startProxyProtocolBridge(targetPort) {
+  const headers = [];
+  const sockets = new Set();
+  const server = createTcpServer((client) => {
+    sockets.add(client);
+    client.once('close', () => sockets.delete(client));
+    let input = Buffer.alloc(0);
+    let pending = Buffer.alloc(0);
+    let upstream;
+    let upstreamReady = false;
+    let headerReceived = false;
+    const forward = (chunk) => {
+      if (upstream === undefined || !upstreamReady) pending = Buffer.concat([pending, chunk]);
+      else if (!upstream.destroyed) {
+        try {
+          upstream.write(chunk);
+        } catch {
+          client.destroy();
+        }
+      }
+    };
+    client.on('data', (chunk) => {
+      if (headerReceived) {
+        forward(chunk);
+        return;
+      }
+      input = Buffer.concat([input, chunk]);
+      let headerLength;
+      if (input.length >= 12 && input.subarray(0, 12).equals(Buffer.from([
+        0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
+      ]))) {
+        if (input.length < 16) return;
+        headerLength = 16 + input.readUInt16BE(14);
+        if (input.length < headerLength) return;
+      } else {
+        const lineEnd = input.indexOf('\r\n');
+        if (lineEnd === -1) return;
+        headerLength = lineEnd + 2;
+      }
+      headers.push(Buffer.from(input.subarray(0, headerLength)));
+      headerReceived = true;
+      const remainder = input.subarray(headerLength);
+      input = Buffer.alloc(0);
+      if (remainder.length > 0) pending = Buffer.concat([pending, remainder]);
+      upstream = connect({ host: '127.0.0.1', port: targetPort });
+      upstream.once('connect', () => {
+        upstreamReady = true;
+        if (pending.length > 0) upstream.write(pending);
+        pending = Buffer.alloc(0);
+      });
+      upstream.on('data', (response) => {
+        if (client.destroyed || !client.writable) return;
+        try {
+          client.write(response);
+        } catch {
+          client.destroy();
+        }
+      });
+      sockets.add(upstream);
+      upstream.once('close', () => sockets.delete(upstream));
+      upstream.once('error', () => client.destroy());
+      client.once('close', () => upstream.destroy());
+      upstream.once('close', () => client.destroy());
+    });
+  });
+  const port = await start(server);
+  return {
+    server,
+    port,
+    headers,
+    close: () => new Promise((resolve) => {
+      for (const socket of sockets) socket.destroy();
+      server.close(resolve);
+    }),
+  };
 }
 
 async function reservePort() {
@@ -89,7 +172,7 @@ function closeUdpSocket(socket) {
   });
 }
 
-function sendUdpAndReceive(client, port, payload) {
+function sendUdpAndReceive(client, port, payload, address = '127.0.0.1') {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       client.off('message', onMessage);
@@ -100,7 +183,7 @@ function sendUdpAndReceive(client, port, payload) {
       resolve(message.toString());
     };
     client.once('message', onMessage);
-    client.send(Buffer.from(payload), port, '127.0.0.1', (error) => {
+    client.send(Buffer.from(payload), port, address, (error) => {
       if (error === null) return;
       clearTimeout(timeout);
       client.off('message', onMessage);
@@ -139,6 +222,98 @@ async function waitForCondition(predicate, message, timeoutMs = 2_000) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.fail(message);
+}
+
+async function waitForFileContents(path, predicate, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const contents = await readFile(path, 'utf8');
+      if (predicate(contents)) return contents;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`file ${path} did not reach the expected contents before timeout`);
+}
+
+function decodeWireVarint(bytes, start) {
+  let value = 0n;
+  let shift = 0n;
+  let offset = start;
+  while (offset < bytes.length) {
+    const current = bytes[offset++];
+    value |= BigInt(current & 0x7f) << shift;
+    if ((current & 0x80) === 0) return { value, offset };
+    shift += 7n;
+  }
+  throw new Error('truncated protobuf varint');
+}
+
+function decodeWireFields(bytes) {
+  const fields = [];
+  for (let offset = 0; offset < bytes.length;) {
+    const tag = decodeWireVarint(bytes, offset);
+    offset = tag.offset;
+    const fieldNumber = Number(tag.value >> 3n);
+    const wireType = Number(tag.value & 7n);
+    if (wireType === 0) {
+      const decoded = decodeWireVarint(bytes, offset);
+      fields.push({ fieldNumber, wireType, value: decoded.value });
+      offset = decoded.offset;
+    } else if (wireType === 1) {
+      fields.push({ fieldNumber, wireType, bytes: bytes.subarray(offset, offset + 8) });
+      offset += 8;
+    } else if (wireType === 2) {
+      const length = decodeWireVarint(bytes, offset);
+      offset = length.offset;
+      const size = Number(length.value);
+      fields.push({ fieldNumber, wireType, bytes: bytes.subarray(offset, offset + size) });
+      offset += size;
+    } else if (wireType === 5) {
+      fields.push({ fieldNumber, wireType, bytes: bytes.subarray(offset, offset + 4) });
+      offset += 4;
+    } else {
+      throw new Error(`unsupported protobuf wire type ${wireType}`);
+    }
+  }
+  return fields;
+}
+
+function firstWireField(fields, fieldNumber) {
+  return fields.find((field) => field.fieldNumber === fieldNumber);
+}
+
+function decodeOtlpSpan(frame) {
+  const exportRequest = decodeWireFields(frame.subarray(5));
+  const resourceSpans = firstWireField(exportRequest, 1).bytes;
+  const scopeSpans = firstWireField(decodeWireFields(resourceSpans), 2).bytes;
+  const span = decodeWireFields(firstWireField(decodeWireFields(scopeSpans), 2).bytes);
+  const attributes = new Map();
+  for (const field of span.filter((entry) => entry.fieldNumber === 9)) {
+    const keyValue = decodeWireFields(field.bytes);
+    const name = firstWireField(keyValue, 1).bytes.toString();
+    const anyValue = decodeWireFields(firstWireField(keyValue, 2).bytes)[0];
+    const value = anyValue.wireType === 2
+      ? anyValue.bytes.toString()
+      : anyValue.fieldNumber === 2
+        ? anyValue.value === 1n
+        : anyValue.fieldNumber === 3
+          ? BigInt.asIntN(64, anyValue.value)
+          : anyValue.bytes.readDoubleLE(0);
+    attributes.set(name, value);
+  }
+  const optionalBytes = (fieldNumber) => {
+    const field = firstWireField(span, fieldNumber);
+    return field === undefined ? undefined : field.bytes.toString('hex');
+  };
+  return {
+    traceId: optionalBytes(1),
+    spanId: optionalBytes(2),
+    parentSpanId: optionalBytes(4),
+    name: firstWireField(span, 5).bytes.toString(),
+    kind: Number(firstWireField(span, 6).value),
+    attributes,
+  };
 }
 
 function orcaReportFrame(cpuUtilization) {
@@ -292,6 +467,33 @@ function jsonToMetadataFilter(config) {
       ...config,
     },
   };
+}
+
+function basicAuthFilter(users, config = {}) {
+  return {
+    name: 'envoy.filters.http.basic_auth',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth',
+      users: { inline_string: users },
+      ...config,
+    },
+  };
+}
+
+function apiKeyAuthFilter({ credentials, keySources, forwarding } = {}) {
+  return {
+    name: 'envoy.filters.http.api_key_auth',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth',
+      credentials,
+      key_sources: keySources,
+      ...(forwarding === undefined ? {} : { forwarding }),
+    },
+  };
+}
+
+function basicAuthToken(username, password) {
+  return `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
 }
 
 function credentialInjectorFilter(secretName, {
@@ -682,6 +884,7 @@ function sendHttp2(port, {
   method = 'GET',
   path = '/',
   authority = 'api.example.test',
+  localPort,
   body,
   cert,
   key,
@@ -692,6 +895,7 @@ function sendHttp2(port, {
   return new Promise((resolve, reject) => {
     const session = connectHttp2(`${scheme}://localhost:${port}`, {
       ...(scheme === 'https' ? { rejectUnauthorized: false, ALPNProtocols: ['h2'] } : {}),
+      ...(localPort === undefined ? {} : { localPort }),
       ...(cert === undefined ? {} : { cert }),
       ...(key === undefined ? {} : { key }),
       ...(maxSendHeaderBlockLength === undefined ? {} : { maxSendHeaderBlockLength }),
@@ -1809,6 +2013,61 @@ function addUpstreamTlsTransportSocket(cluster, validationContext) {
   };
 }
 
+function addUpstreamProxyProtocolTransportSocket(cluster, version, transportSocket = {
+  name: 'envoy.transport_sockets.raw_buffer',
+  typed_config: {
+    '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer',
+  },
+}, proxyProtocolConfig = {}) {
+  cluster.transport_socket = {
+    name: 'envoy.transport_sockets.upstream_proxy_protocol',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport',
+      config: { version, ...proxyProtocolConfig },
+      transport_socket: transportSocket,
+    },
+  };
+}
+
+function proxyProtocolV2Tlvs(header) {
+  assert.equal(header.subarray(0, 12).toString('hex'), '0d0a0d0a000d0a515549540a');
+  const addressLength = header[13] === 0x21 ? 36 : header[13] === 0x11 ? 12 : 0;
+  const tlvs = [];
+  let offset = 16 + addressLength;
+  while (offset < header.length) {
+    assert.ok(offset + 3 <= header.length);
+    const type = header[offset];
+    const length = header.readUInt16BE(offset + 1);
+    offset += 3;
+    assert.ok(offset + length <= header.length);
+    tlvs.push({ type, value: header.subarray(offset, offset + length) });
+    offset += length;
+  }
+  return tlvs;
+}
+
+function inboundProxyProtocolV2Header({ sourceAddress, destinationAddress, sourcePort, destinationPort, tlvs = [] }) {
+  const signature = Buffer.from([0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a]);
+  const address = Buffer.alloc(12);
+  Buffer.from(sourceAddress.split('.').map(Number)).copy(address, 0);
+  Buffer.from(destinationAddress.split('.').map(Number)).copy(address, 4);
+  address.writeUInt16BE(sourcePort, 8);
+  address.writeUInt16BE(destinationPort, 10);
+  const encodedTlvs = tlvs.map(({ type, value }) => {
+    const output = Buffer.alloc(3 + value.length);
+    output[0] = type;
+    output.writeUInt16BE(value.length, 1);
+    value.copy(output, 3);
+    return output;
+  });
+  const payload = Buffer.concat([address, ...encodedTlvs]);
+  const fields = Buffer.alloc(4);
+  fields[0] = 0x21;
+  fields[1] = 0x11;
+  fields.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([signature, fields, payload]);
+}
+
 test('answers matching health checks before route selection and records health statistics', async () => {
   const bootstrap = httpBootstrap(await reservePort());
   bootstrap.node = { cluster: 'ingress' };
@@ -1850,6 +2109,1163 @@ test('answers matching health checks before route selection and records health s
     assert.equal(proxy.counters.get('ingress.health_check.request_total'), 1);
     assert.equal(proxy.counters.get('ingress.health_check.ok'), 1);
     assert.equal(proxy.counters.get('ingress.health_check.failed'), undefined);
+  } finally {
+    await proxy.stop();
+  }
+});
+
+test('writes HTTP access logs to files with text and JSON formats', async () => {
+  const logDirectory = await mkdtemp(join(tmpdir(), 'envoy-http-access-log-'));
+  const textPath = join(logDirectory, 'requests.log');
+  const jsonPath = join(logDirectory, 'requests.jsonl');
+  const bootstrap = httpBootstrap(await reservePort());
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.codec_type = 'AUTO';
+  hcm.access_log = [
+    {
+      name: 'envoy.access_loggers.file',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+        path: textPath,
+        log_format: {
+          text_format_source: {
+            inline_string: '%REQ(:METHOD)% %PATH(NQ:PATH)% %RESPONSE_CODE% %DURATION%\n',
+          },
+        },
+      },
+    },
+    {
+      name: 'envoy.access_loggers.file',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+        path: jsonPath,
+        log_format: {
+          json_format: {
+            method: '%REQ(:METHOD)%',
+            path: '%PATH(NQ:PATH)%',
+            status: '%RESPONSE_CODE%',
+            duration_ms: '%DURATION%',
+            missing: '%REQ(x-missing)%',
+          },
+          omit_empty_values: true,
+        },
+      },
+    },
+  ];
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, { host: 'api.example.test', path: '/health?verbose=true' });
+    assert.equal(response.status, 204);
+    const http2Response = await sendHttp2(listener.port, { scheme: 'http', path: '/health?verbose=true' });
+    assert.equal(http2Response.status, 204);
+    await proxy.stop();
+    stopped = true;
+    const textLog = await readFile(textPath, 'utf8');
+    const textLines = textLog.trimEnd().split('\n');
+    assert.equal(textLines.length, 2);
+    for (const line of textLines) assert.match(line, /^GET \/health 204 \d+$/);
+    const jsonLines = (await readFile(jsonPath, 'utf8')).trimEnd().split('\n').map((line) => JSON.parse(line));
+    assert.equal(jsonLines.length, 2);
+    for (const jsonLog of jsonLines) {
+      assert.equal(jsonLog.method, 'GET');
+      assert.equal(jsonLog.path, '/health');
+      assert.equal(jsonLog.status, '204');
+      assert.match(jsonLog.duration_ms, /^\d+$/);
+      assert.equal(Object.hasOwn(jsonLog, 'missing'), false);
+    }
+  } finally {
+    if (!stopped) await proxy.stop();
+    await rm(logDirectory, { recursive: true, force: true });
+  }
+});
+
+test('exports Zipkin spans over HTTP and propagates B3 with W3C context', async () => {
+  const exportedRequests = [];
+  const upstreamTraceHeaders = [];
+  const collector = createHttpServer((request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on('end', () => {
+      exportedRequests.push({ path: request.url, headers: request.headers, body: Buffer.concat(chunks) });
+      response.statusCode = 202;
+      response.end();
+    });
+  });
+  const collectorPort = await start(collector);
+  const upstream = createHttpServer((request, response) => {
+    upstreamTraceHeaders.push({
+      b3TraceId: request.headers['x-b3-traceid'],
+      b3SpanId: request.headers['x-b3-spanid'],
+      b3Sampled: request.headers['x-b3-sampled'],
+      traceparent: request.headers.traceparent,
+    });
+    response.end('zipkin-forwarded');
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  bootstrap.node = { cluster: 'edge-gateway' };
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    random_sampling: { value: 0 },
+    spawn_upstream_span: { value: true },
+    custom_tags: [{ tag: 'deployment', literal: { value: 'blue' } }],
+    provider: {
+      name: 'envoy.tracers.zipkin',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.ZipkinConfig',
+        collector_endpoint_version: 'HTTP_JSON',
+        trace_id_128bit: true,
+        trace_context_option: 'USE_B3_WITH_W3C_PROPAGATION',
+        collector_service: {
+          http_uri: {
+            uri: `http://zipkin.example.test:${collectorPort}/api/v2/spans`,
+            cluster: 'zipkin-service',
+            timeout: '2s',
+          },
+          request_headers_to_add: [
+            { header: { key: 'x-collector-token', value: 'zipkin-secret' } },
+            { header: { key: 'x-collector-method', value: '%REQ(:METHOD)%' } },
+          ],
+        },
+      },
+    },
+  };
+  const zipkinCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  zipkinCluster.name = 'zipkin-service';
+  zipkinCluster.load_assignment.cluster_name = 'zipkin-service';
+  zipkinCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(zipkinCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const incomingSpanId = '00f067aa0ba902b7';
+    const incomingParentId = 'b7ad6b7169203331';
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: {
+        'x-b3-traceid': traceId,
+        'x-b3-spanid': incomingSpanId,
+        'x-b3-parentspanid': incomingParentId,
+        'x-b3-sampled': '1',
+      },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'zipkin-forwarded');
+    await proxy.stop();
+
+    assert.equal(exportedRequests.length, 2);
+    assert.ok(exportedRequests.every(({ path }) => path === '/api/v2/spans'));
+    assert.ok(exportedRequests.every(({ headers }) => headers.host === `zipkin.example.test:${collectorPort}`));
+    assert.ok(exportedRequests.every(({ headers }) => headers['x-collector-token'] === 'zipkin-secret'));
+    assert.ok(exportedRequests.every(({ headers }) => headers['x-collector-method'] === 'POST'));
+    const spans = exportedRequests.map(({ body }) => JSON.parse(body.toString())[0]);
+    const serverSpan = spans.find((span) => span.kind === 'SERVER');
+    const clientSpan = spans.find((span) => span.kind === 'CLIENT');
+    assert.ok(serverSpan);
+    assert.ok(clientSpan);
+    assert.equal(serverSpan.traceId, traceId);
+    assert.equal(serverSpan.id, incomingSpanId);
+    assert.equal(serverSpan.parentId, incomingParentId);
+    assert.equal(serverSpan.shared, true);
+    assert.equal(serverSpan.localEndpoint.serviceName, 'edge-gateway');
+    assert.equal(serverSpan.tags.deployment, 'blue');
+    assert.equal(clientSpan.traceId, traceId);
+    assert.equal(clientSpan.parentId, serverSpan.id);
+    assert.equal(clientSpan.tags.upstream_cluster, 'backend');
+    assert.equal(serverSpan.tags.error, undefined);
+    assert.equal(clientSpan.tags.error, undefined);
+    assert.equal(upstreamTraceHeaders.length, 1);
+    assert.equal(upstreamTraceHeaders[0].b3TraceId, traceId);
+    assert.notEqual(upstreamTraceHeaders[0].b3SpanId, incomingSpanId);
+    assert.equal(upstreamTraceHeaders[0].b3Sampled, '1');
+    assert.match(upstreamTraceHeaders[0].traceparent, new RegExp(`^00-${traceId}-${upstreamTraceHeaders[0].b3SpanId}-01$`));
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 2);
+    assert.equal(proxy.counters.get('http.ingress.tracing.export_failure'), undefined);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('exports Datadog v0.4 spans over HTTP and propagates Datadog plus W3C context', async () => {
+  const exportedRequests = [];
+  const collector = createHttpServer((request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on('end', () => {
+      exportedRequests.push({ path: request.url, headers: request.headers, body: Buffer.concat(chunks) });
+      response.statusCode = 200;
+      response.end();
+    });
+  });
+  const collectorPort = await start(collector);
+  const upstreamTraceHeaders = [];
+  const upstream = createHttpServer((request, response) => {
+    upstreamTraceHeaders.push({
+      traceId: request.headers['x-datadog-trace-id'],
+      parentId: request.headers['x-datadog-parent-id'],
+      priority: request.headers['x-datadog-sampling-priority'],
+      origin: request.headers['x-datadog-origin'],
+      tags: request.headers['x-datadog-tags'],
+      traceparent: request.headers.traceparent,
+      tracestate: request.headers.tracestate,
+    });
+    response.end('datadog-forwarded');
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    random_sampling: { value: 0 },
+    spawn_upstream_span: { value: true },
+    provider: {
+      name: 'envoy.tracers.datadog',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.DatadogConfig',
+        collector_cluster: 'datadog-agent',
+        service_name: 'edge-gateway',
+        collector_hostname: `agent.datadog.test:${collectorPort}`,
+      },
+    },
+  };
+  const datadogCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  datadogCluster.name = 'datadog-agent';
+  datadogCluster.load_assignment.cluster_name = 'datadog-agent';
+  datadogCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(datadogCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: {
+        'x-datadog-trace-id': '18364758544493064720',
+        'x-datadog-parent-id': '1311768467463790320',
+        'x-datadog-sampling-priority': '1',
+        'x-datadog-origin': 'rum',
+        'x-datadog-tags': '_dd.p.tid=0123456789abcdef,env=prod,_dd.p.dm=-3,_dd.p.usr.id=alice=west',
+      },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'datadog-forwarded');
+    const w3cTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const w3cParentId = '00f067aa0ba902b7';
+    const w3cResponse = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: {
+        traceparent: `00-${w3cTraceId}-${w3cParentId}-01`,
+        tracestate: 'dd=s:2;o:synthetics;p:0000000000000001;t.dm:-3;t.usr.id:customer~42',
+      },
+    });
+    assert.equal(w3cResponse.status, 200);
+    await proxy.stop();
+
+    assert.equal(exportedRequests.length, 4);
+    assert.ok(exportedRequests.every(({ path }) => path === '/v0.4/traces'));
+    assert.ok(exportedRequests.every(({ headers }) => headers.host === `agent.datadog.test:${collectorPort}`));
+    assert.ok(exportedRequests.every(({ headers }) => headers['content-type'] === 'application/msgpack'));
+    assert.ok(exportedRequests.every(({ body }) => body.subarray(0, 3).equals(Buffer.from([0x91, 0x91, 0x8c]))));
+    assert.equal(upstreamTraceHeaders.length, 2);
+    assert.equal(upstreamTraceHeaders[0].traceId, '18364758544493064720');
+    assert.notEqual(upstreamTraceHeaders[0].parentId, '1311768467463790320');
+    assert.equal(upstreamTraceHeaders[0].priority, '1');
+    assert.equal(upstreamTraceHeaders[0].origin, 'rum');
+    assert.match(upstreamTraceHeaders[0].tags, /_dd\.p\.tid=0123456789abcdef/);
+    assert.match(upstreamTraceHeaders[0].tags, /_dd\.p\.usr\.id=alice=west/);
+    assert.doesNotMatch(upstreamTraceHeaders[0].tags, /env=prod/);
+    assert.match(upstreamTraceHeaders[0].traceparent, /^00-0123456789abcdeffedcba9876543210-[0-9a-f]{16}-01$/);
+    assert.match(upstreamTraceHeaders[0].tracestate, /^dd=s:1;o:rum;p:[0-9a-f]{16};t\.dm:-3;t\.usr\.id:alice~west;t\.tid:0123456789abcdef$/);
+    assert.equal(upstreamTraceHeaders[1].traceId, BigInt(`0x${w3cTraceId.slice(-16)}`).toString());
+    assert.match(upstreamTraceHeaders[1].tags, /_dd\.p\.usr\.id=customer=42/);
+    assert.match(upstreamTraceHeaders[1].tracestate, /t\.usr\.id:customer~42/);
+    const w3cLowTraceId = BigInt(`0x${w3cTraceId.slice(16)}`).toString();
+    assert.equal(upstreamTraceHeaders[1].traceId, w3cLowTraceId);
+    assert.equal(upstreamTraceHeaders[1].priority, '2');
+    assert.equal(upstreamTraceHeaders[1].origin, 'synthetics');
+    assert.match(upstreamTraceHeaders[1].tags, /_dd\.p\.tid=4bf92f3577b34da6/);
+    assert.match(upstreamTraceHeaders[1].tags, /_dd\.p\.dm=-3/);
+    assert.match(upstreamTraceHeaders[1].tracestate, /^dd=s:2;o:synthetics;p:[0-9a-f]{16};t\.dm:-3;t\.usr\.id:customer~42;t\.tid:4bf92f3577b34da6$/);
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 4);
+    assert.equal(proxy.counters.get('http.ingress.tracing.export_failure'), undefined);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('exports AWS X-Ray segments to the daemon and propagates X-Ray context', async () => {
+  const daemon = createUdpSocket('udp4');
+  const daemonMessages = [];
+  daemon.on('message', (message) => {
+    daemonMessages.push(message.toString());
+  });
+  daemon.bind(0, '127.0.0.1');
+  await once(daemon, 'listening');
+  const upstreamTraceHeaders = [];
+  const upstreamServer = createHttpServer((request, response) => {
+    upstreamTraceHeaders.push(request.headers['x-amzn-trace-id']);
+    response.setHeader('content-length', '14');
+    response.end('xray-forwarded');
+  });
+  const upstreamPort = await start(upstreamServer);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    random_sampling: { value: 0 },
+    overall_sampling: { value: 0 },
+    spawn_upstream_span: { value: true },
+    custom_tags: [{ tag: 'deployment', literal: { value: 'blue' } }],
+    provider: {
+      name: 'envoy.tracers.xray',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.XRayConfig',
+        daemon_endpoint: {
+          socket_address: { address: '127.0.0.1', port_value: daemon.address().port, protocol: 'UDP' },
+        },
+        segment_name: 'edge-gateway',
+        sampling_rule_manifest: {
+          inline_string: JSON.stringify({
+            version: 2,
+            default: { fixed_target: 0, rate: 0 },
+            rules: [{ host: 'api.example.test', http_method: 'POST', url_path: '/api/*', fixed_target: 1, rate: 0 }],
+          }),
+        },
+        segment_fields: {
+          origin: 'AWS::AppMesh::Proxy',
+          aws: { region: 'eu-central-1' },
+        },
+      },
+    },
+  };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'user-agent': 'xray-test' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'xray-forwarded');
+    assert.match(upstreamTraceHeaders[0], /^Root=1-[0-9a-f]{8}-[0-9a-f]{24};Parent=[0-9a-f]{16};Sampled=1$/);
+    await proxy.stop();
+    stopped = true;
+
+    for (let attempt = 0; daemonMessages.length < 2 && attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    assert.equal(daemonMessages.length, 2);
+    const decoded = daemonMessages.map((message) => {
+      const [header, json] = message.split('\n');
+      return { header: JSON.parse(header), segment: JSON.parse(json) };
+    });
+    const root = decoded.find(({ segment }) => segment.type === undefined)?.segment;
+    const upstream = decoded.find(({ segment }) => segment.type === 'subsegment')?.segment;
+    assert.ok(root);
+    assert.ok(upstream);
+    assert.ok(decoded.every(({ header }) => header.format === 'json' && header.version === 1));
+    assert.equal(root.name, 'edge-gateway');
+    assert.equal(root.origin, 'AWS::AppMesh::Proxy');
+    assert.deepEqual(root.aws, { region: 'eu-central-1' });
+    assert.match(root.trace_id, /^1-[0-9a-f]{8}-[0-9a-f]{24}$/);
+    assert.equal(root.http.request.url, 'http://api.example.test/api/items?limit=2');
+    assert.equal(root.http.request.user_agent, 'xray-test');
+    assert.equal(root.http.response.status, 200);
+    assert.equal(root.annotations.deployment, 'blue');
+    assert.equal(root.annotations.direction, 'ingress');
+    assert.equal(upstream.trace_id, root.trace_id);
+    assert.equal(upstream.parent_id, root.id);
+    assert.equal(upstream.annotations.direction, 'egress');
+    const propagated = Object.fromEntries(upstreamTraceHeaders[0].split(';').map((field) => field.split('=')));
+    assert.equal(propagated.Root, root.trace_id);
+    assert.equal(propagated.Parent, upstream.id);
+    assert.equal(propagated.Sampled, '1');
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 2);
+    assert.equal(proxy.counters.get('http.ingress.tracing.export_failure'), undefined);
+  } finally {
+    if (!stopped) await proxy.stop();
+    await closeUdpSocket(daemon);
+    await new Promise((resolve) => upstreamServer.close(resolve));
+  }
+});
+
+test('exports Zipkin HTTP protobuf spans with the configured endpoint version', async () => {
+  const collectorRequests = [];
+  const collector = createHttpServer((request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on('end', () => {
+      collectorRequests.push({ path: request.url, contentType: request.headers['content-type'], body: Buffer.concat(chunks) });
+      response.statusCode = 202;
+      response.end();
+    });
+  });
+  const collectorPort = await start(collector);
+  const upstream = createHttpServer((request, response) => response.end('protobuf-forwarded'));
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    random_sampling: { value: 100 },
+    provider: {
+      name: 'envoy.tracers.zipkin',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.ZipkinConfig',
+        collector_endpoint_version: 'HTTP_PROTO',
+        collector_cluster: 'zipkin-service',
+        collector_endpoint: '/spans',
+      },
+    },
+  };
+  const zipkinCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  zipkinCluster.name = 'zipkin-service';
+  zipkinCluster.load_assignment.cluster_name = 'zipkin-service';
+  zipkinCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(zipkinCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/protobuf?limit=2',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'protobuf-forwarded');
+    await proxy.stop();
+
+    assert.equal(collectorRequests.length, 1);
+    assert.equal(collectorRequests[0].path, '/spans');
+    assert.equal(collectorRequests[0].contentType, 'application/x-protobuf');
+    assert.ok(collectorRequests[0].body.length > 5);
+    assert.equal(collectorRequests[0].body[0], 0x0a);
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 1);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('exports sampled HTTP server spans to an OTLP gRPC cluster', async () => {
+  const exportedRequests = [];
+  const upstreamTraceparents = [];
+  const collector = createHttp2Server();
+  collector.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      exportedRequests.push({ path: headers[':path'], body: Buffer.concat(chunks) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(Buffer.from([0, 0, 0, 0, 0]));
+    });
+  });
+  const collectorPort = await start(collector);
+  const upstream = createHttpServer((request, response) => {
+    upstreamTraceparents.push(request.headers.traceparent);
+    response.end('forwarded');
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.codec_type = 'AUTO';
+  hcm.tracing = {
+    random_sampling: { value: 0 },
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        service_name: 'edge-gateway',
+        grpc_service: { envoy_grpc: { cluster_name: 'trace-service', authority: 'otel.example.test' } },
+      },
+    },
+  };
+  const apiRoute = hcm.route_config.virtual_hosts[0].routes[1];
+  const routeTraceId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  apiRoute.request_headers_to_add = [{
+    header: { key: 'traceparent', value: `00-${routeTraceId}-bbbbbbbbbbbbbbbb-00` },
+    append_action: 'OVERWRITE_IF_EXISTS_OR_ADD',
+  }];
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'trace-service';
+  traceCluster.http2_protocol_options = {};
+  traceCluster.load_assignment.cluster_name = 'trace-service';
+  traceCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(traceCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const parentTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const parentSpanId = '00f067aa0ba902b7';
+    const first = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: {
+        traceparent: `00-${parentTraceId}-${parentSpanId}-01`,
+        'x-client-trace-id': 'upstream-parent-request',
+      },
+    });
+    assert.equal(first.status, 200);
+    assert.equal(first.body, 'forwarded');
+    const second = await sendHttp2(listener.port, {
+      method: 'POST',
+      scheme: 'http',
+      authority: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'x-client-trace-id': 'client-request-trace' },
+    });
+    assert.equal(second.status, 200);
+    assert.equal(second.body, 'forwarded');
+    const unsampled = await sendHttp(listener.port, { host: 'api.example.test', path: '/health' });
+    assert.equal(unsampled.status, 204);
+    await proxy.stop();
+
+    assert.equal(exportedRequests.length, 2);
+    for (const exported of exportedRequests) {
+      assert.equal(exported.path, '/opentelemetry.proto.collector.trace.v1.TraceService/Export');
+      assert.equal(exported.body[0], 0);
+      const payload = exported.body.subarray(5).toString('latin1');
+      assert.match(payload, /service\.name/);
+      assert.match(payload, /edge-gateway/);
+      assert.match(payload, /ingress/);
+      assert.match(payload, /http\.response\.status_code/);
+    }
+    assert.ok(exportedRequests.some(({ body }) => body.includes(Buffer.from(parentTraceId, 'hex'))));
+    assert.equal(upstreamTraceparents.length, 2);
+    assert.ok(upstreamTraceparents.every((traceparent) => /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/i.test(traceparent)));
+    assert.ok(upstreamTraceparents.some((traceparent) => traceparent.startsWith(`00-${parentTraceId}-`)));
+    assert.ok(upstreamTraceparents.every((traceparent) => !traceparent.startsWith(`00-${routeTraceId}-`)));
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 2);
+    assert.equal(proxy.counters.get('http.ingress.tracing.export_failure'), undefined);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('applies route tracing sampling and operation overrides to HTTP spans', async () => {
+  const exportedRequests = [];
+  const collector = createHttp2Server();
+  collector.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      exportedRequests.push({ path: headers[':path'], body: Buffer.concat(chunks) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(Buffer.from([0, 0, 0, 0, 0]));
+    });
+  });
+  const collectorPort = await start(collector);
+  const bootstrap = httpBootstrap(collectorPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    random_sampling: { value: 0 },
+    operation: 'hcm-operation',
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        service_name: 'edge-gateway',
+        grpc_service: { envoy_grpc: { cluster_name: 'trace-service' } },
+      },
+    },
+  };
+  hcm.route_config.virtual_hosts[0].routes[0].tracing = {
+    random_sampling: { numerator: 100, denominator: 'HUNDRED' },
+    operation: '%REQ(:METHOD)% %PATH(NQ:PATH)%',
+  };
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'trace-service';
+  traceCluster.http2_protocol_options = {};
+  traceCluster.load_assignment.cluster_name = 'trace-service';
+  bootstrap.static_resources.clusters.push(traceCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, { host: 'api.example.test', path: '/health' });
+    assert.equal(response.status, 204);
+    await proxy.stop();
+
+    assert.equal(exportedRequests.length, 1);
+    const payload = exportedRequests[0].body.subarray(5).toString('latin1');
+    assert.match(payload, /GET \/health/);
+    assert.doesNotMatch(payload, /hcm-operation/);
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 1);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('exports one upstream client span per retry attempt and propagates each child context', async () => {
+  const exportedRequests = [];
+  const upstreamTraceparents = [];
+  const collector = createHttp2Server();
+  collector.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      exportedRequests.push({ path: headers[':path'], body: Buffer.concat(chunks) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(Buffer.from([0, 0, 0, 0, 0]));
+    });
+  });
+  const collectorPort = await start(collector);
+  let attempts = 0;
+  const upstream = createHttpServer((request, response) => {
+    upstreamTraceparents.push(request.headers.traceparent);
+    attempts += 1;
+    if (attempts === 1) {
+      response.statusCode = 503;
+      response.end('retry');
+      return;
+    }
+    response.end('forwarded');
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    random_sampling: { value: 100 },
+    spawn_upstream_span: { value: true },
+    upstream_operation: 'hcm %RESPONSE_CODE%',
+    custom_tags: [{ tag: 'trace.source', literal: { value: 'hcm' } }],
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        service_name: 'edge-gateway',
+        grpc_service: { envoy_grpc: { cluster_name: 'trace-service' } },
+      },
+    },
+  };
+  const apiRoute = hcm.route_config.virtual_hosts[0].routes.find((route) => route.route?.cluster === 'backend');
+  apiRoute.route.retry_policy = {
+    retry_on: '5xx',
+    num_retries: 1,
+    retry_back_off: { base_interval: '0.001s', max_interval: '0.001s' },
+  };
+  apiRoute.tracing = {
+    upstream_operation: 'route %RESPONSE_CODE%',
+    custom_tags: [{ tag: 'trace.source', literal: { value: 'route' } }],
+  };
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'trace-service';
+  traceCluster.http2_protocol_options = {};
+  traceCluster.load_assignment.cluster_name = 'trace-service';
+  traceCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(traceCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const externalParentSpanId = '00f067aa0ba902b7';
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { traceparent: `00-${traceId}-${externalParentSpanId}-01` },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'forwarded');
+    await proxy.stop();
+
+    assert.equal(attempts, 2);
+    assert.equal(exportedRequests.length, 3);
+    assert.equal(upstreamTraceparents.length, 2);
+    const spans = exportedRequests.map(({ body }) => decodeOtlpSpan(body));
+    const downstreamSpan = spans.find((span) => span.kind === 2);
+    const upstreamSpans = spans.filter((span) => span.kind === 3).sort((left, right) => {
+      const leftStatus = Number(left.name.split(' ').at(-1));
+      const rightStatus = Number(right.name.split(' ').at(-1));
+      return leftStatus - rightStatus;
+    });
+    assert.ok(downstreamSpan);
+    assert.equal(downstreamSpan.parentSpanId, externalParentSpanId);
+    assert.equal(upstreamSpans.length, 2);
+    assert.deepEqual(upstreamSpans.map((span) => span.name), ['route 200', 'route 503']);
+    for (const span of upstreamSpans) {
+      assert.equal(span.traceId, traceId);
+      assert.equal(span.parentSpanId, downstreamSpan.spanId);
+      assert.equal(span.attributes.get('trace.source'), 'route');
+      assert.equal(span.attributes.get('envoy.upstream_cluster'), 'backend');
+    }
+    assert.equal(upstreamSpans.find((span) => span.name === 'route 503').attributes.get('retry.count'), undefined);
+    assert.equal(upstreamSpans.find((span) => span.name === 'route 200').attributes.get('retry.count'), '1');
+    const propagatedSpanIds = upstreamTraceparents.map((value) => value.split('-')[2]);
+    assert.deepEqual(new Set(propagatedSpanIds), new Set(upstreamSpans.map((span) => span.spanId)));
+    assert.ok(upstreamTraceparents.every((value) => value.startsWith(`00-${traceId}-`)));
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 3);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('exports parent and upstream client spans for CONNECT and upgrade tunnels', async () => {
+  const exportedRequests = [];
+  const upstreamTraceparents = [];
+  const collector = createHttp2Server();
+  collector.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      exportedRequests.push({ path: headers[':path'], body: Buffer.concat(chunks) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(Buffer.from([0, 0, 0, 0, 0]));
+    });
+  });
+  const collectorPort = await start(collector);
+  const upstreamSockets = new Set();
+  const upstream = createHttpServer();
+  upstream.on('connect', (request, socket, head) => {
+    upstreamTraceparents.push(request.headers.traceparent);
+    upstreamSockets.add(socket);
+    socket.once('close', () => upstreamSockets.delete(socket));
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head.length > 0) socket.write(head);
+  });
+  upstream.on('upgrade', (request, socket, head) => {
+    upstreamTraceparents.push(request.headers.traceparent);
+    upstreamSockets.add(socket);
+    socket.once('close', () => upstreamSockets.delete(socket));
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+    if (head.length > 0) socket.write(head);
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.codec_type = 'AUTO';
+  hcm.http2_protocol_options = { allow_connect: true };
+  hcm.upgrade_configs = [{ upgrade_type: 'CONNECT' }, { upgrade_type: 'websocket' }];
+  hcm.tracing = {
+    random_sampling: { value: 100 },
+    spawn_upstream_span: { value: true },
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        service_name: 'edge-gateway',
+        grpc_service: { envoy_grpc: { cluster_name: 'trace-service' } },
+      },
+    },
+  };
+  hcm.route_config.virtual_hosts[0].domains = ['api.example.test', 'target.example.test:443'];
+  hcm.route_config.virtual_hosts[0].routes.unshift(
+    {
+      match: { connect_matcher: {} },
+      route: { cluster: 'backend', upgrade_configs: [{ upgrade_type: 'CONNECT' }] },
+    },
+    {
+      match: { path: '/ws' },
+      route: { cluster: 'backend', upgrade_configs: [{ upgrade_type: 'websocket' }] },
+    },
+  );
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'trace-service';
+  traceCluster.http2_protocol_options = {};
+  traceCluster.load_assignment.cluster_name = 'trace-service';
+  traceCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(traceCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const h2Sessions = [];
+  try {
+    const [listener] = await proxy.start();
+    for (const rawRequest of [
+      'CONNECT target.example.test:443 HTTP/1.1\r\nHost: target.example.test:443\r\n\r\n',
+      'GET /ws HTTP/1.1\r\nHost: api.example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+    ]) {
+      const tunnel = await openRawHttpConnection(listener.port, rawRequest);
+      assert.ok(tunnel.status === 200 || tunnel.status === 101);
+      tunnel.socket.destroy();
+    }
+    for (const options of [
+      { authority: 'target.example.test:443' },
+      { protocol: 'websocket', path: '/ws' },
+    ]) {
+      const tunnel = await openHttp2Tunnel(listener.port, options);
+      h2Sessions.push(tunnel.session);
+      assert.equal(tunnel.headers[':status'], 200);
+      tunnel.session.destroy();
+    }
+    await proxy.stop();
+
+    assert.equal(upstreamTraceparents.length, 4);
+    assert.equal(exportedRequests.length, 8);
+    const spans = exportedRequests.map(({ body }) => decodeOtlpSpan(body));
+    const serverSpans = spans.filter((span) => span.kind === 2);
+    const clientSpans = spans.filter((span) => span.kind === 3);
+    assert.equal(serverSpans.length, 4);
+    assert.equal(clientSpans.length, 4);
+    const serverSpanIds = new Set(serverSpans.map((span) => span.spanId));
+    for (const span of clientSpans) {
+      assert.ok(serverSpanIds.has(span.parentSpanId));
+      assert.equal(span.attributes.get('envoy.upstream_cluster'), 'backend');
+      assert.equal(span.attributes.get('error'), undefined);
+    }
+    const propagatedSpanIds = upstreamTraceparents.map((value) => value.split('-')[2]);
+    assert.deepEqual(new Set(propagatedSpanIds), new Set(clientSpans.map((span) => span.spanId)));
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 8);
+  } finally {
+    for (const session of h2Sessions) session.destroy();
+    await proxy.stop();
+    for (const socket of upstreamSockets) socket.destroy();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('exports upstream client spans for HTTP/1 and HTTP/2 tunnels over HTTP/2 upstreams', async () => {
+  const exportedRequests = [];
+  const upstreamTraceparents = [];
+  const collector = createHttp2Server();
+  collector.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      exportedRequests.push({ path: headers[':path'], body: Buffer.concat(chunks) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(Buffer.from([0, 0, 0, 0, 0]));
+    });
+  });
+  const collectorPort = await start(collector);
+  const upstreamStreams = new Set();
+  const upstreamSessions = new Set();
+  const upstream = createHttp2Server({ settings: { enableConnectProtocol: true } });
+  upstream.on('session', (session) => {
+    upstreamSessions.add(session);
+    session.once('close', () => upstreamSessions.delete(session));
+  });
+  upstream.on('stream', (stream, headers) => {
+    upstreamTraceparents.push(headers.traceparent);
+    upstreamStreams.add(stream);
+    stream.once('close', () => upstreamStreams.delete(stream));
+    stream.respond({ ':status': 200 });
+    stream.on('data', (chunk) => stream.write(chunk));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.codec_type = 'AUTO';
+  hcm.http2_protocol_options = { allow_connect: true };
+  hcm.upgrade_configs = [{ upgrade_type: 'CONNECT' }, { upgrade_type: 'websocket' }];
+  hcm.tracing = {
+    random_sampling: { value: 100 },
+    spawn_upstream_span: { value: true },
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        service_name: 'edge-gateway',
+        grpc_service: { envoy_grpc: { cluster_name: 'trace-service' } },
+      },
+    },
+  };
+  hcm.route_config.virtual_hosts[0].domains = ['api.example.test', 'target.example.test:443'];
+  hcm.route_config.virtual_hosts[0].routes.unshift(
+    {
+      match: { connect_matcher: {} },
+      route: { cluster: 'backend', upgrade_configs: [{ upgrade_type: 'CONNECT' }] },
+    },
+    {
+      match: { path: '/ws' },
+      route: { cluster: 'backend', upgrade_configs: [{ upgrade_type: 'websocket' }] },
+    },
+  );
+  bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'trace-service';
+  traceCluster.load_assignment.cluster_name = 'trace-service';
+  traceCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(traceCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let h2Session;
+  try {
+    const [listener] = await proxy.start();
+    const http1Tunnel = await openRawHttpConnection(listener.port,
+      'CONNECT target.example.test:443 HTTP/1.1\r\nHost: target.example.test:443\r\n\r\n');
+    assert.equal(http1Tunnel.status, 200);
+    http1Tunnel.socket.destroy();
+
+    const http2Tunnel = await openHttp2Tunnel(listener.port, { protocol: 'websocket', path: '/ws' });
+    h2Session = http2Tunnel.session;
+    assert.equal(http2Tunnel.headers[':status'], 200);
+    h2Session.destroy();
+    await proxy.stop();
+
+    assert.equal(upstreamTraceparents.length, 2);
+    assert.equal(exportedRequests.length, 4);
+    const spans = exportedRequests.map(({ body }) => decodeOtlpSpan(body));
+    const serverSpans = spans.filter((span) => span.kind === 2);
+    const clientSpans = spans.filter((span) => span.kind === 3);
+    assert.equal(serverSpans.length, 2);
+    assert.equal(clientSpans.length, 2);
+    const serverSpanIds = new Set(serverSpans.map((span) => span.spanId));
+    for (const span of clientSpans) {
+      assert.ok(serverSpanIds.has(span.parentSpanId));
+      assert.equal(span.attributes.get('error'), undefined, `${span.name} status=${span.attributes.get('http.response.status_code')}`);
+    }
+    const propagatedSpanIds = upstreamTraceparents.map((value) => value.split('-')[2]);
+    assert.deepEqual(new Set(propagatedSpanIds), new Set(clientSpans.map((span) => span.spanId)));
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 4);
+  } finally {
+    h2Session?.destroy();
+    await proxy.stop();
+    for (const stream of upstreamStreams) stream.destroy();
+    for (const session of upstreamSessions) session.destroy();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('exports HCM and route tracing custom tags with request and upstream metadata', async () => {
+  const exportedRequests = [];
+  const collector = createHttp2Server();
+  collector.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      exportedRequests.push({ path: headers[':path'], body: Buffer.concat(chunks) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(Buffer.from([0, 0, 0, 0, 0]));
+    });
+  });
+  const collectorPort = await start(collector);
+  const upstream = createHttpServer((_request, response) => response.end('ok'));
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    random_sampling: { value: 100 },
+    spawn_upstream_span: { value: true },
+    custom_tags: [
+      { tag: 'trace.origin', literal: { value: 'hcm-source' } },
+      { tag: 'request.header', request_header: { name: 'x-tenant', default_value: 'unknown' } },
+      {
+        tag: 'request.metadata',
+        metadata: {
+          kind: { request: {} },
+          metadata_key: { key: 'envoy.trace', path: [{ key: 'tenant' }] },
+        },
+      },
+      { tag: 'formatted.method', value: '%REQ(:METHOD)%-%UNKNOWN_OPERATOR%' },
+    ],
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        service_name: 'edge-gateway',
+        grpc_service: { envoy_grpc: { cluster_name: 'trace-service' } },
+      },
+    },
+  };
+  const apiRoute = hcm.route_config.virtual_hosts[0].routes[1];
+  apiRoute.metadata = { filter_metadata: { 'envoy.trace': { team: 'edge-team' } } };
+  apiRoute.tracing = {
+    custom_tags: [
+      { tag: 'trace.origin', literal: { value: 'route-source' } },
+      {
+        tag: 'route.team',
+        metadata: {
+          kind: { route: {} },
+          metadata_key: { key: 'envoy.trace', path: [{ key: 'team' }] },
+        },
+      },
+      {
+        tag: 'cluster.name',
+        metadata: {
+          kind: { cluster: {} },
+          metadata_key: { key: 'envoy.trace', path: [{ key: 'name' }] },
+        },
+      },
+      {
+        tag: 'host.zone',
+        metadata: {
+          kind: { host: {} },
+          metadata_key: { key: 'envoy.trace', path: [{ key: 'zone' }] },
+        },
+      },
+    ],
+  };
+  hcm.http_filters.splice(-1, 0, headerToMetadataFilter({
+    stat_prefix: 'trace',
+    request_rules: [{
+      header: 'x-tenant',
+      on_header_present: { metadata_namespace: 'envoy.trace', key: 'tenant' },
+    }],
+  }));
+  bootstrap.static_resources.clusters[0].metadata = {
+    filter_metadata: { 'envoy.trace': { name: 'backend-cluster' } },
+  };
+  bootstrap.static_resources.clusters[0].load_assignment.endpoints[0].lb_endpoints[0].metadata = {
+    filter_metadata: { 'envoy.trace': { zone: 'az1' } },
+  };
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'trace-service';
+  traceCluster.http2_protocol_options = {};
+  traceCluster.load_assignment.cluster_name = 'trace-service';
+  traceCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(traceCluster);
+
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'x-tenant': 'blue' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'ok');
+    await proxy.stop();
+
+    assert.equal(exportedRequests.length, 2);
+    const payloads = exportedRequests.map(({ body }) => body.subarray(5).toString('latin1'));
+    for (const payload of payloads) {
+      assert.match(payload, /trace\.origin[\s\S]*route-source/);
+      assert.doesNotMatch(payload, /hcm-source/);
+      assert.match(payload, /request\.header[\s\S]*blue/);
+      assert.match(payload, /request\.metadata[\s\S]*blue/);
+      assert.match(payload, /route\.team[\s\S]*edge-team/);
+      assert.match(payload, /cluster\.name[\s\S]*backend-cluster/);
+      assert.match(payload, /host\.zone[\s\S]*az1/);
+      assert.match(payload, /formatted\.method[\s\S]*POST-/);
+    }
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 2);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('keeps W3C trace context out of upstream requests when propagation is disabled', async () => {
+  const exportedRequests = [];
+  const upstreamHeaders = [];
+  const collector = createHttp2Server();
+  collector.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      exportedRequests.push({ path: headers[':path'], body: Buffer.concat(chunks) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(Buffer.from([0, 0, 0, 0, 0]));
+    });
+  });
+  const collectorPort = await start(collector);
+  const upstream = createHttpServer((request, response) => {
+    upstreamHeaders.push({ traceparent: request.headers.traceparent, tracestate: request.headers.tracestate });
+    response.end('forwarded');
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    no_context_propagation: true,
+    spawn_upstream_span: { value: true },
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        grpc_service: { envoy_grpc: { cluster_name: 'trace-service' } },
+      },
+    },
+  };
+  hcm.route_config.virtual_hosts[0].routes[1].request_headers_to_add = [
+    { header: { key: 'traceparent', value: '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01' }, append_action: 'OVERWRITE_IF_EXISTS_OR_ADD' },
+    { header: { key: 'tracestate', value: 'route=mutation' }, append_action: 'OVERWRITE_IF_EXISTS_OR_ADD' },
+  ];
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'trace-service';
+  traceCluster.http2_protocol_options = {};
+  traceCluster.load_assignment.cluster_name = 'trace-service';
+  traceCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = collectorPort;
+  bootstrap.static_resources.clusters.push(traceCluster);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const parentTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const parentSpanId = '00f067aa0ba902b7';
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: {
+        traceparent: `00-${parentTraceId}-${parentSpanId}-01`,
+        tracestate: 'congo=t61rcWkgMzE',
+      },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'forwarded');
+    await proxy.stop();
+
+    assert.deepEqual(upstreamHeaders, [{ traceparent: undefined, tracestate: undefined }]);
+    assert.equal(exportedRequests.length, 2);
+    assert.ok(exportedRequests.every(({ path }) => path === '/opentelemetry.proto.collector.trace.v1.TraceService/Export'));
+    assert.ok(exportedRequests.every(({ body }) => body.includes(Buffer.from(parentTraceId, 'hex'))));
+    assert.ok(exportedRequests.some(({ body }) => body.toString('latin1').includes('congo=t61rcWkgMzE')));
+    const spans = exportedRequests.map(({ body }) => decodeOtlpSpan(body));
+    const downstreamSpan = spans.find((span) => span.kind === 2);
+    const upstreamSpan = spans.find((span) => span.kind === 3);
+    assert.ok(downstreamSpan);
+    assert.ok(upstreamSpan);
+    assert.equal(upstreamSpan.parentSpanId, downstreamSpan.spanId);
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), 2);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+    await new Promise((resolve) => collector.close(resolve));
+  }
+});
+
+test('keeps HTTP responses available when the OTLP collector cannot be reached', async () => {
+  const unavailableCollectorPort = await reservePort();
+  const bootstrap = httpBootstrap(unavailableCollectorPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.tracing = {
+    random_sampling: { value: 100 },
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        grpc_service: { envoy_grpc: { cluster_name: 'backend' } },
+      },
+    },
+  };
+  bootstrap.static_resources.clusters[0].http2_protocol_options = {};
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, { host: 'api.example.test', path: '/health' });
+    assert.equal(response.status, 204);
+    await proxy.stop();
+    assert.equal(proxy.counters.get('http.ingress.tracing.spans_sent'), undefined);
+    assert.equal(proxy.counters.get('http.ingress.tracing.export_failure'), 1);
   } finally {
     await proxy.stop();
   }
@@ -14354,13 +15770,20 @@ test('records gRPC and Connect method message, status, and upstream latency stat
     assert.equal(unaryStats['cluster.backend.grpc.hello_world_Service.UnaryHello.success'], 1);
     assert.equal(unaryStats['cluster.backend.grpc.hello_world_Service.UnaryHello.total'], 1);
 
-    const latencyStatsResponse = await sendHttp(admin.port, {
-      path: '/stats?format=json&filter=hello_world_Service.SayHello.upstream_rq_time&usedonly',
-    });
-    const latencyStats = JSON.parse(latencyStatsResponse.body).stats[0].histograms.computed_quantiles;
-    assert.ok(latencyStats.some(({ name, values }) =>
-      name === 'cluster.backend.grpc.hello_world_Service.SayHello.upstream_rq_time'
-      && values.at(-1).cumulative > 0));
+    let latencyRecorded = false;
+    const latencyDeadline = Date.now() + 2_000;
+    while (!latencyRecorded && Date.now() < latencyDeadline) {
+      const latencyStatsResponse = await sendHttp(admin.port, {
+        path: '/stats?format=json&filter=hello_world_Service.SayHello.upstream_rq_time&usedonly',
+      });
+      const latencyStats = JSON.parse(latencyStatsResponse.body).stats.flatMap(({ histograms }) =>
+        histograms?.computed_quantiles ?? []);
+      latencyRecorded = latencyStats.some(({ name, values }) =>
+        name === 'cluster.backend.grpc.hello_world_Service.SayHello.upstream_rq_time'
+        && values.at(-1).cumulative !== null);
+      if (!latencyRecorded) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(latencyRecorded, 'the gRPC upstream latency histogram was not recorded');
   } finally {
     await proxy.stop();
     await new Promise((resolve) => upstream.close(resolve));
@@ -14891,6 +16314,506 @@ test('selects routes using Set-Metadata request values', async () => {
       host: 'api.example.test',
     });
     assert.equal(response.status, 202);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('authenticates API keys, forwards client identity, and hides header, query, and cookie credentials', async () => {
+  const received = [];
+  const upstream = createHttpServer((request, response) => {
+    request.once('end', () => {
+      received.push({
+        path: request.url,
+        apiKey: request.headers['x-api-key'] ?? null,
+        client: request.headers['x-client-id'] ?? null,
+        cookie: request.headers.cookie ?? null,
+      });
+      response.end('upstream');
+    });
+    request.resume();
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.http_filters.unshift(apiKeyAuthFilter({
+    credentials: [{ key: 'api-secret', client: 'service-client' }],
+    keySources: [
+      { header: 'X-API-Key' },
+      { query: 'token' },
+      { cookie: 'session' },
+    ],
+    forwarding: { header: 'X-Client-ID', hide_credentials: true },
+  }));
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+
+  try {
+    const [listener] = await proxy.start();
+    const accepted = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?token=api-secret&limit=2&token=duplicate',
+      host: 'api.example.test',
+      headers: {
+        'x-api-key': 'Bearer api-secret',
+        cookie: 'session=api-secret; theme=dark; session=duplicate',
+      },
+    });
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(received, [{
+      path: '/service/items?limit=2',
+      apiKey: null,
+      client: 'service-client',
+      cookie: 'theme=dark',
+    }]);
+
+    const unknown = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?limit=2',
+      host: 'api.example.test',
+      headers: { 'x-api-key': 'unknown-key' },
+    });
+    assert.equal(unknown.status, 401);
+    assert.equal(unknown.body, 'Client authentication failed.');
+    assert.equal(proxy.counters.get('http.ingress.api_key_auth.allowed'), 1);
+    assert.equal(proxy.counters.get('http.ingress.api_key_auth.unauthorized'), 1);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('authenticates and removes API keys on HTTP/2 downstream requests', async () => {
+  const received = [];
+  const upstream = createHttpServer((request, response) => {
+    request.once('end', () => {
+      received.push({
+        path: request.url,
+        apiKey: request.headers['x-api-key'] ?? null,
+        client: request.headers['x-client-id'] ?? null,
+      });
+      response.end('upstream');
+    });
+    request.resume();
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.codec_type = 'HTTP2';
+  hcm.http_filters.unshift(apiKeyAuthFilter({
+    credentials: [{ key: 'http2-secret', client: 'http2-client' }],
+    keySources: [{ header: 'x-api-key' }, { query: 'token' }],
+    forwarding: { header: 'x-client-id', hide_credentials: true },
+  }));
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp2(listener.port, {
+      scheme: 'http',
+      method: 'POST',
+      path: '/api/items?token=http2-secret&limit=2&keep=value',
+      headers: { 'x-api-key': 'http2-secret' },
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(received, [{
+      path: '/service/items?limit=2&keep=value',
+      apiKey: null,
+      client: 'http2-client',
+    }]);
+    assert.equal(proxy.counters.get('http.ingress.api_key_auth.allowed'), 1);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('uses API Key Auth per-route credentials and client allowlists and honors disabled routes', async () => {
+  const receivedClients = [];
+  const upstream = createHttpServer((request, response) => {
+    receivedClients.push(request.headers['x-client-id'] ?? null);
+    response.end('upstream');
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.http_filters.unshift(apiKeyAuthFilter({
+    credentials: [{ key: 'base-secret', client: 'base-client' }],
+    keySources: [{ header: 'x-api-key' }],
+    forwarding: { header: 'x-client-id', hide_credentials: false },
+  }));
+  const virtualHost = hcm.route_config.virtual_hosts[0];
+  const routeConfig = (key, client, allowedClients) => ({
+    '@type': 'type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute',
+    credentials: [{ key, client }],
+    key_sources: [{ header: 'x-route-key' }],
+    allowed_clients: allowedClients,
+  });
+  const disabledConfig = {
+    '@type': 'type.googleapis.com/envoy.config.route.v3.FilterConfig',
+    disabled: true,
+  };
+  virtualHost.routes.unshift(
+    {
+      match: { prefix: '/public' },
+      route: { cluster: 'backend' },
+      typed_per_filter_config: { 'envoy.filters.http.api_key_auth': disabledConfig },
+    },
+    {
+      match: { prefix: '/restricted' },
+      route: { cluster: 'backend' },
+      typed_per_filter_config: {
+        'envoy.filters.http.api_key_auth': routeConfig('route-secret', 'route-client', ['other-client']),
+      },
+    },
+    {
+      match: { prefix: '/plain' },
+      route: { cluster: 'backend' },
+    },
+  );
+  const apiRoute = virtualHost.routes.find((route) => route.match.prefix === '/api');
+  apiRoute.typed_per_filter_config = {
+    'envoy.filters.http.api_key_auth': routeConfig('route-secret', 'route-client', ['route-client']),
+  };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+
+  try {
+    const [listener] = await proxy.start();
+    const routeAccepted = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?limit=2',
+      host: 'api.example.test',
+      headers: { 'x-route-key': 'route-secret' },
+    });
+    assert.equal(routeAccepted.status, 200);
+
+    const defaultCredentialRejected = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?limit=2',
+      host: 'api.example.test',
+      headers: { 'x-api-key': 'base-secret' },
+    });
+    assert.equal(defaultCredentialRejected.status, 401);
+
+    const forbidden = await sendHttp(listener.port, {
+      path: '/restricted/items',
+      host: 'api.example.test',
+      headers: { 'x-route-key': 'route-secret' },
+    });
+    assert.equal(forbidden.status, 403);
+    assert.equal(forbidden.body, 'Client is forbidden.');
+
+    const disabled = await sendHttp(listener.port, { path: '/public/items', host: 'api.example.test' });
+    assert.equal(disabled.status, 200);
+    const defaultAllowed = await sendHttp(listener.port, {
+      path: '/plain/items',
+      host: 'api.example.test',
+      headers: { 'x-api-key': 'base-secret' },
+    });
+    assert.equal(defaultAllowed.status, 200);
+    assert.deepEqual(receivedClients, ['route-client', null, 'base-client']);
+    assert.equal(proxy.counters.get('http.ingress.api_key_auth.allowed'), 2);
+    assert.equal(proxy.counters.get('http.ingress.api_key_auth.unauthorized'), 1);
+    assert.equal(proxy.counters.get('http.ingress.api_key_auth.forbidden'), 1);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('removes API credentials safely from pathless HTTP CONNECT requests', async () => {
+  const received = [];
+  const upstream = createHttpServer();
+  upstream.on('connect', (request, socket) => {
+    received.push({
+      apiKey: request.headers['x-api-key'] ?? null,
+      client: request.headers['x-client-id'] ?? null,
+    });
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    socket.resume();
+    socket.once('end', () => socket.end());
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.http_filters.unshift(apiKeyAuthFilter({
+    credentials: [{ key: 'connect-secret', client: 'tunnel-client' }],
+    keySources: [{ header: 'x-api-key' }, { query: 'token' }],
+    forwarding: { header: 'x-client-id', hide_credentials: true },
+  }));
+  hcm.upgrade_configs = [{ upgrade_type: 'CONNECT' }];
+  const virtualHost = hcm.route_config.virtual_hosts[0];
+  virtualHost.domains = ['target.example.test:443'];
+  virtualHost.routes.unshift({
+    match: { connect_matcher: {} },
+    route: { cluster: 'backend', upgrade_configs: [{ upgrade_type: 'CONNECT' }] },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+
+  try {
+    const [listener] = await proxy.start();
+    const response = await new Promise((resolve, reject) => {
+      const request = httpRequest({
+        hostname: '127.0.0.1',
+        port: listener.port,
+        method: 'CONNECT',
+        path: 'target.example.test:443',
+        headers: { host: 'target.example.test:443', 'x-api-key': 'connect-secret' },
+      });
+      const timeout = setTimeout(() => {
+        request.destroy();
+        reject(new Error('API Key Auth CONNECT test timed out'));
+      }, 1_000);
+      request.once('connect', (incoming, socket) => {
+        clearTimeout(timeout);
+        socket.destroy();
+        resolve(incoming.statusCode);
+      });
+      request.once('error', (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      });
+      request.end();
+    });
+    assert.equal(response, 200);
+    assert.deepEqual(received, [{ apiKey: null, client: 'tunnel-client' }]);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('enforces Basic Auth, forwards the username, and emits dynamic metadata for routing', async () => {
+  const received = [];
+  const upstream = createHttpServer((request, response) => {
+    request.once('end', () => {
+      received.push({
+        user: request.headers['x-authenticated-user'],
+        route: request.headers['x-auth-route'],
+      });
+      response.end('upstream');
+    });
+    request.resume();
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const digest = createHash('sha1').update('correct horse').digest('base64');
+  hcm.http_filters.unshift(basicAuthFilter(`alice:{SHA}${digest}`, {
+    forward_username_header: 'x-authenticated-user',
+    emit_dynamic_metadata: true,
+    realm: 'gateway',
+  }));
+  hcm.route_config.virtual_hosts[0].routes.unshift({
+    match: {
+      prefix: '/api',
+      dynamic_metadata: [{
+        filter: 'envoy.filters.http.basic_auth',
+        path: [{ key: 'username' }],
+        value: { string_match: { exact: 'alice' } },
+      }],
+    },
+    route: { cluster: 'backend' },
+    request_headers_to_add: [{ header: { key: 'x-auth-route', value: 'matched' } }],
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+
+  try {
+    const [listener] = await proxy.start();
+    const missing = await sendHttp(listener.port, { path: '/api/items', host: 'api.example.test' });
+    assert.equal(missing.status, 401);
+    assert.equal(missing.body, 'User authentication failed. Missing username and password.');
+    assert.equal(missing.headers['www-authenticate'], 'Basic realm="gateway"');
+
+    const wrongScheme = await sendHttp(listener.port, {
+      path: '/api/items',
+      host: 'api.example.test',
+      headers: { authorization: 'Bearer token' },
+    });
+    assert.equal(wrongScheme.status, 401);
+    assert.equal(wrongScheme.body, "User authentication failed. Expected 'Basic' authentication scheme.");
+
+    const wrongPassword = await sendHttp(listener.port, {
+      path: '/api/items',
+      host: 'api.example.test',
+      headers: { authorization: basicAuthToken('alice', 'wrong') },
+    });
+    assert.equal(wrongPassword.status, 401);
+    assert.equal(wrongPassword.body, 'User authentication failed. Invalid username/password combination.');
+
+    const allowed = await sendHttp(listener.port, {
+      path: '/api/items',
+      host: 'api.example.test',
+      headers: { authorization: basicAuthToken('alice', 'correct horse') },
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.body, 'upstream');
+    assert.deepEqual(received, [{ user: 'alice', route: 'matched' }]);
+    assert.equal(proxy.counters.get('http.ingress.basic_auth.denied'), 3);
+    assert.equal(proxy.counters.get('http.ingress.basic_auth.allowed'), 1);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('uses Basic Auth per-route users and realm and respects disabled and allow-missing settings', async () => {
+  const receivedUsers = [];
+  const upstream = createHttpServer((request, response) => {
+    request.once('end', () => {
+      receivedUsers.push(request.headers['x-authenticated-user']);
+      response.end('upstream');
+    });
+    request.resume();
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const baseUsers = `alice:{SHA}${createHash('sha1').update('base-pass').digest('base64')}`;
+  const routeUsers = `bob:{SHA}${createHash('sha1').update('route-pass').digest('base64')}`;
+  hcm.http_filters.unshift(basicAuthFilter(baseUsers, { forward_username_header: 'x-authenticated-user' }));
+  const virtualHost = hcm.route_config.virtual_hosts[0];
+  const apiRoute = virtualHost.routes.find((route) => route.match.prefix === '/api');
+  apiRoute.typed_per_filter_config = {
+    'envoy.filters.http.basic_auth': {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute',
+      users: { inline_string: routeUsers },
+      realm: 'private area',
+    },
+  };
+  virtualHost.routes.unshift({
+    match: { prefix: '/public' },
+    route: { cluster: 'backend' },
+    typed_per_filter_config: {
+      'envoy.filters.http.basic_auth': {
+        '@type': 'type.googleapis.com/envoy.config.route.v3.FilterConfig',
+        disabled: true,
+      },
+    },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+
+  try {
+    const [listener] = await proxy.start();
+    const routeAccepted = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?limit=2',
+      host: 'api.example.test',
+      headers: { authorization: basicAuthToken('bob', 'route-pass') },
+    });
+    assert.equal(routeAccepted.status, 200);
+    assert.deepEqual(receivedUsers, ['bob']);
+
+    const routeRejected = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?limit=2',
+      host: 'api.example.test',
+      headers: { authorization: basicAuthToken('alice', 'base-pass') },
+    });
+    assert.equal(routeRejected.status, 401);
+    assert.equal(routeRejected.headers['www-authenticate'], 'Basic realm="private area"');
+
+    const disabled = await sendHttp(listener.port, { path: '/public/items', host: 'api.example.test' });
+    assert.equal(disabled.status, 200);
+
+    const allowMissingBootstrap = structuredClone(bootstrap);
+    const authConfig = allowMissingBootstrap.static_resources.listeners[0].filter_chains[0].filters[0]
+      .typed_config.http_filters.find((filter) => filter.name === 'envoy.filters.http.basic_auth').typed_config;
+    authConfig.allow_missing = true;
+    const allowMissingProxy = new EnvoyProxy(normalizeBootstrap(allowMissingBootstrap));
+    try {
+      const [allowMissingListener] = await allowMissingProxy.start();
+      const missing = await sendHttp(allowMissingListener.port, { method: 'POST', path: '/api/items?limit=2', host: 'api.example.test' });
+      assert.equal(missing.status, 200);
+      const nonBasic = await sendHttp(allowMissingListener.port, {
+        method: 'POST',
+        path: '/api/items?limit=2',
+        host: 'api.example.test',
+        headers: { authorization: 'Bearer token' },
+      });
+      assert.equal(nonBasic.status, 200);
+      const invalidBasic = await sendHttp(allowMissingListener.port, {
+        method: 'POST',
+        path: '/api/items?limit=2',
+        host: 'api.example.test',
+        headers: { authorization: basicAuthToken('bob', 'wrong') },
+      });
+      assert.equal(invalidBasic.status, 401);
+      const publicMissing = await sendHttp(allowMissingListener.port, { path: '/public/items', host: 'api.example.test' });
+      assert.equal(publicMissing.status, 200);
+    } finally {
+      await allowMissingProxy.stop();
+    }
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('builds the default Basic Auth realm from the original request URI and escapes configured realms', async () => {
+  const upstream = createHttpServer((_request, response) => response.end('upstream'));
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const digest = createHash('sha1').update('secret').digest('base64');
+  hcm.http_filters.unshift(basicAuthFilter(`alice:{SHA}${digest}`));
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const fallbackRealm = await sendHttp(listener.port, {
+      path: '/private?scope=blue',
+      host: 'api.example.test',
+    });
+    assert.equal(fallbackRealm.status, 401);
+    assert.equal(fallbackRealm.headers['www-authenticate'], 'Basic realm="http://api.example.test/private?scope=blue"');
+
+    const escapedBootstrap = structuredClone(bootstrap);
+    escapedBootstrap.static_resources.listeners[0].filter_chains[0].filters[0]
+      .typed_config.http_filters[0].typed_config.realm = 'ops "blue"\\zone';
+    const escapedProxy = new EnvoyProxy(normalizeBootstrap(escapedBootstrap));
+    try {
+      const [escapedListener] = await escapedProxy.start();
+      const escaped = await sendHttp(escapedListener.port, {
+        path: '/private',
+        host: 'api.example.test',
+      });
+      assert.equal(escaped.headers['www-authenticate'], 'Basic realm="ops \\"blue\\"\\\\zone"');
+    } finally {
+      await escapedProxy.stop();
+    }
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('runs only reached response filters for Basic Auth local replies', async () => {
+  const upstream = createHttpServer((_request, response) => response.end('upstream'));
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const digest = createHash('sha1').update('secret').digest('base64');
+  const responseHeaderFilter = (name) => ({
+    name: 'envoy.filters.http.header_mutation',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation',
+      mutations: {
+        response_mutations: [{ append: { header: { key: name, value: 'yes' } } }],
+      },
+    },
+  });
+  hcm.http_filters.unshift(
+    responseHeaderFilter('x-before-basic-auth'),
+    basicAuthFilter(`alice:{SHA}${digest}`),
+    responseHeaderFilter('x-after-basic-auth'),
+  );
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const denied = await sendHttp(listener.port, { path: '/private', host: 'api.example.test' });
+    assert.equal(denied.status, 401);
+    assert.equal(denied.headers['x-before-basic-auth'], 'yes');
+    assert.equal(denied.headers['x-after-basic-auth'], undefined);
   } finally {
     await proxy.stop();
     await new Promise((resolve) => upstream.close(resolve));
@@ -15664,6 +17587,587 @@ test('uses upstream TLS credentials with HTTP/1.1 clusters', async () => {
     assert.equal(upstreamCipher, 'TLS_AES_256_GCM_SHA384');
   } finally {
     await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('forwards downstream addresses with upstream PROXY protocol over HTTP/1', async () => {
+  const upstream = createHttpServer((_request, response) => response.end('http1-proxy-ok'));
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const bootstrap = httpBootstrap(bridge.port);
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V1');
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    const sourcePort = await reserveClientSourcePort();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?limit=2',
+      host: 'api.example.test',
+      localPort: sourcePort,
+      body: 'proxy protocol payload',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'http1-proxy-ok');
+    assert.equal(bridge.headers.length, 1);
+    assert.deepEqual(bridge.headers[0].toString().trim().split(' '), [
+      'PROXY',
+      'TCP4',
+      '127.0.0.1',
+      '127.0.0.1',
+      String(sourcePort),
+      String(listener.port),
+    ]);
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    if (!stopped) await proxy.stop();
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('encodes upstream PROXY v2 added TLVs with endpoint values taking precedence', async () => {
+  const upstream = createHttpServer((_request, response) => response.end('proxy-tlv-ok'));
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const bootstrap = httpBootstrap(bridge.port);
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V2', undefined, {
+    added_tlvs: [
+      { type: 224, value: Buffer.from('configured').toString('base64') },
+      { type: 225, value: Buffer.from('cluster-only').toString('base64') },
+    ],
+  });
+  bootstrap.static_resources.clusters[0].load_assignment.endpoints[0].lb_endpoints[0].metadata = {
+    typed_filter_metadata: {
+      'envoy.transport_sockets.proxy_protocol': {
+        '@type': 'type.googleapis.com/envoy.config.core.v3.PerHostConfig',
+        added_tlvs: [
+          { type: 224, value: Buffer.from('endpoint').toString('base64') },
+          { type: 226, value: Buffer.from('endpoint-only').toString('base64') },
+        ],
+      },
+    },
+  };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?limit=2',
+      host: 'api.example.test',
+      body: 'proxy-tlv-payload',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'proxy-tlv-ok');
+    assert.equal(bridge.headers.length, 1);
+    assert.deepEqual(proxyProtocolV2Tlvs(bridge.headers[0]).map(({ type, value }) => [type, value.toString()]), [
+      [224, 'endpoint'],
+      [226, 'endpoint-only'],
+      [225, 'cluster-only'],
+    ]);
+    assert.equal(bridge.headers[0].readUInt16BE(14), 12 + 3 + 8 + 3 + 13 + 3 + 12);
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    if (!stopped) await proxy.stop();
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('formats upstream PROXY TLVs with request values and keeps HTTP pools aligned', async () => {
+  for (const protocol of ['HTTP1', 'HTTP2']) {
+    const upstream = protocol === 'HTTP1'
+      ? createHttpServer((_request, response) => response.end('dynamic-http-proxy-ok'))
+      : createHttp2Server((_request, response) => response.end('dynamic-http-proxy-ok'));
+    const bridge = await startProxyProtocolBridge(await start(upstream));
+    const bootstrap = httpBootstrap(bridge.port);
+    if (protocol === 'HTTP2') bootstrap.static_resources.clusters[0].http2_protocol_options = {};
+    addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V2', undefined, {
+      added_tlvs: [
+        {
+          type: 224,
+          format_string: {
+            text_format: '%REQ(x-format-key)%|%UPSTREAM_CLUSTER%|%UPSTREAM_HOST%',
+          },
+        },
+      ],
+    });
+    const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+    let stopped = false;
+    try {
+      const [listener] = await proxy.start();
+      for (const value of ['first-stream', 'second-stream']) {
+        const response = await sendHttp(listener.port, {
+          method: 'POST',
+          path: '/api/items?limit=2',
+          host: 'api.example.test',
+          headers: { 'x-format-key': value },
+        });
+        assert.equal(response.status, 200);
+        assert.equal(response.body, 'dynamic-http-proxy-ok');
+      }
+      assert.equal(bridge.headers.length, 2, protocol);
+      assert.deepEqual(bridge.headers.map((header) =>
+        proxyProtocolV2Tlvs(header).map(({ type, value }) => [type, value.toString()])), [
+        [[224, `first-stream|backend|127.0.0.1:${bridge.port}`]],
+        [[224, `second-stream|backend|127.0.0.1:${bridge.port}`]],
+      ], protocol);
+      await proxy.stop();
+      stopped = true;
+    } finally {
+      if (!stopped) await proxy.stop();
+      await bridge.close();
+      await new Promise((resolve) => upstream.close(resolve));
+    }
+  }
+});
+
+test('parses downstream PROXY v2 addresses and forwards selected TLVs upstream', async () => {
+  const upstream = createTcpServer((socket) => socket.pipe(socket));
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const bootstrap = tcpBootstrap(bridge.port);
+  const listenerConfig = bootstrap.static_resources.listeners[0];
+  listenerConfig.listener_filters = [{
+    name: 'envoy.filters.listener.proxy_protocol',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol',
+      pass_through_tlvs: { match_type: 'INCLUDE_ALL' },
+    },
+  }];
+  listenerConfig.filter_chains[0].filter_chain_match = {
+    destination_port: 443,
+    prefix_ranges: [{ address_prefix: '198.51.100.0', prefix_len: 24 }],
+    direct_source_prefix_ranges: [{ address_prefix: '127.0.0.0', prefix_len: 8 }],
+    source_prefix_ranges: [{ address_prefix: '203.0.113.0', prefix_len: 24 }],
+    source_ports: [41234],
+  };
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V2', undefined, {
+    pass_through_tlvs: { match_type: 'INCLUDE', tlv_type: [224] },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let client;
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    client = connect(listener.port, '127.0.0.1');
+    await once(client, 'connect');
+    const response = once(client, 'data');
+    const header = inboundProxyProtocolV2Header({
+      sourceAddress: '203.0.113.7',
+      destinationAddress: '198.51.100.9',
+      sourcePort: 41234,
+      destinationPort: 443,
+      tlvs: [
+        { type: 224, value: Buffer.from([0xa1, 0xb2]) },
+        { type: 225, value: Buffer.from('filtered') },
+      ],
+    });
+    client.write(Buffer.concat([header, Buffer.from('proxy-addressed payload')]));
+    const [payload] = await response;
+    assert.equal(payload.toString(), 'proxy-addressed payload');
+    assert.equal(bridge.headers.length, 1);
+    assert.equal(bridge.headers[0].subarray(16, 20).toString('hex'), 'cb007107');
+    assert.equal(bridge.headers[0].subarray(20, 24).toString('hex'), 'c6336409');
+    assert.equal(bridge.headers[0].readUInt16BE(24), 41234);
+    assert.equal(bridge.headers[0].readUInt16BE(26), 443);
+    assert.deepEqual(proxyProtocolV2Tlvs(bridge.headers[0]).map(({ type, value }) => [type, value.toString('hex')]), [
+      [224, 'a1b2'],
+    ]);
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    client?.destroy();
+    if (!stopped) await proxy.stop();
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('merges TCP proxy TLVs with downstream PROXY state using each configured policy', async () => {
+  const upstream = createTcpServer((socket) => socket.pipe(socket));
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const cases = [
+    {
+      policy: 'ADD_IF_ABSENT',
+      expected: [[224, 'downstream'], [225, 'downstream-only']],
+    },
+    {
+      policy: 'OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD',
+      expected: [[224, 'configured'], [226, 'configured-only'], [225, 'downstream-only']],
+    },
+    {
+      policy: 'APPEND_IF_EXISTS_OR_ADD',
+      expected: [[224, 'downstream'], [225, 'downstream-only'], [224, 'configured'], [226, 'configured-only']],
+    },
+  ];
+  try {
+    for (const { policy, expected } of cases) {
+      const bootstrap = tcpBootstrap(bridge.port);
+      const listenerConfig = bootstrap.static_resources.listeners[0];
+      listenerConfig.listener_filters = [{
+        name: 'envoy.filters.listener.proxy_protocol',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol',
+          pass_through_tlvs: { match_type: 'INCLUDE_ALL' },
+        },
+      }];
+      const tcpConfig = listenerConfig.filter_chains[0].filters[0].typed_config;
+      tcpConfig.proxy_protocol_tlvs = [
+        { type: 224, value: Buffer.from('configured').toString('base64') },
+        { type: 226, value: Buffer.from('configured-only').toString('base64') },
+      ];
+      tcpConfig.proxy_protocol_tlv_merge_policy = policy;
+      addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V2', undefined, {
+        pass_through_tlvs: { match_type: 'INCLUDE_ALL' },
+      });
+      const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+      let client;
+      let proxyStopped = false;
+      try {
+        const [listener] = await proxy.start();
+        client = connect(listener.port, '127.0.0.1');
+        await once(client, 'connect');
+        const response = once(client, 'data');
+        const header = inboundProxyProtocolV2Header({
+          sourceAddress: '203.0.113.7',
+          destinationAddress: '198.51.100.9',
+          sourcePort: 41234,
+          destinationPort: 443,
+          tlvs: [
+            { type: 224, value: Buffer.from('downstream') },
+            { type: 225, value: Buffer.from('downstream-only') },
+          ],
+        });
+        client.write(Buffer.concat([header, Buffer.from('tcp-tlv-payload')]));
+        const [payload] = await response;
+        assert.equal(payload.toString(), 'tcp-tlv-payload');
+        assert.deepEqual(
+          proxyProtocolV2Tlvs(bridge.headers.at(-1)).map(({ type, value }) => [type, value.toString()]),
+          expected,
+          policy,
+        );
+        await proxy.stop();
+        proxyStopped = true;
+      } finally {
+        client?.destroy();
+        if (!proxyStopped) await proxy.stop();
+      }
+    }
+  } finally {
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('formats TCP and upstream PROXY TLVs from the selected stream and endpoint', async () => {
+  const upstream = createTcpServer((socket) => socket.pipe(socket));
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const bootstrap = tcpBootstrap(bridge.port);
+  bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.proxy_protocol_tlvs = [
+    {
+      type: 224,
+      format_string: {
+        text_format: '%DOWNSTREAM_REMOTE_ADDRESS%|%UPSTREAM_CLUSTER%|%UPSTREAM_HOST%',
+      },
+    },
+  ];
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V2', undefined, {
+    added_tlvs: [
+      {
+        type: 225,
+        format_string: {
+          json_format: { cluster: '%UPSTREAM_CLUSTER%', host: '%UPSTREAM_HOST%' },
+        },
+      },
+    ],
+    pass_through_tlvs: { match_type: 'INCLUDE_ALL' },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let client;
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    client = connect(listener.port, '127.0.0.1');
+    await once(client, 'connect');
+    const response = once(client, 'data');
+    client.write('dynamic-proxy-tlv-payload');
+    const [payload] = await response;
+    assert.equal(payload.toString(), 'dynamic-proxy-tlv-payload');
+    assert.deepEqual(proxyProtocolV2Tlvs(bridge.headers[0]).map(({ type, value }) => [type, value.toString()]), [
+      [225, JSON.stringify({ cluster: 'backend', host: `127.0.0.1:${bridge.port}` })],
+      [224, `127.0.0.1:${client.localPort}|backend|127.0.0.1:${bridge.port}`],
+    ]);
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    client?.destroy();
+    if (!stopped) await proxy.stop();
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('reads PROXY v2 before TLS and carries selected TLVs through the TLS socket', async () => {
+  const certificate = await readFile(new URL('./fixtures/server.crt', import.meta.url), 'utf8');
+  const privateKey = await readFile(new URL('./fixtures/server.key', import.meta.url), 'utf8');
+  const upstream = createHttpServer((_request, response) => response.end('proxy-tls-ok'));
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const bootstrap = httpBootstrap(bridge.port);
+  const listenerConfig = bootstrap.static_resources.listeners[0];
+  addTlsTransportSocketToChain(listenerConfig.filter_chains[0], { inline_string: certificate }, { inline_string: privateKey });
+  listenerConfig.listener_filters = [{
+    name: 'envoy.filters.listener.proxy_protocol',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol',
+      pass_through_tlvs: { match_type: 'INCLUDE_ALL' },
+    },
+  }, {
+    name: 'envoy.filters.listener.tls_inspector',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector',
+    },
+  }];
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V2', undefined, {
+    pass_through_tlvs: { match_type: 'INCLUDE', tlv_type: [224] },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let rawSocket;
+  let tlsSocket;
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    rawSocket = connect(listener.port, '127.0.0.1');
+    await once(rawSocket, 'connect');
+    const header = inboundProxyProtocolV2Header({
+      sourceAddress: '203.0.113.7',
+      destinationAddress: '198.51.100.9',
+      sourcePort: 41234,
+      destinationPort: 443,
+      tlvs: [{ type: 224, value: Buffer.from('tls-selected') }],
+    });
+    await new Promise((resolve, reject) => rawSocket.write(header, (error) => error ? reject(error) : resolve()));
+    tlsSocket = tlsConnect({ socket: rawSocket, rejectUnauthorized: false, servername: 'api.example.test', ALPNProtocols: ['http/1.1'] });
+    await once(tlsSocket, 'secureConnect');
+    const response = once(tlsSocket, 'data');
+    tlsSocket.write('POST /api/items?limit=2 HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    const [responseBytes] = await response;
+    assert.match(responseBytes.toString(), /^HTTP\/1\.1 200/);
+    assert.match(responseBytes.toString(), /proxy-tls-ok/);
+    assert.equal(bridge.headers.length, 1);
+    assert.equal(bridge.headers[0].subarray(16, 20).toString('hex'), 'cb007107');
+    assert.equal(bridge.headers[0].subarray(20, 24).toString('hex'), 'c6336409');
+    assert.deepEqual(proxyProtocolV2Tlvs(bridge.headers[0]).map(({ type, value }) => [type, value.toString()]), [
+      [224, 'tls-selected'],
+    ]);
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    tlsSocket?.destroy();
+    rawSocket?.destroy();
+    if (!stopped) await proxy.stop();
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('partitions upstream HTTP/2 PROXY protocol sessions by downstream address', async () => {
+  const upstream = createHttp2Server();
+  upstream.on('stream', (stream) => {
+    stream.respond({ ':status': 200 });
+    stream.end('http2-proxy-ok');
+  });
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const bootstrap = httpBootstrap(bridge.port);
+  bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.codec_type = 'HTTP2';
+  bootstrap.static_resources.clusters[0].http2_protocol_options = {};
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V2');
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    const firstSourcePort = await reserveClientSourcePort();
+    const secondSourcePort = await reserveClientSourcePort();
+    for (const localPort of [firstSourcePort, secondSourcePort]) {
+      const response = await sendHttp2(listener.port, {
+        scheme: 'http',
+        method: 'POST',
+        path: '/api/items?limit=2',
+        localPort,
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.body, 'http2-proxy-ok');
+    }
+    assert.equal(bridge.headers.length, 2);
+    const sourcePorts = bridge.headers.map((header) => header.readUInt16BE(24));
+    assert.deepEqual(sourcePorts, [firstSourcePort, secondSourcePort]);
+    for (const header of bridge.headers) {
+      assert.equal(header.subarray(0, 12).toString('hex'), '0d0a0d0a000d0a515549540a');
+      assert.equal(header[12], 0x21);
+      assert.equal(header[13], 0x11);
+      assert.equal(header.readUInt16BE(14), 12);
+      assert.deepEqual([...header.subarray(16, 20)], [127, 0, 0, 1]);
+      assert.deepEqual([...header.subarray(20, 24)], [127, 0, 0, 1]);
+      assert.equal(header.readUInt16BE(26), listener.port);
+    }
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    if (!stopped) await proxy.stop();
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('sends upstream PROXY protocol before the TLS handshake', async () => {
+  const certificate = await readFile(new URL('./fixtures/server.crt', import.meta.url), 'utf8');
+  const privateKey = await readFile(new URL('./fixtures/server.key', import.meta.url), 'utf8');
+  const upstream = createHttpsServer({ cert: certificate, key: privateKey }, (_request, response) => {
+    response.end('tls-proxy-ok');
+  });
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const bootstrap = httpBootstrap(bridge.port);
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V1', {
+    name: 'envoy.transport_sockets.tls',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext',
+      sni: 'localhost',
+      common_tls_context: {
+        validation_context: { trusted_ca: { inline_string: certificate } },
+        alpn_protocols: ['http/1.1'],
+      },
+    },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      path: '/api/items?limit=2',
+      host: 'api.example.test',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'tls-proxy-ok');
+    assert.equal(bridge.headers.length, 1);
+    assert.match(bridge.headers[0].toString(), /^PROXY TCP4 /);
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    if (!stopped) await proxy.stop();
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('sends upstream PROXY protocol before an HTTP/2 TLS handshake', async () => {
+  const certificate = await readFile(new URL('./fixtures/server.crt', import.meta.url), 'utf8');
+  const privateKey = await readFile(new URL('./fixtures/server.key', import.meta.url), 'utf8');
+  const upstream = createSecureHttp2Server({
+    cert: certificate,
+    key: privateKey,
+    allowHTTP1: false,
+  });
+  upstream.on('stream', (stream) => {
+    stream.respond({ ':status': 200 });
+    stream.end('h2-tls-proxy-ok');
+  });
+  const upstreamPort = await start(upstream);
+  const bridge = await startProxyProtocolBridge(upstreamPort);
+  const bootstrap = httpBootstrap(bridge.port);
+  bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.codec_type = 'HTTP2';
+  bootstrap.static_resources.clusters[0].http2_protocol_options = {};
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V2', {
+    name: 'envoy.transport_sockets.tls',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext',
+      sni: 'localhost',
+      common_tls_context: {
+        validation_context: { trusted_ca: { inline_string: certificate } },
+        alpn_protocols: ['h2'],
+      },
+    },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let stopped = false;
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp2(listener.port, {
+      scheme: 'http',
+      method: 'POST',
+      path: '/api/items?limit=2',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, 'h2-tls-proxy-ok');
+    assert.equal(bridge.headers.length, 1);
+    assert.equal(bridge.headers[0][12], 0x21);
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    if (!stopped) await proxy.stop();
+    await bridge.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('forwards TCP streams with an upstream PROXY protocol header', async () => {
+  const receivedHeaders = [];
+  const upstream = createTcpServer((socket) => {
+    let input = Buffer.alloc(0);
+    let parsed = false;
+    socket.on('data', (chunk) => {
+      if (parsed) {
+        socket.write('tcp-proxy-ok');
+        return;
+      }
+      input = Buffer.concat([input, chunk]);
+      const lineEnd = input.indexOf('\r\n');
+      if (lineEnd === -1) return;
+      receivedHeaders.push(input.subarray(0, lineEnd + 2).toString());
+      parsed = true;
+      if (input.length > lineEnd + 2) socket.write('tcp-proxy-ok');
+    });
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = tcpBootstrap(upstreamPort);
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V1');
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  let stopped = false;
+  let client;
+  try {
+    const [listener] = await proxy.start();
+    client = connect(listener.port, '127.0.0.1');
+    await once(client, 'connect');
+    const sourcePort = client.localPort;
+    const responsePromise = once(client, 'data');
+    client.write('payload');
+    const [response] = await responsePromise;
+    assert.equal(response.toString(), 'tcp-proxy-ok');
+    assert.equal(receivedHeaders.length, 1);
+    const fields = receivedHeaders[0].trim().split(' ');
+    assert.deepEqual(fields, [
+      'PROXY',
+      'TCP4',
+      '127.0.0.1',
+      '127.0.0.1',
+      String(sourcePort),
+      String(listener.port),
+    ]);
+    await proxy.stop();
+    stopped = true;
+  } finally {
+    client?.destroy();
+    if (!stopped) await proxy.stop();
     await new Promise((resolve) => upstream.close(resolve));
   }
 });
@@ -16765,6 +19269,112 @@ test('active gRPC health checks negotiate upstream TLS with configured ALPN', as
   } finally {
     await proxy.stop();
     await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('applies upstream PROXY protocol to HTTP/1, HTTP/2, and TCP health checks', async () => {
+  let http1Probes = 0;
+  let http2Probes = 0;
+  let tcpProbes = 0;
+  const http1Upstream = createHttpServer((_request, response) => {
+    http1Probes += 1;
+    response.end('OK');
+  });
+  const http2Upstream = createHttp2Server();
+  http2Upstream.on('stream', (stream) => {
+    http2Probes += 1;
+    stream.respond({ ':status': 200 });
+    stream.end('OK');
+  });
+  const tcpUpstream = createTcpServer((socket) => {
+    socket.on('error', () => undefined);
+    socket.on('data', (chunk) => {
+      if (chunk.includes(Buffer.from('PING'))) {
+        tcpProbes += 1;
+        socket.write('PONG');
+      }
+    });
+  });
+  const http1Bridge = await startProxyProtocolBridge(await start(http1Upstream));
+  const http2Bridge = await startProxyProtocolBridge(await start(http2Upstream));
+  const tcpBridge = await startProxyProtocolBridge(await start(tcpUpstream));
+  const bootstrap = httpBootstrap(http1Bridge.port);
+  const http1Cluster = bootstrap.static_resources.clusters[0];
+  http1Cluster.health_checks = [{
+    timeout: '0.200s',
+    interval: '0.050s',
+    no_traffic_interval: '0.050s',
+    no_traffic_healthy_interval: '0.050s',
+    unhealthy_threshold: { value: 1 },
+    healthy_threshold: { value: 1 },
+    http_health_check: { path: '/ready' },
+  }];
+  addUpstreamProxyProtocolTransportSocket(http1Cluster, 'V1');
+
+  const http2Cluster = structuredClone(http1Cluster);
+  http2Cluster.name = 'backend-http2-health';
+  http2Cluster.load_assignment.cluster_name = http2Cluster.name;
+  http2Cluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = http2Bridge.port;
+  http2Cluster.http2_protocol_options = {};
+  http2Cluster.health_checks = [{
+    timeout: '0.200s',
+    interval: '0.050s',
+    no_traffic_interval: '0.050s',
+    no_traffic_healthy_interval: '0.050s',
+    unhealthy_threshold: { value: 1 },
+    healthy_threshold: { value: 1 },
+    http_health_check: { path: '/ready', codec_client_type: 'HTTP2' },
+  }];
+  bootstrap.static_resources.clusters.push(http2Cluster);
+
+  const tcpCluster = structuredClone(http1Cluster);
+  tcpCluster.name = 'backend-tcp-health';
+  tcpCluster.load_assignment.cluster_name = tcpCluster.name;
+  tcpCluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = tcpBridge.port;
+  tcpCluster.health_checks = [{
+    timeout: '0.200s',
+    interval: '0.050s',
+    no_traffic_interval: '0.050s',
+    no_traffic_healthy_interval: '0.050s',
+    unhealthy_threshold: { value: 1 },
+    healthy_threshold: { value: 1 },
+    tcp_health_check: {
+      send: { text: '50494E47' },
+      receive: [{ text: '504F4E47' }],
+    },
+  }];
+  bootstrap.static_resources.clusters.push(tcpCluster);
+
+  addUpstreamProxyProtocolTransportSocket(http2Cluster, 'V1');
+  addUpstreamProxyProtocolTransportSocket(tcpCluster, 'V1');
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    await proxy.start();
+    await waitForCondition(
+      () => http1Probes > 0 && http2Probes > 0
+        && tcpProbes > 0 && http1Bridge.headers.length > 0 && http2Bridge.headers.length > 0 && tcpBridge.headers.length > 0,
+      'health checks did not complete through their upstream PROXY transports',
+    );
+    for (const [bridge, clusterName] of [
+      [http1Bridge, 'backend'],
+      [http2Bridge, 'backend-http2-health'],
+      [tcpBridge, 'backend-tcp-health'],
+    ]) {
+      const state = [...proxy.clusters.get(clusterName).healthCheckStates.values()][0];
+      assert.equal(state.unhealthy, false);
+      const header = bridge.headers[0].toString().trim().split(' ');
+      assert.deepEqual(header.slice(0, 4), ['PROXY', 'TCP4', '127.0.0.1', '127.0.0.1']);
+      assert.ok(Number(header[4]) > 0);
+      assert.equal(header[5], String(bridge.port));
+    }
+  } finally {
+    await proxy.stop();
+    await Promise.all([
+      http1Bridge.close(),
+      http2Bridge.close(),
+      tcpBridge.close(),
+      ...[http1Upstream, http2Upstream, tcpUpstream].map((server) => new Promise((resolve) => server.close(resolve))),
+    ]);
   }
 });
 
@@ -17992,6 +20602,46 @@ test('appends Via and the local port to forwarded headers', async () => {
   }
 });
 
+test('replaces untrusted forwarded ports at the edge and preserves trusted-hop values', async () => {
+  const upstream = createHttpServer((request, response) => {
+    response.end(JSON.stringify({ forwardedPort: request.headers['x-forwarded-port'] ?? null }));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.use_remote_address = true;
+  hcm.append_x_forwarded_port = true;
+  let proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    let [listener] = await proxy.start();
+    const untrusted = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'x-forwarded-port': '8443' },
+    });
+    assert.equal(JSON.parse(untrusted.body).forwardedPort, String(listener.port));
+    await proxy.stop();
+
+    hcm.xff_num_trusted_hops = 1;
+    proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+    [listener] = await proxy.start();
+    const trusted = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: {
+        'x-forwarded-for': '198.51.100.1',
+        'x-forwarded-port': '8443',
+      },
+    });
+    assert.equal(JSON.parse(trusted.body).forwardedPort, '8443');
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
 test('adds HCM service identity to HTTP/1 and HTTP/2 requests', async () => {
   const observedRequests = [];
   const upstream = createHttpServer((request, response) => {
@@ -18138,6 +20788,7 @@ test('uses internal address CIDRs when sanitizing service identity headers', asy
       serviceCluster: request.headers['x-envoy-downstream-service-cluster'] ?? null,
       serviceNode: request.headers['x-envoy-downstream-service-node'] ?? null,
       internalRequest: request.headers['x-envoy-internal'] ?? null,
+      externalAddress: request.headers['x-envoy-external-address'] ?? null,
     });
     response.end('ok');
   });
@@ -18175,6 +20826,7 @@ test('uses internal address CIDRs when sanitizing service identity headers', asy
         'user-agent': '',
         'x-envoy-downstream-service-cluster': 'caller-cluster',
         'x-envoy-downstream-service-node': 'caller-node',
+        'x-envoy-external-address': 'internal-origin',
       },
     });
     assert.equal(internal.status, 200);
@@ -18183,6 +20835,7 @@ test('uses internal address CIDRs when sanitizing service identity headers', asy
       serviceCluster: 'edge-cluster',
       serviceNode: 'caller-node',
       internalRequest: 'true',
+      externalAddress: 'internal-origin',
     });
 
     const suppliedForwardedFor = await sendHttp(listener.port, {
@@ -18192,11 +20845,242 @@ test('uses internal address CIDRs when sanitizing service identity headers', asy
       headers: {
         'x-forwarded-for': '198.51.100.7',
         'x-envoy-downstream-service-node': 'caller-node',
+        'x-envoy-external-address': 'spoofed-origin',
       },
     });
     assert.equal(suppliedForwardedFor.status, 200);
     assert.equal(observedRequests[1].serviceNode, null);
     assert.equal(observedRequests[1].internalRequest, null);
+    assert.equal(observedRequests[1].externalAddress, '127.0.0.1');
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('classifies trusted single XFF addresses as internal using HCM address settings', async () => {
+  const upstream = createHttpServer((_request, response) => response.end('ok'));
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.internal_address_config = {};
+  hcm.route_config.internal_only_headers = ['x-internal-token'];
+  hcm.route_config.virtual_hosts[0].routes.unshift({
+    match: {
+      path: '/internal-classification',
+      headers: [{ name: 'x-internal-token', string_match: { exact: 'trusted' } }],
+    },
+    direct_response: { status: 202 },
+  }, {
+    match: {
+      path: '/internal-classification',
+      headers: [{ name: 'x-envoy-internal', string_match: { exact: 'true' } }],
+    },
+    direct_response: { status: 201 },
+  }, {
+    match: { path: '/internal-classification' },
+    direct_response: { status: 200 },
+  });
+  let proxy;
+  let listener;
+  async function restartProxy() {
+    if (proxy !== undefined) await proxy.stop();
+    proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+    [listener] = await proxy.start();
+  }
+  async function classificationStatus(headers = {}) {
+    const response = await sendHttp(listener.port, {
+      host: 'api.example.test',
+      path: '/internal-classification',
+      headers,
+    });
+    return response.status;
+  }
+  try {
+    await restartProxy();
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '10.1.2.3' }), 201);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '172.31.4.5' }), 201);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '192.168.4.5' }), 201);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '127.0.0.1' }), 201);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': 'fd00::5' }), 201);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '::1' }), 201);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '127.0.0.2' }), 200);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '::ffff:10.1.2.3' }), 200);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '198.51.100.2,10.1.2.3' }), 200);
+    assert.equal(await classificationStatus({ 'x-envoy-internal': 'true' }), 200);
+    assert.equal(await classificationStatus({ 'x-internal-token': 'trusted' }), 200);
+    assert.equal(await classificationStatus({
+      'x-forwarded-for': '10.1.2.3',
+      'x-internal-token': 'trusted',
+    }), 202);
+    assert.equal(await classificationStatus(), 200);
+
+    hcm.xff_num_trusted_hops = 1;
+    await restartProxy();
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '10.1.2.3' }), 200);
+
+    hcm.xff_num_trusted_hops = 0;
+    hcm.internal_address_config = {
+      cidr_ranges: [{ address_prefix: '198.51.100.0', prefix_len: 24 }],
+    };
+    await restartProxy();
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '198.51.100.7' }), 201);
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '10.1.2.3' }), 200);
+
+    delete hcm.internal_address_config;
+    await restartProxy();
+    assert.equal(await classificationStatus({ 'x-forwarded-for': '198.51.100.7' }), 200);
+  } finally {
+    await proxy?.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('uses configured XFF CIDRs for original IP detection', async () => {
+  const upstream = createHttpServer((_request, response) => response.end('ok'));
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.internal_address_config = {};
+  hcm.original_ip_detection_extensions = [{
+    name: 'envoy.http.original_ip_detection.xff',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.XffConfig',
+      xff_trusted_cidrs: {
+        cidrs: [{ address_prefix: '127.0.0.0', prefix_len: 8 }],
+      },
+    },
+  }];
+  hcm.route_config.virtual_hosts[0].routes.unshift({
+    match: {
+      path: '/original-ip',
+      headers: [{ name: 'x-envoy-internal', string_match: { exact: 'true' } }],
+    },
+    direct_response: { status: 201 },
+  }, {
+    match: { path: '/original-ip' },
+    direct_response: { status: 200 },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    async function status(forwardedFor) {
+      const response = await sendHttp(listener.port, {
+        host: 'api.example.test',
+        path: '/original-ip',
+        headers: { 'x-forwarded-for': forwardedFor },
+      });
+      return response.status;
+    }
+    assert.equal(await status('10.1.2.3'), 201);
+    assert.equal(await status('198.51.100.7'), 200);
+    assert.equal(await status('198.51.100.7,10.1.2.3'), 200);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('applies XFF detector append settings to the forwarded request headers', async () => {
+  let forwardedFor;
+  const upstream = createHttpServer((request, response) => {
+    forwardedFor = request.headers['x-forwarded-for'] ?? null;
+    response.end('ok');
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.original_ip_detection_extensions = [{
+    name: 'envoy.http.original_ip_detection.xff',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.XffConfig',
+      skip_xff_append: { value: false },
+    },
+  }];
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'x-forwarded-for': '198.51.100.7' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(forwardedFor, '198.51.100.7,127.0.0.1');
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('detects custom original IP headers and rejects missing or invalid values', async () => {
+  const upstream = createHttpServer((_request, response) => response.end('ok'));
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.codec_type = 'AUTO';
+  hcm.http2_protocol_options = { allow_connect: true };
+  hcm.internal_address_config = {};
+  hcm.original_ip_detection_extensions = [{
+    name: 'envoy.http.original_ip_detection.custom_header',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig',
+      header_name: 'x-original-client-ip',
+      allow_extension_to_set_address_as_trusted: true,
+      reject_with_status: { code: 403 },
+    },
+  }];
+  hcm.route_config.virtual_hosts[0].routes.unshift({
+    match: {
+      path: '/original-ip',
+      headers: [{ name: 'x-envoy-internal', string_match: { exact: 'true' } }],
+    },
+    direct_response: { status: 201 },
+  }, {
+    match: { path: '/original-ip' },
+    direct_response: { status: 200 },
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    for (const headers of [{}, { 'x-original-client-ip': 'not-an-ip' }]) {
+      const rejected = await sendHttp(listener.port, {
+        host: 'api.example.test',
+        path: '/original-ip',
+        headers,
+      });
+      assert.equal(rejected.status, 403);
+    }
+    const internal = await sendHttp(listener.port, {
+      host: 'api.example.test',
+      path: '/original-ip',
+      headers: { 'x-original-client-ip': '10.1.2.3' },
+    });
+    assert.equal(internal.status, 201);
+    const external = await sendHttp(listener.port, {
+      host: 'api.example.test',
+      path: '/original-ip',
+      headers: {
+        'x-original-client-ip': '198.51.100.7',
+        'x-envoy-internal': 'true',
+      },
+    });
+    assert.equal(external.status, 200);
+    const http2Rejected = await sendHttp2(listener.port, {
+      scheme: 'http',
+      path: '/original-ip',
+    });
+    assert.equal(http2Rejected.status, 403);
+    const http2ConnectRejected = await sendHttp2(listener.port, {
+      scheme: 'http',
+      method: 'CONNECT',
+    });
+    assert.equal(http2ConnectRejected.status, 403);
+    const connectRejected = await sendHttpConnect(listener.port, 'api.example.test');
+    assert.equal(connectRejected.status, 403);
+    const upgradeRejected = await sendHttpUpgrade(listener.port, 'api.example.test');
+    assert.equal(upgradeRejected.status, 403);
   } finally {
     await proxy.stop();
     await new Promise((resolve) => upstream.close(resolve));
@@ -18338,6 +21222,7 @@ test('applies HTTP connection manager XFF and XFP defaults before routing', asyn
     response.end(JSON.stringify({
       forwardedFor: request.headers['x-forwarded-for'] ?? null,
       forwardedProto: request.headers['x-forwarded-proto'] ?? null,
+      externalAddress: request.headers['x-envoy-external-address'] ?? null,
     }));
   });
   const upstreamPort = await start(upstream);
@@ -18350,15 +21235,26 @@ test('applies HTTP connection manager XFF and XFP defaults before routing', asyn
       host: 'api.example.test',
       path: '/api/items?limit=2',
     });
-    assert.deepEqual(JSON.parse(response.body), { forwardedFor: null, forwardedProto: 'http' });
+    assert.deepEqual(JSON.parse(response.body), {
+      forwardedFor: null,
+      forwardedProto: 'http',
+      externalAddress: null,
+    });
 
     const emptyProto = await sendHttp(listener.port, {
       method: 'POST',
       host: 'api.example.test',
       path: '/api/items?limit=2',
-      headers: { 'x-forwarded-proto': '' },
+      headers: {
+        'x-forwarded-proto': '',
+        'x-envoy-external-address': 'existing-address',
+      },
     });
-    assert.deepEqual(JSON.parse(emptyProto.body), { forwardedFor: null, forwardedProto: '' });
+    assert.deepEqual(JSON.parse(emptyProto.body), {
+      forwardedFor: null,
+      forwardedProto: '',
+      externalAddress: 'existing-address',
+    });
   } finally {
     await proxy.stop();
     await new Promise((resolve) => upstream.close(resolve));
@@ -18370,6 +21266,7 @@ test('appends XFF and preserves or replaces XFP according to trusted-hop setting
     response.end(JSON.stringify({
       forwardedFor: request.headers['x-forwarded-for'] ?? null,
       forwardedProto: request.headers['x-forwarded-proto'] ?? null,
+      externalAddress: request.headers['x-envoy-external-address'] ?? null,
     }));
   });
   const upstreamPort = await start(upstream);
@@ -18388,6 +21285,7 @@ test('appends XFF and preserves or replaces XFP according to trusted-hop setting
     assert.deepEqual(JSON.parse(response.body), {
       forwardedFor: '198.51.100.1,127.0.0.1',
       forwardedProto: 'http',
+      externalAddress: '127.0.0.1',
     });
     await proxy.stop();
 
@@ -18403,10 +21301,27 @@ test('appends XFF and preserves or replaces XFP according to trusted-hop setting
     assert.deepEqual(JSON.parse(response.body), {
       forwardedFor: '198.51.100.1,203.0.113.2,127.0.0.1',
       forwardedProto: 'http',
+      externalAddress: '127.0.0.1',
     });
     await proxy.stop();
 
     hcm.xff_num_trusted_hops = 1;
+    proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+    [listener] = await proxy.start();
+    response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'x-forwarded-for': '198.51.100.1,203.0.113.9', 'x-forwarded-proto': 'https' },
+    });
+    assert.deepEqual(JSON.parse(response.body), {
+      forwardedFor: '198.51.100.1,203.0.113.9,127.0.0.1',
+      forwardedProto: 'https',
+      externalAddress: '203.0.113.9',
+    });
+    await proxy.stop();
+
+    hcm.xff_num_trusted_hops = 2;
     proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
     [listener] = await proxy.start();
     response = await sendHttp(listener.port, {
@@ -18418,9 +21333,11 @@ test('appends XFF and preserves or replaces XFP according to trusted-hop setting
     assert.deepEqual(JSON.parse(response.body), {
       forwardedFor: '198.51.100.1,127.0.0.1',
       forwardedProto: 'https',
+      externalAddress: '127.0.0.1',
     });
     await proxy.stop();
 
+    hcm.xff_num_trusted_hops = 1;
     hcm.skip_xff_append = true;
     proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
     [listener] = await proxy.start();
@@ -18428,11 +21345,44 @@ test('appends XFF and preserves or replaces XFP according to trusted-hop setting
       method: 'POST',
       host: 'api.example.test',
       path: '/api/items?limit=2',
-      headers: { 'x-forwarded-for': '198.51.100.1', 'x-forwarded-proto': 'https' },
+      headers: { 'x-forwarded-for': '198.51.100.1,203.0.113.9', 'x-forwarded-proto': 'https' },
     });
     assert.deepEqual(JSON.parse(response.body), {
-      forwardedFor: '198.51.100.1',
+      forwardedFor: '198.51.100.1,203.0.113.9',
       forwardedProto: 'https',
+      externalAddress: '203.0.113.9',
+    });
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('keeps IPv4 forwarding headers unchanged when the HCM mapping field is set', async () => {
+  const upstream = createHttpServer((request, response) => {
+    response.end(JSON.stringify({
+      forwardedFor: request.headers['x-forwarded-for'] ?? null,
+      externalAddress: request.headers['x-envoy-external-address'] ?? null,
+    }));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = httpBootstrap(upstreamPort);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.use_remote_address = true;
+  hcm.xff_num_trusted_hops = 1;
+  hcm.represent_ipv4_remote_address_as_ipv4_mapped_ipv6 = true;
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      method: 'POST',
+      host: 'api.example.test',
+      path: '/api/items?limit=2',
+      headers: { 'x-forwarded-for': '198.51.100.1,203.0.113.9' },
+    });
+    assert.deepEqual(JSON.parse(response.body), {
+      forwardedFor: '198.51.100.1,203.0.113.9,127.0.0.1',
+      externalAddress: '203.0.113.9',
     });
   } finally {
     await proxy.stop();
@@ -18460,6 +21410,36 @@ test('matches HCM-generated XFP values before route selection', async () => {
       path: '/api/items?limit=2',
     });
     assert.equal(response.status, 205);
+  } finally {
+    await proxy.stop();
+  }
+});
+
+test('matches the trusted external address before route selection', async () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.use_remote_address = true;
+  hcm.xff_num_trusted_hops = 1;
+  const routes = hcm.route_config.virtual_hosts[0].routes;
+  routes.unshift(
+    {
+      match: {
+        path: '/external-address',
+        headers: [{ name: 'x-envoy-external-address', exact_match: '203.0.113.9' }],
+      },
+      direct_response: { status: 209 },
+    },
+    { match: { path: '/external-address' }, direct_response: { status: 210 } },
+  );
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const response = await sendHttp(listener.port, {
+      host: 'api.example.test',
+      path: '/external-address',
+      headers: { 'x-forwarded-for': '198.51.100.1,203.0.113.9' },
+    });
+    assert.equal(response.status, 209);
   } finally {
     await proxy.stop();
   }
@@ -20766,11 +23746,14 @@ test('uses out-of-band ORCA streams for client-side weighted round-robin', async
   const upstreamB = makeUpstream('b', 5);
   const portA = await start(upstreamA);
   const portB = await start(upstreamB);
-  const bootstrap = httpBootstrap(portA);
+  const bridgeA = await startProxyProtocolBridge(portA);
+  const bridgeB = await startProxyProtocolBridge(portB);
+  const bootstrap = httpBootstrap(bridgeA.port);
   const endpoints = bootstrap.static_resources.clusters[0].load_assignment.endpoints[0].lb_endpoints;
   endpoints.push({
-    endpoint: { address: { socket_address: { address: '127.0.0.1', port_value: portB } } },
+    endpoint: { address: { socket_address: { address: '127.0.0.1', port_value: bridgeB.port } } },
   });
+  addUpstreamProxyProtocolTransportSocket(bootstrap.static_resources.clusters[0], 'V1');
   bootstrap.static_resources.clusters[0].http2_protocol_options = {};
   bootstrap.static_resources.clusters[0].load_balancing_policy = {
     policies: [{
@@ -20795,6 +23778,8 @@ test('uses out-of-band ORCA streams for client-side weighted round-robin', async
       () => reports.a > 0 && reports.b > 0,
       'out-of-band ORCA reports were not received from both endpoints',
     );
+    assert.ok(bridgeA.headers.length > 0);
+    assert.ok(bridgeB.headers.length > 0);
     await new Promise((resolve) => setTimeout(resolve, 120));
     const counts = { a: 0, b: 0 };
     for (let index = 0; index < 120; index += 1) {
@@ -20811,7 +23796,11 @@ test('uses out-of-band ORCA streams for client-side weighted round-robin', async
     assert.ok(authorities.b.includes('orca.example.test'));
   } finally {
     await proxy.stop();
-    await Promise.all([upstreamA, upstreamB].map((server) => new Promise((resolve) => server.close(resolve))));
+    await Promise.all([
+      bridgeA.close(),
+      bridgeB.close(),
+      ...[upstreamA, upstreamB].map((server) => new Promise((resolve) => server.close(resolve))),
+    ]);
   }
 });
 
@@ -25809,6 +28798,287 @@ test('proxies UDP datagrams and keeps an upstream endpoint for each session', as
   }
 });
 
+test('applies the HTTP capsule session filter in both UDP directions', async () => {
+  const upstream = createUdpSocket('udp4');
+  upstream.on('message', (message, remote) => upstream.send(message, remote.port, remote.address));
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const client = createUdpSocket('udp4');
+  const bootstrap = udpBootstrap([upstream.address().port], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+      },
+    }],
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'capsule-roundtrip'), 'capsule-roundtrip');
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+  }
+});
+
+test('tunnels UDP sessions through pooled HTTP/2 extended CONNECT streams', async () => {
+  const observedHeaders = [];
+  const upstreamStreams = [];
+  const upstreamSessions = new Set();
+  const upstream = createHttp2Server({ settings: { enableConnectProtocol: true } });
+  upstream.on('session', (session) => {
+    upstreamSessions.add(session);
+    session.once('close', () => upstreamSessions.delete(session));
+  });
+  upstream.on('stream', (stream, headers) => {
+    observedHeaders.push(headers);
+    upstreamStreams.push(stream);
+    stream.respond({ ':status': 200, 'capsule-protocol': '?1', 'x-upstream-ready': 'yes' }, { waitForTrailers: true });
+    stream.on('wantTrailers', () => stream.sendTrailers({ 'x-upstream-finished': 'yes' }));
+    stream.on('data', (chunk) => stream.write(chunk));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = udpBootstrap([upstreamPort], {
+    idle_timeout: '3s',
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+      },
+    }],
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns/example.test',
+      default_target_port: 5353,
+      buffer_options: {},
+      propagate_response_headers: true,
+      propagate_response_trailers: true,
+      headers_to_add: [{
+        header: { key: 'x-downstream-address', value: '%DOWNSTREAM_REMOTE_ADDRESS%' },
+      }],
+    },
+  });
+  bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const clients = [createUdpSocket('udp4'), createUdpSocket('udp4')];
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(clients[0], listener.port, 'first'), 'first');
+    assert.equal(await sendUdpAndReceive(clients[0], listener.port, 'second'), 'second');
+    assert.equal(await sendUdpAndReceive(clients[1], listener.port, 'third'), 'third');
+    assert.equal(observedHeaders.length, 2);
+    assert.equal(observedHeaders[0][':method'], 'CONNECT');
+    assert.equal(observedHeaders[0][':protocol'], 'connect-udp');
+    assert.equal(observedHeaders[0][':scheme'], 'http');
+    assert.equal(observedHeaders[0][':authority'], 'proxy.example.test');
+    assert.equal(observedHeaders[0][':path'], '/.well-known/masque/udp/dns%2Fexample.test/5353/');
+    assert.equal(observedHeaders[0]['capsule-protocol'], '?1');
+    assert.match(observedHeaders[0]['x-downstream-address'], /^127\.0\.0\.1:/);
+    assert.equal(upstreamSessions.size, 1);
+    assert.equal([...upstreamSessions][0].remoteSettings.enableConnectProtocol, true);
+    assert.deepEqual(encodeUdpDatagramCapsule(Buffer.from('first')), Buffer.from([0, 6, 0, ...Buffer.from('first')]));
+
+    const sessions = [...proxy.listeners[0].udpSessions.values()];
+    const sessionFilterChain = sessions[0].sessionFilterChain;
+    assert.equal(
+      sessionFilterChain.getFilterState(UDP_PROXY_PROPAGATE_RESPONSE_HEADERS_FILTER_STATE_KEY)['x-upstream-ready'],
+      'yes',
+    );
+    upstreamStreams[0].end();
+    await waitForCondition(
+      () => sessionFilterChain.getFilterState(UDP_PROXY_PROPAGATE_RESPONSE_TRAILERS_FILTER_STATE_KEY) !== undefined,
+      'UDP session filters did not receive the tunnel response trailers',
+    );
+    assert.equal(
+      sessionFilterChain.getFilterState(UDP_PROXY_PROPAGATE_RESPONSE_TRAILERS_FILTER_STATE_KEY)['x-upstream-finished'],
+      'yes',
+    );
+  } finally {
+    await proxy.stop();
+    for (const client of clients) await closeUdpSocket(client);
+    for (const session of upstreamSessions) session.destroy();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('retries failed HTTP/2 UDP tunnel creation before forwarding buffered datagrams', async () => {
+  let attempts = 0;
+  const upstream = createHttp2Server({ settings: { enableConnectProtocol: true } });
+  upstream.on('stream', (stream) => {
+    attempts += 1;
+    if (attempts === 1) {
+      stream.respond({ ':status': 503 });
+      return;
+    }
+    stream.respond({ ':status': 200, 'capsule-protocol': '?1' });
+    stream.on('data', (chunk) => stream.write(chunk));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = udpBootstrap([upstreamPort], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+      },
+    }],
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      retry_options: { max_connect_attempts: 2 },
+      buffer_options: {},
+    },
+  });
+  bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = createUdpSocket('udp4');
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'retry-tunnel'), 'retry-tunnel');
+    assert.equal(attempts, 2);
+    assert.equal(proxy.counters.get('cluster.backend.udp.sess_tunnel_failure'), 1);
+    assert.equal(proxy.counters.get('cluster.backend.udp.sess_tunnel_success'), 1);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('supports HTTP/2 POST mode for UDP tunnel streams', async () => {
+  let observedHeaders;
+  const upstream = createHttp2Server();
+  upstream.on('stream', (stream, headers) => {
+    observedHeaders = headers;
+    stream.respond({ ':status': 201 });
+    stream.on('data', (chunk) => stream.write(chunk));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = udpBootstrap([upstreamPort], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+      },
+    }],
+    tunneling_config: {
+      proxy_host: 'post-proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      use_post: true,
+      post_path: '/udp/session',
+      buffer_options: {},
+    },
+  });
+  bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = createUdpSocket('udp4');
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'post-tunnel'), 'post-tunnel');
+    assert.equal(observedHeaders[':method'], 'POST');
+    assert.equal(observedHeaders[':protocol'], undefined);
+    assert.equal(observedHeaders[':path'], '/udp/session');
+    assert.equal(observedHeaders[':authority'], 'post-proxy.example.test');
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('normalizes IPv4 peers on a dual-stack UDP listener and maps replies back to the client', async () => {
+  const backend = await startUdpEchoServer('dual-stack');
+  const client = createUdpSocket('udp4');
+  const bootstrap = udpBootstrap([backend.port]);
+  bootstrap.static_resources.listeners[0].address.socket_address.address = '::';
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'roundtrip'), 'dual-stack:roundtrip');
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(backend.server);
+  }
+});
+
+test('rejects original-source UDP binding when the platform lacks transparent socket support', {
+  skip: supportsTransparentUdpSource('udp4'),
+}, async () => {
+  const proxy = new EnvoyProxy(normalizeBootstrap(udpBootstrap([9], { use_original_src_ip: true })));
+  try {
+    await assert.rejects(
+      proxy.start(),
+      /use_original_src_ip requires Linux transparent UDP socket support and CAP_NET_ADMIN/,
+    );
+  } finally {
+    await proxy.stop();
+  }
+});
+
+test('preserves the downstream IPv4 source address on UDP upstream packets', {
+  skip: !supportsTransparentUdpSource('udp4'),
+}, async () => {
+  const upstream = createUdpSocket('udp4');
+  let upstreamSourceAddress;
+  upstream.on('message', (message, remote) => {
+    upstreamSourceAddress = remote.address;
+    upstream.send(message, remote.port, remote.address);
+  });
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const upstreamPort = upstream.address().port;
+  const client = await bindUdpClient();
+  const clientAddress = client.address().address;
+  const proxy = new EnvoyProxy(normalizeBootstrap(udpBootstrap([upstreamPort], {
+    use_original_src_ip: true,
+  })));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'transparent-source'), 'transparent-source');
+    assert.equal(upstreamSourceAddress, clientAddress);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+  }
+});
+
+test('preserves the downstream IPv6 source address on UDP upstream packets', {
+  skip: !supportsTransparentUdpSource('udp6'),
+}, async () => {
+  const upstream = createUdpSocket('udp6');
+  let upstreamSourceAddress;
+  upstream.on('message', (message, remote) => {
+    upstreamSourceAddress = remote.address;
+    upstream.send(message, remote.port, remote.address);
+  });
+  upstream.bind(0, '::1');
+  await once(upstream, 'listening');
+  const upstreamPort = upstream.address().port;
+  const client = createUdpSocket('udp6');
+  client.bind(0, '::1');
+  await once(client, 'listening');
+  const clientAddress = client.address().address;
+  const bootstrap = udpBootstrap([upstreamPort], { use_original_src_ip: true });
+  bootstrap.static_resources.listeners[0].address.socket_address.address = '::1';
+  bootstrap.static_resources.clusters[0].load_assignment.endpoints[0].lb_endpoints[0]
+    .endpoint.address.socket_address.address = '::1';
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'transparent-source-v6', '::1'), 'transparent-source-v6');
+    assert.equal(upstreamSourceAddress, clientAddress);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+  }
+});
+
 test('routes UDP sessions through a source-IP matcher list and source-port matcher tree', async () => {
   const firstBackend = await startUdpEchoServer('first');
   const secondBackend = await startUdpEchoServer('second');
@@ -26098,6 +29368,130 @@ test('expires idle UDP sessions and creates a fresh upstream flow', async () => 
     await proxy.stop();
     await closeUdpSocket(client);
     await closeUdpSocket(backend.server);
+  }
+});
+
+test('writes a final UDP access log when its session expires', async () => {
+  const backend = await startUdpEchoServer('backend');
+  const client = await bindUdpClient();
+  const tempDir = await mkdtemp(join(tmpdir(), 'envoy-udp-access-log-'));
+  const accessLogPath = join(tempDir, 'sessions.log');
+  const bootstrap = udpBootstrap([backend.port], {
+    idle_timeout: '0.050s',
+    access_log: [{
+      name: 'envoy.access_loggers.file',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+        path: accessLogPath,
+        log_format: {
+          text_format_source: {
+            inline_string: '%BYTES_RECEIVED% %BYTES_SENT% %UPSTREAM_CLUSTER% %UPSTREAM_HOST% %DOWNSTREAM_REMOTE_ADDRESS% %DOWNSTREAM_LOCAL_ADDRESS%\n',
+          },
+        },
+      },
+    }],
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'hello'), 'backend:hello');
+    const contents = await waitForFileContents(accessLogPath, (value) => value.length > 0);
+    assert.deepEqual(contents.trim().split(' '), [
+      '5',
+      String('backend:hello'.length),
+      'backend',
+      `127.0.0.1:${backend.port}`,
+      `127.0.0.1:${client.address().port}`,
+      `127.0.0.1:${listener.port}`,
+    ]);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(backend.server);
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('flushes UDP access logs periodically and when the proxy stops', async () => {
+  const backend = await startUdpEchoServer('backend');
+  const client = await bindUdpClient();
+  const tempDir = await mkdtemp(join(tmpdir(), 'envoy-udp-access-log-'));
+  const textLogPath = join(tempDir, 'sessions.log');
+  const jsonLogPath = join(tempDir, 'sessions.jsonl');
+  const bootstrap = udpBootstrap([backend.port], {
+    idle_timeout: '5s',
+    access_log_options: { access_log_flush_interval: '0.020s' },
+    access_log: [
+      {
+        name: 'envoy.access_loggers.file',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+          path: textLogPath,
+          log_format: { text_format_source: { inline_string: '%BYTES_RECEIVED% %BYTES_SENT%\n' } },
+        },
+      },
+      {
+        name: 'envoy.access_loggers.file',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+          path: jsonLogPath,
+          json_format: { received: '%BYTES_RECEIVED%', sent: '%BYTES_SENT%' },
+        },
+      },
+    ],
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'hello'), 'backend:hello');
+    await waitForFileContents(textLogPath, (value) => value.trim().length > 0);
+    await waitForFileContents(jsonLogPath, (value) => value.trim().length > 0);
+    await proxy.stop();
+    const textLines = (await readFile(textLogPath, 'utf8')).trim().split('\n');
+    const jsonLines = (await readFile(jsonLogPath, 'utf8')).trim().split('\n');
+    assert.ok(textLines.length >= 2);
+    assert.ok(jsonLines.length >= 2);
+    assert.deepEqual(JSON.parse(jsonLines.at(-1)), {
+      received: '5',
+      sent: String('backend:hello'.length),
+    });
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(backend.server);
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('counts UDP access-log file write failures', async () => {
+  const backend = await startUdpEchoServer('backend');
+  const client = await bindUdpClient();
+  const tempDir = await mkdtemp(join(tmpdir(), 'envoy-udp-access-log-'));
+  const accessLogPath = join(tempDir, 'missing', 'sessions.log');
+  const bootstrap = udpBootstrap([backend.port], {
+    idle_timeout: '0.050s',
+    access_log: [{
+      name: 'envoy.access_loggers.file',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+        path: accessLogPath,
+        log_format: { text_format_source: { inline_string: '%BYTES_RECEIVED%\n' } },
+      },
+    }],
+  });
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'hello'), 'backend:hello');
+    await waitForCondition(
+      () => proxy.counters.get('udp.datagram.access_log.write_error') === 1,
+      'UDP access-log write failure was not recorded',
+    );
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(backend.server);
+    await rm(tempDir, { recursive: true, force: true });
   }
 });
 

@@ -31,13 +31,27 @@
   clusters, with endpoint-level connection reuse, concurrent-stream limits,
   gRPC-framed body forwarding, and response
   trailer forwarding.
+- HTTP connection-manager access logging to local files with per-stream text
+  and JSON records, request and response header formatting, path and query
+  operators, protocol, response status, route name, start time, duration, and
+  downstream socket addresses.
+- HTTP request tracing with HCM sampling and runtime controls, W3C trace-context
+  propagation, OpenTelemetry server spans exported through configured HTTP/2
+  gRPC clusters, and Zipkin spans exported through configured HTTP JSON or
+  protobuf collectors with B3 propagation, plus Datadog v0.4 MessagePack spans
+  sent to configured Agent clusters with Datadog and W3C context propagation,
+  plus AWS X-Ray segment documents sent to the configured daemon over UDP with
+  local sampling rules and `x-amzn-trace-id` propagation.
 - Upstream `max_requests_per_connection` for HTTP/1.1 sockets and HTTP/2
   sessions, configured through the legacy cluster field or common HTTP protocol
   options.
 - HTTP connection manager behavior for forwarded headers, request IDs, `Via`
   headers, response `Server` headers, and local or upstream `100 Continue`
   handling, plus bootstrap service identity headers with `add_user_agent` and
-  configured internal-address CIDRs for edge header sanitation.
+  configured internal-address ranges for request classification and edge header
+  sanitation. Original IP detection supports XFF hop and trusted-CIDR settings,
+  along with custom-header detection and configured rejection status.
+  External-address forwarding follows the trusted XFF hop settings.
   Inbound HTTP/1.1 and HTTP/2 requests enforce `max_request_headers_kb`
   and `common_http_protocol_options.max_headers_count`, defaulting to 60 KiB and
   100 headers. Unconfigured limits follow
@@ -127,6 +141,47 @@
 - The HTTP credential injector adds workload credentials from static or ADS
   generic SDS secrets, with configurable header names, prefixes, overwrite
   behavior, and handling for unavailable credentials.
+- Static bootstrap and LDS updates decode HTTP filter configs for credential
+  injection, gRPC-Web, IP Tagging, Set-Metadata, fault injection, and HTTP RBAC.
+  RDS route updates decode RBAC per-route settings.
+- HTTP external authorization calls cluster-backed HTTP or Envoy gRPC services.
+  It supports request-header selection, request-body checks, context extensions,
+  route metadata, failure-mode handling, response-header policies, removal of
+  selected request headers, gRPC query-parameter updates and removals, route
+  selection refresh after configured request-header and query mutations,
+  per-route controls, and authorization outcome statistics.
+- HTTP API Key Auth validates keys from request headers, query parameters, or
+  cookies and forwards the associated client identity. It supports source
+  precedence, credential and source overrides across route scopes, client
+  allowlists, credential removal, xDS decoding, config-dump redaction, and
+  allowed, unauthorized, and forbidden counters. Envoy v1.40.2 marks the API
+  as work-in-progress.
+- HTTP Basic Auth validates `{SHA}` htpasswd user data from inline, file, and
+  environment-variable data sources. It supports custom credential and username
+  headers, dynamic username metadata, `allow_missing`, request-URI challenge
+  realms, success and denial counters, and weighted-cluster, route,
+  virtual-host, route-configuration, and scoped-route user overrides.
+- HTTP JWT AuthN verifies RSA, RSA-PSS, ECDSA, EdDSA, and HMAC JWTs against
+  inline, file, environment-backed, or remote JWKS. Remote JWKS retrieval uses
+  configured clusters, cache durations, retry policies, and asynchronous refresh.
+  Verified JWTs can use a bounded provider-specific LRU cache with configurable
+  entry and token-size limits.
+  Providers can publish JOSE-header metadata and restrict subject claims with
+  Envoy string matchers. Selected space-delimited string claims can be normalized
+  to lists in payload metadata for route matching.
+  The filter supports provider and
+  audience requirements, route rules and named per-route requirements, header,
+  query-parameter, and cookie extraction, expiration checks, verified-payload
+  and JOSE-header dynamic metadata, verified claim headers, payload forwarding,
+  source-token forwarding control, and success and denial counters.
+- HTTP OAuth2 authorization-code flow with S256 PKCE, CSRF state validation,
+  cluster-backed token exchange, URL-encoded, Basic, TLS client, and
+  `PRIVATE_KEY_JWT` authentication, signed token cookies, refresh-token grants,
+  OpenID Connect logout redirects, token forwarding, retry policies, host
+  allowlists, cookie chunking, pass-through and failure matchers, route-scoped
+  full replacements and disablement, xDS decoding, config-dump redaction, and
+  filter statistics. Runtime migration settings support CBC-compatible writes,
+  GCM writes, and legacy CBC reads.
 - The HTTP CSRF filter checks the source origin on state-changing requests using
   the `Origin` header and `Referer` fallback. It supports Envoy string matchers
   for additional origins, runtime enforcement and shadow sampling, policy
@@ -195,6 +250,13 @@
   matching, built-in HTTP matching-input extensions for headers, metadata,
   addresses, local source type, SNI, and certificate identity, policy generation
   from route and virtual-host rules, and rate-limit counters.
+- HTTP global rate limits over HTTP/2 gRPC services, request-type selection,
+  staged route and virtual-host policies, per-route domains and policy
+  precedence, static and dynamic descriptor limit overrides, request and
+  descriptor hit addends, filter-state addends, descriptor-level X-RateLimit
+  options, response headers and dynamic metadata, failure-mode handling,
+  sampled enforcement, gRPC `RESOURCE_EXHAUSTED` replies, `Retry-After`,
+  response-derived stream-completion checks, xDS route decoding, and counters.
 - HTTP CORS policies across route configuration, virtual-host, route, and
   weighted-cluster scopes, with preflight handling, origin matching, sampling,
   and response headers.
@@ -228,8 +290,13 @@
   Source-IP and constant-key hash policies work with `RING_HASH` and `MAGLEV`.
   Idle-session expiry, circuit-breaker accounting, the `downstream_sess_active`
   gauge, and configurable downstream and upstream datagram receive sizes are
-  supported. Sessions use the remote
-  source address and port within their listener socket.
+  supported. File access logs support text and JSON formats with final and
+  periodic session records. Sessions use the remote source address and port
+  within their listener socket. Linux transparent source binding is available
+  with `use_original_src_ip` when the process has `CAP_NET_ADMIN`. Static HTTP
+  capsule session filters transform UDP datagrams in both directions, and UDP
+  tunneling uses pooled HTTP/2 CONNECT-UDP or POST streams with retry settings,
+  bounded buffering, request headers, and tunnel-connected access-log flushing.
 - Envoy `pipe` addresses for listeners, admin endpoints, and static or EDS
   upstreams, including filesystem permissions, Linux abstract paths, TLS,
   HTTP/1, HTTP/2, TCP proxying, and active health checks.
@@ -252,6 +319,17 @@
   and TCP clusters, with SDS certificates and validation contexts, SNI, trusted
   CA bundles, client certificates, automatic SNI SAN validation, and configured
   TLS protocol bounds, cipher-suite, ECDH group, and TLS signature-algorithm lists.
+  Upstream PROXY protocol v1 and v2 wrappers support raw and TLS inner sockets
+  for HTTP/1, HTTP/2, and TCP data-plane connections, active health checks, and
+  out-of-band ORCA reporting, preserving downstream address tuples and isolating
+  HTTP connection pools by address identity.
+  Listener PROXY protocol filters restore v1 and v2 address tuples before TLS
+  inspection and can select v2 TLVs for propagation. Upstream v2 transport
+  sockets combine passed-through TLVs with cluster and endpoint static values,
+  with endpoint values taking precedence by type. TCP proxy and upstream
+  transport configurations can also format TLVs from stream context with text
+  or JSON substitutions, including request headers, metadata, addresses, and
+  selected upstream cluster and host values.
   TLS contexts also accept Envoy's `FIPS_202205`, `CNSA1_202603`, and
   `CNSA2_202603` compliance profiles with runtime capability checks.
 - Envoy `VERIFY_TRUST_CHAIN` and `ACCEPT_UNTRUSTED` modes for downstream and

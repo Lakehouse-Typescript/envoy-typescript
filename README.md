@@ -79,6 +79,18 @@ The install step builds the native TLS session-ticket adapter with the
 `node-gyp` shipped with npm. A C++20 compiler toolchain and Python 3 support the
 build across Node.js releases.
 
+Run the local Envoy v1.40.2 differential fixtures with a matching Envoy binary.
+
+```sh
+ENVOY_BINARY=/path/to/envoy-1.40.2-linux-x86_64 npm run conformance
+```
+
+The conformance command validates each bootstrap with Envoy and compares HTTP
+responses from both implementations. Current fixtures cover cluster-free direct
+responses, HTTP/2, route matching, TLS SNI, RDS
+updates, CDS cluster lifecycle, and EDS endpoint delivery, replacement, and
+empty-cluster behavior. It runs separately from the standard test suite.
+
 See [UPSTREAM.md](UPSTREAM.md) for the upstream contract and [ROADMAP.md](ROADMAP.md) for project direction.
 
 ## License

@@ -13,8 +13,11 @@ Configure the proxy by following the request path from listeners through filters
 ## HTTP routing
 
 - [Configure a route](routing.md) — Add a direct response and forward requests to an upstream.
-- [HTTP filters](http-filters.md) — Configure request processing, buffering,
-  and mutations.
+- [HTTP filters](http-filters.md) — Configure authentication, request processing,
+  buffering, and mutations.
+- [HTTP access logging](access-logging.md) — Write formatted request records to
+  local files.
+- [HTTP tracing](tracing.md) — Export sampled spans over OTLP gRPC, Zipkin, Datadog, and AWS X-Ray.
 - [CORS](cors.md) — Set origin and preflight policies.
 - [URI-template rewrites](uri-template-rewrites.md) — Match paths and reuse captured values.
 - [HTTP retries](retries.md) — Configure retry conditions and backoff.
@@ -26,8 +29,9 @@ Configure the proxy by following the request path from listeners through filters
 - [HTTP/2 listeners](http2-listeners.md) — Configure downstream codecs and flow control.
 - [HTTP/2 CONNECT and upgrades](http2-connect.md) — Configure bidirectional streams.
 - [Downstream TLS](tls-listeners.md) — Configure listener certificates and ALPN.
+- [PROXY protocol](proxy-protocol.md) — Restore listener addresses and format or forward selected v2 TLVs upstream.
 - [HTTP/2 upstream clusters](upstream-http2.md) — Configure upstream sessions and TLS.
-- [UDP proxy](udp-proxy.md) — Configure UDP listeners, upstream sessions, load balancing, and statistics.
+- [UDP proxy](udp-proxy.md) — Configure UDP listeners, upstream sessions, load balancing, statistics, and file access logs.
 
 ## Dynamic discovery
 

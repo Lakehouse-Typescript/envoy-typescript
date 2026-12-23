@@ -42,6 +42,210 @@ test('redacts private keys and passwords from loaded configuration', () => {
   assert.equal(cluster.password.inline_bytes, Buffer.from('[redacted]').toString('base64'));
 });
 
+test('redacts OAuth2 SDS secrets in bootstrap, listener, and secret dumps', () => {
+  const filter = {
+    name: 'envoy.filters.http.oauth2',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2',
+      config: {
+        token_endpoint: { uri: 'https://identity.example.test/token', cluster: 'identity', timeout: '1s' },
+        authorization_endpoint: 'https://identity.example.test/authorize',
+        credentials: {
+          client_id: 'edge-client',
+          token_secret: { name: 'oauth-token' },
+          hmac_secret: { name: 'oauth-hmac' },
+        },
+        redirect_uri: 'https://api.example.test/callback',
+        redirect_path_matcher: { path: { prefix: '/callback' } },
+        signout_path: { path: { exact: '/logout' } },
+      },
+    },
+  };
+  const listener = {
+    name: 'ingress',
+    filter_chains: [{
+      filters: [{
+        name: 'envoy.filters.network.http_connection_manager',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
+          http_filters: [filter],
+        },
+      }],
+    }],
+  };
+  const bootstrap = {
+    static_resources: {
+      clusters: [],
+      listeners: [listener],
+      secrets: [
+        { name: 'oauth-token', generic_secret: { secret: { inline_string: 'oauth-client-secret' } } },
+        { name: 'oauth-hmac', generic_secret: { secret: { inline_string: 'oauth-hmac-secret' } } },
+      ],
+    },
+  };
+  const dump = createConfigDump({
+    bootstrap,
+    bootstrapLastUpdated: '2026-12-20T00:00:00.000Z',
+    dynamicClusters: [],
+    dynamicListeners: [],
+    dynamicRoutes: [],
+    dynamicEndpoints: [],
+    cdsVersionInfo: '',
+    ldsVersionInfo: '',
+    rdsVersionInfo: '',
+  }, new URLSearchParams());
+  const serialized = JSON.stringify(dump);
+  assert.equal(serialized.includes('oauth-client-secret'), false);
+  assert.equal(serialized.includes('oauth-hmac-secret'), false);
+  assert.equal(serialized.includes('oauth-token'), true);
+  assert.equal(serialized.includes('oauth-hmac'), true);
+});
+
+test('redacts inline Basic Auth user databases from bootstrap and listener dumps', () => {
+  const users = 'alice:{SHA}secret-digest';
+  const listener = {
+    name: 'ingress',
+    filter_chains: [{
+      filters: [{
+        name: 'envoy.filters.network.http_connection_manager',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
+          http_filters: [{
+            name: 'envoy.filters.http.basic_auth',
+            typed_config: {
+              '@type': 'type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth',
+              users: { inline_string: users },
+            },
+          }],
+        },
+      }],
+    }],
+  };
+  const dump = createConfigDump({
+    bootstrap: { static_resources: { clusters: [], listeners: [listener] } },
+    bootstrapLastUpdated: '2026-12-20T00:00:00.000Z',
+    dynamicClusters: [],
+    dynamicListeners: [],
+    dynamicRoutes: [],
+    dynamicEndpoints: [],
+    cdsVersionInfo: '',
+    ldsVersionInfo: '',
+    rdsVersionInfo: '',
+  }, new URLSearchParams());
+
+  const bootstrapFilter = dump.configs[0].bootstrap.static_resources.listeners[0]
+    .filter_chains[0].filters[0].typed_config.http_filters[0];
+  const listenerFilter = dump.configs.find((config) => config['@type'] === 'type.googleapis.com/envoy.admin.v3.ListenersConfigDump')
+    .static_listeners[0].listener.filter_chains[0].filters[0].typed_config.http_filters[0];
+  assert.equal(bootstrapFilter.typed_config.users.inline_string, '[redacted]');
+  assert.equal(listenerFilter.typed_config.users.inline_string, '[redacted]');
+});
+
+test('redacts API Key Auth credentials from bootstrap and dynamic route dumps', () => {
+  const filterType = 'type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth';
+  const routeType = 'type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute';
+  const routeConfig = {
+    name: 'dynamic-routes',
+    virtual_hosts: [{
+      name: 'api',
+      domains: ['api.example.test'],
+      routes: [{
+        match: { prefix: '/' },
+        route: { cluster: 'backend' },
+        typed_per_filter_config: {
+          'envoy.filters.http.api_key_auth': {
+            '@type': routeType,
+            credentials: [{ key: 'dynamic-route-secret', client: 'dynamic-client' }],
+          },
+        },
+      }],
+    }],
+  };
+  const listener = {
+    name: 'ingress',
+    filter_chains: [{
+      filters: [{
+        name: 'envoy.filters.network.http_connection_manager',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
+          http_filters: [{
+            name: 'envoy.filters.http.api_key_auth',
+            typed_config: {
+              '@type': filterType,
+              credentials: [{ key: 'bootstrap-secret', client: 'bootstrap-client' }],
+            },
+          }],
+          route_config: routeConfig,
+        },
+      }],
+    }],
+  };
+  const dump = createConfigDump({
+    bootstrap: { static_resources: { clusters: [], listeners: [listener] } },
+    bootstrapLastUpdated: '2026-12-20T00:00:00.000Z',
+    dynamicClusters: [],
+    dynamicListeners: [],
+    dynamicRoutes: [{ resource: routeConfig, versionInfo: 'rds-v1', lastUpdated: '2026-12-20T00:00:02.000Z' }],
+    dynamicEndpoints: [],
+    cdsVersionInfo: '',
+    ldsVersionInfo: '',
+    rdsVersionInfo: 'rds-v1',
+  }, new URLSearchParams());
+
+  const bootstrapFilter = dump.configs[0].bootstrap.static_resources.listeners[0]
+    .filter_chains[0].filters[0].typed_config.http_filters[0];
+  assert.deepEqual(bootstrapFilter.typed_config.credentials[0], {
+    key: '[redacted]',
+    client: 'bootstrap-client',
+  });
+  const routeDump = dump.configs.find((config) =>
+    config['@type'] === 'type.googleapis.com/envoy.admin.v3.RoutesConfigDump');
+  const dynamicCredential = routeDump.dynamic_route_configs[0].route_config.virtual_hosts[0]
+    .routes[0].typed_per_filter_config['envoy.filters.http.api_key_auth'].credentials[0];
+  assert.deepEqual(dynamicCredential, { key: '[redacted]', client: 'dynamic-client' });
+});
+
+test('redacts inline JWT JWKS data from bootstrap and listener dumps', () => {
+  const jwks = JSON.stringify({ keys: [{ kty: 'oct', k: 'symmetric-secret' }] });
+  const listener = {
+    name: 'ingress',
+    filter_chains: [{
+      filters: [{
+        name: 'envoy.filters.network.http_connection_manager',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
+          http_filters: [{
+            name: 'envoy.filters.http.jwt_authn',
+            typed_config: {
+              '@type': 'type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication',
+              providers: { primary: { local_jwks: { inline_string: jwks } } },
+            },
+          }],
+        },
+      }],
+    }],
+  };
+  const dump = createConfigDump({
+    bootstrap: { static_resources: { clusters: [], listeners: [listener] } },
+    bootstrapLastUpdated: '2026-12-20T00:00:00.000Z',
+    dynamicClusters: [],
+    dynamicListeners: [],
+    dynamicRoutes: [],
+    dynamicEndpoints: [],
+    cdsVersionInfo: '',
+    ldsVersionInfo: '',
+    rdsVersionInfo: '',
+  }, new URLSearchParams());
+
+  const bootstrapJwks = dump.configs[0].bootstrap.static_resources.listeners[0]
+    .filter_chains[0].filters[0].typed_config.http_filters[0].typed_config.providers.primary.local_jwks;
+  assert.equal(bootstrapJwks.inline_string, '[redacted]');
+  const listenerJwks = dump.configs.find((config) => config['@type'].endsWith('ListenersConfigDump'))
+    .static_listeners[0].listener.filter_chains[0].filters[0].typed_config.http_filters[0]
+    .typed_config.providers.primary.local_jwks;
+  assert.equal(listenerJwks.inline_string, '[redacted]');
+});
+
 test('includes static and dynamic Secret entries with sensitive data redacted', () => {
   const dump = createConfigDump({
     bootstrap: {

@@ -65,6 +65,17 @@ function localRateLimitPerRoute(config = {}) {
   });
 }
 
+function httpRateLimitConfig(config = {}) {
+  return {
+    '@type': 'type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit',
+    domain: 'api',
+    rate_limit_service: {
+      grpc_service: { envoy_grpc: { cluster_name: 'backend' } },
+    },
+    ...config,
+  };
+}
+
 function httpFaultFilter(config) {
   return {
     name: 'envoy.filters.http.fault',
@@ -726,6 +737,14 @@ test('parses Envoy listener filter-chain criteria and the TLS inspector', () => 
   };
   addTlsTransportSocket(bootstrap);
   listener.listener_filters = [{
+    name: 'envoy.filters.listener.proxy_protocol',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol',
+      allow_requests_without_proxy_protocol: true,
+      disallowed_versions: ['V1'],
+      pass_through_tlvs: { match_type: 'INCLUDE', tlv_type: [224, 225] },
+    },
+  }, {
     name: 'envoy.filters.listener.tls_inspector',
     typed_config: {
       '@type': 'type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector',
@@ -755,6 +774,11 @@ test('parses Envoy listener filter-chain criteria and the TLS inspector', () => 
     maxClientHelloSize: 4096,
     closeConnectionOnClientHelloParsingErrors: false,
   });
+  assert.deepEqual(normalized.proxyProtocol, {
+    allowRequestsWithoutProxyProtocol: true,
+    disallowedVersions: ['V1'],
+    passThroughTlvs: { matchType: 'INCLUDE', tlvTypes: [224, 225] },
+  });
   assert.equal(normalized.listenerFilters.timeoutMs, 2_000);
 });
 
@@ -773,6 +797,24 @@ test('validates filter-chain matching requirements and homogeneous listener chai
         },
       }];
     }, /enable_ja3_fingerprinting requires TLS fingerprint state/],
+    ['all PROXY versions disallowed', (bootstrap) => {
+      bootstrap.static_resources.listeners[0].listener_filters = [{
+        name: 'envoy.filters.listener.proxy_protocol',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol',
+          disallowed_versions: ['V1', 'V2'],
+        },
+      }];
+    }, /must allow at least one PROXY protocol version/],
+    ['PROXY filter after TLS inspector', (bootstrap) => {
+      bootstrap.static_resources.listeners[0].listener_filters = [{
+        name: 'envoy.filters.listener.tls_inspector',
+        typed_config: { '@type': 'type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector' },
+      }, {
+        name: 'envoy.filters.listener.proxy_protocol',
+        typed_config: { '@type': 'type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol' },
+      }];
+    }, /must place the PROXY protocol filter before the TLS inspector/],
     ['invalid filter-chain CIDR', (bootstrap) => {
       bootstrap.static_resources.listeners[0].filter_chains[0].filter_chain_match = {
         source_prefix_ranges: [{ address_prefix: '192.0.2.1', prefix_len: 33 }],
@@ -843,7 +885,10 @@ test('parses UDP proxy listener settings and datagram size limits', () => {
     statPrefix: 'datagram',
     cluster: 'backend',
     idleTimeoutMs: 2_500,
+    useOriginalSrcIp: false,
     usePerPacketLoadBalancing: true,
+    flushAccessLogOnTunnelConnected: false,
+    sessionFilters: [],
     upstreamMaxRxDatagramSize: 4_096,
     hashPolicy: { kind: 'key', key: 'call-session' },
   });
@@ -851,9 +896,18 @@ test('parses UDP proxy listener settings and datagram size limits', () => {
 
   const defaults = normalizeBootstrap(configureUdpBootstrap(tcpBootstrap(9000))).listeners[0];
   assert.equal(defaults.udpProxy.idleTimeoutMs, 60_000);
+  assert.equal(defaults.udpProxy.useOriginalSrcIp, false);
   assert.equal(defaults.udpProxy.usePerPacketLoadBalancing, false);
+  assert.equal(defaults.udpProxy.flushAccessLogOnTunnelConnected, false);
+  assert.deepEqual(defaults.udpProxy.sessionFilters, []);
   assert.equal(defaults.udpProxy.upstreamMaxRxDatagramSize, 1_500);
   assert.equal(defaults.downstreamMaxRxDatagramSize, 1_500);
+});
+
+test('parses the UDP original source address setting', () => {
+  const bootstrap = configureUdpBootstrap(tcpBootstrap(9000), { use_original_src_ip: true });
+  const listener = normalizeBootstrap(bootstrap).listeners[0];
+  assert.equal(listener.udpProxy.useOriginalSrcIp, true);
 });
 
 test('validates UDP proxy filter identity, routing, and supported options', () => {
@@ -863,8 +917,7 @@ test('validates UDP proxy filter identity, routing, and supported options', () =
     ['matcher routing', (bootstrap) => { const config = bootstrap.static_resources.listeners[0].listener_filters[0].typed_config; delete config.cluster; config.matcher = {}; }, /matcher requires UDP matcher routing/],
     ['multiple hash policies', (bootstrap) => { bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.hash_policies = [{ source_ip: true }, { key: 'second' }]; }, /supports one UDP proxy hash policy/],
     ['false source-IP hash policy', (bootstrap) => { bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.hash_policies = [{ source_ip: false }]; }, /source_ip must be true/],
-    ['original source address', (bootstrap) => { bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.use_original_src_ip = true; }, /requires transparent UDP socket support/],
-    ['UDP session filters', (bootstrap) => { bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.session_filters = [{ name: 'test' }]; }, /requires UDP session-filter support/],
+    ['unknown UDP session filter', (bootstrap) => { bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.session_filters = [{ name: 'test', typed_config: { '@type': 'type.googleapis.com/test.FilterConfig' } }]; }, /uses an unsupported UDP session filter test/],
   ];
   for (const [name, update, error] of cases) {
     const bootstrap = configureUdpBootstrap(tcpBootstrap(9000));
@@ -887,6 +940,77 @@ test('validates UDP proxy filter identity, routing, and supported options', () =
     pipe: { path: '/tmp/backend.sock' },
   };
   assert.throws(() => normalizeBootstrap(pipeEndpoint), /UDP proxy cluster backend requires socket-address endpoints/);
+});
+
+test('parses static HTTP capsule filters and UDP-over-HTTP/2 tunnel settings', () => {
+  const bootstrap = configureUdpBootstrap(tcpBootstrap(9000), {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+      },
+    }],
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      proxy_port: { value: 8443 },
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      retry_options: {
+        max_connect_attempts: { value: 3 },
+        backoff_options: { base_interval: '0.01s', max_interval: '1s' },
+      },
+      headers_to_add: [{ header: { key: 'x-downstream', value: '%DOWNSTREAM_REMOTE_ADDRESS%' } }],
+      buffer_options: {
+        max_buffered_datagrams: { value: 8 },
+        max_buffered_bytes: { value: 2048 },
+      },
+      propagate_response_headers: true,
+      propagate_response_trailers: true,
+    },
+    access_log_options: { flush_access_log_on_tunnel_connected: true },
+  });
+  bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const udpProxy = normalizeBootstrap(bootstrap).listeners[0].udpProxy;
+  assert.deepEqual(udpProxy.sessionFilters, [{ kind: 'http_capsule' }]);
+  assert.equal(udpProxy.flushAccessLogOnTunnelConnected, true);
+  assert.deepEqual(udpProxy.tunnelingConfig, {
+    proxyHost: 'proxy.example.test',
+    proxyPort: 8443,
+    targetHost: 'dns.example.test',
+    defaultTargetPort: 53,
+    usePost: false,
+    postPath: '/',
+    maxConnectAttempts: 3,
+    retryBaseIntervalMs: 10,
+    retryMaxIntervalMs: 1_000,
+    bufferEnabled: true,
+    maxBufferedDatagrams: 8,
+    maxBufferedBytes: 2_048,
+    propagateResponseHeaders: true,
+    propagateResponseTrailers: true,
+    headersToAdd: [{
+      name: 'x-downstream',
+      value: '%DOWNSTREAM_REMOTE_ADDRESS%',
+      appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+      keepEmptyValue: false,
+      formatValue: true,
+    }],
+  });
+
+  const zeroBackoff = configureUdpBootstrap(tcpBootstrap(9000), {
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      retry_options: { backoff_options: { base_interval: '0s' } },
+    },
+  });
+  assert.throws(() => normalizeBootstrap(zeroBackoff), /backoff_options\.base_interval must be greater than zero/);
+
+  const http1Cluster = configureUdpBootstrap(tcpBootstrap(9000), {
+    tunneling_config: { proxy_host: 'proxy.example.test', target_host: 'dns.example.test', default_target_port: 53 },
+  });
+  assert.throws(() => normalizeBootstrap(http1Cluster), /UDP tunnel cluster backend must use HTTP\/2/);
 });
 
 test('parses UDP matcher trees and validates every route cluster', () => {
@@ -987,6 +1111,7 @@ test('parses the checked-in Envoy YAML bootstrap', async () => {
   assert.equal(config.listeners[0].perConnectionBufferLimitBytes, 1_048_576);
   assert.equal(config.listeners[0].address.port, 10000);
   assert.equal(config.listeners[0].useRemoteAddress, false);
+  assert.equal(config.listeners[0].representIpv4RemoteAddressAsIpv4MappedIpv6, false);
   assert.equal(config.listeners[0].xffNumTrustedHops, 0);
   assert.equal(config.listeners[0].serverName, 'envoy');
   assert.equal(config.listeners[0].serverHeaderTransformation, 'OVERWRITE');
@@ -995,6 +1120,14 @@ test('parses the checked-in Envoy YAML bootstrap', async () => {
   assert.equal(config.listeners[0].alwaysSetRequestIdInResponse, false);
   assert.equal(config.clusters[0].name, 'application');
   assert.equal(config.clusters[0].endpoints[0].port, 8080);
+});
+
+test('parses the HCM IPv4-mapped remote address setting', () => {
+  const bootstrap = httpBootstrap(8080);
+  const manager = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  manager.use_remote_address = true;
+  manager.represent_ipv4_remote_address_as_ipv4_mapped_ipv6 = true;
+  assert.equal(normalizeBootstrap(bootstrap).listeners[0].representIpv4RemoteAddressAsIpv4MappedIpv6, true);
 });
 
 test('normalizes JSON-shaped static resources and default durations', () => {
@@ -1433,10 +1566,60 @@ test('parses TCP proxy source-IP and filter-state hash policies', () => {
   assert.throws(() => normalizeBootstrap(multiplePolicies), /supports one TCP proxy hash policy/);
 });
 
+test('parses TCP proxy PROXY protocol TLVs and merge policies', () => {
+  const bootstrap = tcpBootstrap(8080);
+  const tcpProxy = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  tcpProxy.proxy_protocol_tlvs = [
+    { type: 224, value: Buffer.from('configured').toString('base64') },
+    { type: 225, value: Buffer.from('extra').toString('base64') },
+  ];
+  tcpProxy.proxy_protocol_tlv_merge_policy = 'OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD';
+
+  const parsed = normalizeBootstrap(bootstrap).listeners[0];
+  assert.deepEqual(parsed.proxyProtocolTlvs, [
+    { type: 224, value: Buffer.from('configured') },
+    { type: 225, value: Buffer.from('extra') },
+  ]);
+  assert.equal(parsed.proxyProtocolTlvMergePolicy, 'OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD');
+
+  const emptyValue = tcpBootstrap(8080);
+  emptyValue.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.proxy_protocol_tlvs = [
+    { type: 224, value: '' },
+  ];
+  assert.throws(() => normalizeBootstrap(emptyValue), /value must contain at least one byte/);
+
+  const formattedValue = tcpBootstrap(8080);
+  formattedValue.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.proxy_protocol_tlvs = [
+    { type: 224, format_string: { text_format: '%DOWNSTREAM_REMOTE_ADDRESS%' } },
+  ];
+  assert.deepEqual(normalizeBootstrap(formattedValue).listeners[0].proxyProtocolTlvs, [
+    { type: 224, format: { formatString: '%DOWNSTREAM_REMOTE_ADDRESS%', omitEmptyValues: false } },
+  ]);
+
+  const jsonFormattedValue = tcpBootstrap(8080);
+  jsonFormattedValue.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.proxy_protocol_tlvs = [
+    {
+      type: 225,
+      format_string: {
+        omit_empty_values: true,
+        json_format: { cluster: '%UPSTREAM_CLUSTER%', host: '%UPSTREAM_HOST%' },
+      },
+    },
+  ];
+  assert.deepEqual(normalizeBootstrap(jsonFormattedValue).listeners[0].proxyProtocolTlvs, [
+    {
+      type: 225,
+      format: {
+        jsonFormat: { cluster: '%UPSTREAM_CLUSTER%', host: '%UPSTREAM_HOST%' },
+        omitEmptyValues: true,
+      },
+    },
+  ]);
+});
+
 test('rejects configured HTTP connection-manager and router settings without behavior', () => {
   const managerFields = [
     ['early_header_mutation_extensions', [{}]],
-    ['original_ip_detection_extensions', [{}]],
   ];
   for (const [name, value] of managerFields) {
     const bootstrap = httpBootstrap(8080);
@@ -2359,12 +2542,130 @@ test('parses local rate-limit descriptors and route descriptor policies', () => 
   const routeHitsAddend = structuredClone(bootstrap);
   routeHitsAddend.static_resources.listeners[0].filter_chains[0].filters[0]
     .typed_config.route_config.virtual_hosts[0].routes[1].route.rate_limits[0].hits_addend = { number: { value: 2 } };
-  assert.throws(() => normalizeBootstrap(routeHitsAddend), /hits_addend is only supported in filter-level rate_limits/);
+  assert.throws(() => normalizeBootstrap(routeHitsAddend), /hits_addend is only supported in filter-specific rate_limits/);
 
   const filterStage = structuredClone(bootstrap);
   filterStage.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
     .typed_config.rate_limits[0].stage = { value: 0 };
   assert.throws(() => normalizeBootstrap(filterStage), /stage is not supported in filter-level rate_limits/);
+});
+
+test('parses global HTTP rate limits and validates per-route policy support', () => {
+  const makeBootstrap = (perRoute = {}) => {
+    const bootstrap = httpBootstrap(8080);
+    bootstrap.static_resources.clusters[0].http2_protocol_options = {};
+    const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+    hcm.http_filters.unshift({
+      name: 'envoy.filters.http.ratelimit',
+      typed_config: httpRateLimitConfig({
+        stage: 2,
+        request_type: 'external',
+        timeout: '0.075s',
+        failure_mode_deny: true,
+        rate_limits: [{
+          actions: [{ generic_key: { descriptor_key: 'tier', descriptor_value: 'standard' } }],
+          hits_addend: { number: { value: 4 } },
+        }],
+        filter_enabled: { default_value: { numerator: 80, denominator: 'HUNDRED' } },
+        filter_enforced: { default_value: { numerator: 60, denominator: 'HUNDRED' } },
+        enable_x_ratelimit_headers: 'DRAFT_VERSION_03',
+        enable_retry_after_header: true,
+      }),
+    });
+    hcm.route_config.virtual_hosts[0].routes[1].typed_per_filter_config = {
+      'envoy.filters.http.ratelimit': {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute',
+        domain: 'tenant-api',
+        vh_rate_limits: 'INCLUDE',
+        rate_limits: [{
+          apply_on_stream_done: true,
+          actions: [{ generic_key: { descriptor_key: 'phase', descriptor_value: 'response' } }],
+          hits_addend: { format: '%RESP(x-usage)%' },
+          limit: { rate_limit: { requests_per_unit: 20, unit: 'MINUTE' } },
+          x_ratelimit_option: 'OFF',
+        }],
+      },
+    };
+    Object.assign(
+      hcm.route_config.virtual_hosts[0].routes[1].typed_per_filter_config['envoy.filters.http.ratelimit'],
+      perRoute,
+    );
+    return bootstrap;
+  };
+
+  const listener = normalizeBootstrap(makeBootstrap()).listeners[0];
+  assert.equal(listener.httpFilters[0].kind, 'rate_limit');
+  assert.equal(listener.httpFilters[0].config.domain, 'api');
+  assert.equal(listener.httpFilters[0].config.stage, 2);
+  assert.equal(listener.httpFilters[0].config.requestType, 'EXTERNAL');
+  assert.equal(listener.httpFilters[0].config.timeoutMs, 75);
+  assert.deepEqual(listener.httpFilters[0].config.rateLimits[0].hitsAddend, {
+    kind: 'number',
+    value: 4,
+    isNegativeHits: false,
+  });
+  assert.equal(listener.httpFilters[0].config.failureModeDeny, true);
+  assert.equal(listener.httpFilters[0].config.enableXRateLimitHeaders, true);
+  assert.equal(listener.httpFilters[0].config.enableRetryAfterHeader, true);
+  assert.deepEqual(listener.virtualHosts[0].routes[1].rateLimitPerRouteConfig, {
+    disabled: false,
+    domain: 'tenant-api',
+    vhRateLimits: 'INCLUDE',
+    rateLimits: [{
+      stage: 0,
+      actions: [{ kind: 'generic_key', descriptorKey: 'phase', descriptorValue: 'response' }],
+      applyOnStreamDone: true,
+      hitsAddend: { kind: 'format', value: '%RESP(x-usage)%', isNegativeHits: false },
+      limit: { kind: 'static', requestsPerUnit: 20, unit: 'MINUTE' },
+      xRateLimitOption: 'OFF',
+    }],
+  });
+
+  const grpcServiceTimeout = makeBootstrap();
+  const grpcService = grpcServiceTimeout.static_resources.listeners[0].filter_chains[0].filters[0]
+    .typed_config.http_filters[0].typed_config.rate_limit_service.grpc_service;
+  grpcService.timeout = '2s';
+  assert.equal(normalizeBootstrap(grpcServiceTimeout).listeners[0].httpFilters[0].config.timeoutMs, 75);
+
+  const defaultFilterTimeout = makeBootstrap();
+  const filterConfig = defaultFilterTimeout.static_resources.listeners[0].filter_chains[0].filters[0]
+    .typed_config.http_filters[0].typed_config;
+  delete filterConfig.timeout;
+  filterConfig.rate_limit_service.grpc_service.timeout = '2s';
+  assert.equal(normalizeBootstrap(defaultFilterTimeout).listeners[0].httpFilters[0].config.timeoutMs, 20);
+
+  const genericRouteHitsAddend = makeBootstrap();
+  genericRouteHitsAddend.static_resources.listeners[0].filter_chains[0].filters[0]
+    .typed_config.route_config.virtual_hosts[0].routes[1].route.rate_limits = [{
+      actions: [{ generic_key: { descriptor_value: 'route' } }],
+      hits_addend: { number: { value: 2 } },
+    }];
+  assert.throws(() => normalizeBootstrap(genericRouteHitsAddend), /hits_addend is only supported in filter-specific rate_limits/);
+
+  const genericVirtualHostHitsAddend = makeBootstrap();
+  genericVirtualHostHitsAddend.static_resources.listeners[0].filter_chains[0].filters[0]
+    .typed_config.route_config.virtual_hosts[0].rate_limits = [{
+      actions: [{ generic_key: { descriptor_value: 'host' } }],
+      hits_addend: { number: { value: 2 } },
+    }];
+  assert.throws(() => normalizeBootstrap(genericVirtualHostHitsAddend), /hits_addend is only supported in filter-specific rate_limits/);
+
+  assert.throws(() => normalizeBootstrap(makeBootstrap({
+    rate_limits: [{ stage: { value: 0 }, actions: [{ generic_key: { descriptor_value: 'response' } }] }],
+  })), /stage is not supported in per-route filter rate_limits/);
+  assert.throws(() => normalizeBootstrap(makeBootstrap({
+    rate_limits: [{ disable_key: 'billing', actions: [{ generic_key: { descriptor_value: 'response' } }] }],
+  })), /disable_key is not supported in per-route filter rate_limits/);
+  assert.throws(() => normalizeBootstrap(makeBootstrap({
+    rate_limits: [{
+      actions: [{ dynamic_metadata: {
+        descriptor_key: 'plan',
+        metadata_key: { key: 'envoy.billing', path: [{ key: 'plan' }] },
+      } }],
+    }],
+  })), /does not support the dynamic_metadata action/);
+  assert.throws(() => normalizeBootstrap(makeBootstrap({ override_option: 'OVERRIDE_POLICY' })), /override_option is not implemented/);
+  assert.throws(() => normalizeBootstrap(makeBootstrap({ rate_limits: [{ actions: [{ generic_key: { descriptor_value: 'response' } }], limit: {} }] })), /requires exactly one of dynamic_metadata, rate_limit/);
 });
 
 test('parses dynamic and route-entry metadata local rate-limit actions', () => {
@@ -3276,6 +3577,301 @@ test('parses JSON-to-Metadata request and response rules with protobuf values an
   emptyRules.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
     .typed_config.request_rules.rules = [];
   assert.throws(() => normalizeBootstrap(emptyRules), /request_rules\.rules must contain at least one rule/);
+});
+
+test('parses Basic Auth filter settings and route-scope user overrides', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const users = `alice:{SHA}${createHash('sha1').update('secret').digest('base64')}`;
+  hcm.http_filters.unshift({
+    name: 'envoy.filters.http.basic_auth',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth',
+      users: { inline_string: users },
+      forward_username_header: 'x-authenticated-user',
+      authentication_header: 'x-api-authorization',
+      allow_missing: true,
+      emit_dynamic_metadata: true,
+      realm: 'edge',
+    },
+  });
+  const perRoute = (username, password, realm) => ({
+    '@type': 'type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute',
+    users: { inline_string: `${username}:{SHA}${createHash('sha1').update(password).digest('base64')}` },
+    realm,
+  });
+  hcm.route_config.typed_per_filter_config = {
+    'envoy.filters.http.basic_auth': perRoute('global', 'global-secret', 'route-config'),
+  };
+  const virtualHost = hcm.route_config.virtual_hosts[0];
+  virtualHost.typed_per_filter_config = { 'envoy.filters.http.basic_auth': perRoute('host', 'host-secret', 'host') };
+  const apiRoute = virtualHost.routes.find((route) => route.match.prefix === '/api');
+  apiRoute.typed_per_filter_config = { 'envoy.filters.http.basic_auth': perRoute('route', 'route-secret', 'route') };
+  apiRoute.route = {
+    weighted_clusters: {
+      clusters: [{
+        name: 'backend',
+        weight: 100,
+        typed_per_filter_config: {
+          'envoy.filters.http.basic_auth': perRoute('weighted', 'weighted-secret', 'weighted'),
+        },
+      }],
+    },
+  };
+
+  const normalized = normalizeBootstrap(bootstrap).listeners[0];
+  assert.deepEqual(normalized.httpFilters[0], {
+    kind: 'basic_auth',
+    enabled: true,
+    config: {
+      users: { kind: 'inline', value: Buffer.from(users) },
+      forwardUsernameHeader: 'x-authenticated-user',
+      authenticationHeader: 'x-api-authorization',
+      allowMissing: true,
+      emitDynamicMetadata: true,
+      realm: 'edge',
+      metadataNamespace: 'envoy.filters.http.basic_auth',
+    },
+  });
+  assert.deepEqual(normalized.basicAuthPerRouteConfig, {
+    disabled: false,
+    config: {
+      users: { kind: 'inline', value: Buffer.from(`global:{SHA}${createHash('sha1').update('global-secret').digest('base64')}`) },
+      realm: 'route-config',
+    },
+  });
+  assert.equal(normalized.virtualHosts[0].basicAuthPerRouteConfig.config.realm, 'host');
+  assert.equal(normalized.virtualHosts[0].routes.find((route) => route.match.value === '/api')
+    .basicAuthPerRouteConfig.config.realm, 'route');
+  assert.equal(normalized.virtualHosts[0].routes.find((route) => route.match.value === '/api')
+    .action.clusters[0].basicAuthPerRouteConfig.config.realm, 'weighted');
+
+  const invalidFormat = structuredClone(bootstrap);
+  invalidFormat.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
+    .typed_config.users.inline_string = 'alice:plaintext';
+  assert.throws(() => normalizeBootstrap(invalidFormat), /unsupported htpasswd format/);
+
+  const duplicate = structuredClone(bootstrap);
+  duplicate.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
+    .typed_config.users.inline_string = `${users}\n${users}`;
+  assert.throws(() => normalizeBootstrap(duplicate), /duplicate users/);
+
+  const invalidHeader = structuredClone(bootstrap);
+  invalidHeader.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
+    .typed_config.authentication_header = 'Authorization Header';
+  assert.throws(() => normalizeBootstrap(invalidHeader), /authentication_header must be an HTTP header name/);
+});
+
+test('parses API Key Auth credentials, key sources, forwarding, and route-scope overrides', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.http_filters.unshift({
+    name: 'envoy.filters.http.api_key_auth',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth',
+      credentials: [{ key: 'base-secret', client: 'base-client' }],
+      key_sources: [{ header: 'X-API-Key', query: 'key', cookie: 'session' }],
+      forwarding: { header: 'X-Client-ID', hide_credentials: true },
+    },
+  });
+  const perRoute = (key, client, allowedClients) => ({
+    '@type': 'type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute',
+    credentials: [{ key, client }],
+    key_sources: [{ header: 'X-Route-Key' }],
+    allowed_clients: allowedClients,
+    forwarding: { header: 'x-route-client', hide_credentials: false },
+  });
+  const routeConfig = hcm.route_config;
+  routeConfig.typed_per_filter_config = {
+    'envoy.filters.http.api_key_auth': perRoute('global-secret', 'global-client', []),
+  };
+  const virtualHost = routeConfig.virtual_hosts[0];
+  virtualHost.typed_per_filter_config = {
+    'envoy.filters.http.api_key_auth': perRoute('host-secret', 'host-client', ['host-client']),
+  };
+  const apiRoute = virtualHost.routes.find((route) => route.match.prefix === '/api');
+  apiRoute.typed_per_filter_config = {
+    'envoy.filters.http.api_key_auth': perRoute('route-secret', 'route-client', ['route-client']),
+  };
+  apiRoute.route = {
+    weighted_clusters: {
+      clusters: [{
+        name: 'backend',
+        weight: 100,
+        typed_per_filter_config: {
+          'envoy.filters.http.api_key_auth': perRoute('weighted-secret', 'weighted-client', ['weighted-client']),
+        },
+      }],
+    },
+  };
+
+  const normalized = normalizeBootstrap(bootstrap).listeners[0];
+  assert.deepEqual(normalized.httpFilters[0], {
+    kind: 'api_key_auth',
+    enabled: true,
+    config: {
+      credentials: [{ key: 'base-secret', client: 'base-client' }],
+      keySources: [{ header: 'x-api-key', query: 'key', cookie: 'session' }],
+      forwarding: { header: 'x-client-id', hideCredentials: true },
+    },
+  });
+  assert.deepEqual(normalized.apiKeyAuthPerRouteConfig, {
+    disabled: false,
+    config: {
+      credentials: [{ key: 'global-secret', client: 'global-client' }],
+      keySources: [{ header: 'x-route-key', query: '', cookie: '' }],
+      allowedClients: [],
+      forwarding: { header: 'x-route-client', hideCredentials: false },
+    },
+  });
+  assert.equal(normalized.virtualHosts[0].apiKeyAuthPerRouteConfig.config.credentials[0].key, 'host-secret');
+  const route = normalized.virtualHosts[0].routes.find((entry) => entry.match.value === '/api');
+  assert.equal(route.apiKeyAuthPerRouteConfig.config.credentials[0].key, 'route-secret');
+  assert.equal(route.action.clusters[0].apiKeyAuthPerRouteConfig.config.credentials[0].key, 'weighted-secret');
+
+  const duplicate = structuredClone(bootstrap);
+  duplicate.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
+    .typed_config.credentials.push({ key: 'base-secret', client: 'duplicate-client' });
+  assert.throws(() => normalizeBootstrap(duplicate), /credentials must use unique keys/);
+
+  const invalidSource = structuredClone(bootstrap);
+  invalidSource.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
+    .typed_config.key_sources = [{}];
+  assert.throws(() => normalizeBootstrap(invalidSource), /must configure a header, query, or cookie key source/);
+
+  const invalidHeader = structuredClone(bootstrap);
+  invalidHeader.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0]
+    .typed_config.key_sources = [{ header: 'X API Key' }];
+  assert.throws(() => normalizeBootstrap(invalidHeader), /header must be an HTTP header name/);
+});
+
+test('parses External Auth filter services and route-level check settings', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.http_filters.unshift({
+    name: 'envoy.filters.http.ext_authz',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz',
+      http_service: {
+        server_uri: { uri: 'https://auth.example.test/check', cluster: 'backend', timeout: '0.25s' },
+        path_prefix: '/authorize',
+        authorization_request: {
+          allowed_headers: { patterns: [{ exact: 'x-tenant' }, { prefix: 'x-user-' }] },
+          headers_to_add: [{ key: 'x-auth-source', value: 'edge' }],
+        },
+        authorization_response: {
+          allowed_upstream_headers: { patterns: [{ prefix: 'x-user-' }] },
+          allowed_client_headers: { patterns: [{ exact: 'www-authenticate' }] },
+          dynamic_metadata_from_headers: { patterns: [{ exact: 'x-authz-role' }] },
+        },
+      },
+      failure_mode_allow: true,
+      failure_mode_allow_header_add: true,
+      with_request_body: { max_request_bytes: 8192, allow_partial_message: true },
+      clear_route_cache: true,
+      clear_route_cache_headers: ['X-Route', 'x-tenant'],
+      status_on_error: { code: 503 },
+      stat_prefix: 'policy',
+    },
+  });
+  const perRoute = (checkSettings) => ({
+    '@type': 'type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute',
+    check_settings: checkSettings,
+  });
+  hcm.route_config.typed_per_filter_config = {
+    'envoy.filters.http.ext_authz': perRoute({ context_extensions: { tenant: 'route-config' } }),
+  };
+  const virtualHost = hcm.route_config.virtual_hosts[0];
+  virtualHost.typed_per_filter_config = {
+    'envoy.filters.http.ext_authz': {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute',
+      disabled: true,
+    },
+  };
+  const apiRoute = virtualHost.routes.find((route) => route.match.prefix === '/api');
+  apiRoute.typed_per_filter_config = {
+    'envoy.filters.http.ext_authz': perRoute({
+      context_extensions: { tenant: 'api', policy: 'strict' },
+      with_request_body: { max_request_bytes: 4096, pack_as_bytes: true },
+    }),
+  };
+  apiRoute.route = {
+    weighted_clusters: {
+      clusters: [{
+        name: 'backend',
+        weight: 100,
+        typed_per_filter_config: {
+          'envoy.filters.http.ext_authz': {
+            '@type': 'type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute',
+            disabled: false,
+          },
+        },
+      }],
+    },
+  };
+
+  const normalized = normalizeBootstrap(bootstrap).listeners[0];
+  assert.deepEqual(normalized.httpFilters[0], {
+    kind: 'ext_authz',
+    enabled: true,
+    config: {
+      service: {
+        kind: 'http',
+        cluster: 'backend',
+        scheme: 'https',
+        authority: 'auth.example.test',
+        timeoutMs: 250,
+        pathPrefix: '/authorize',
+        allowedHeaders: [
+          { kind: 'exact', value: 'x-tenant', ignoreCase: false },
+          { kind: 'prefix', value: 'x-user-', ignoreCase: false },
+        ],
+        headersToAdd: [{ name: 'x-auth-source', value: 'edge', appendAction: 'OVERWRITE_IF_EXISTS_OR_ADD', keepEmptyValue: true }],
+        responseHeaders: {
+          allowedUpstreamHeaders: [{ kind: 'prefix', value: 'x-user-', ignoreCase: false }],
+          allowedClientHeaders: [{ kind: 'exact', value: 'www-authenticate', ignoreCase: false }],
+          dynamicMetadataFromHeaders: [{ kind: 'exact', value: 'x-authz-role', ignoreCase: false }],
+        },
+      },
+      failureModeAllow: true,
+      failureModeAllowHeaderAdd: true,
+      withRequestBody: { maxRequestBytes: 8192, allowPartialMessage: true, packAsBytes: false },
+      clearRouteCache: true,
+      clearRouteCacheHeaders: ['x-route', 'x-tenant'],
+      statusOnError: 503,
+      statPrefix: 'policy',
+      metadataContextNamespaces: [],
+      routeMetadataContextNamespaces: [],
+      disallowedHeaders: [],
+    },
+  });
+  assert.deepEqual(normalized.virtualHosts[0].extAuthzPerRouteConfig, {
+    disabled: true,
+  });
+  const route = normalized.virtualHosts[0].routes.find((candidate) => candidate.match.value === '/api');
+  assert.deepEqual(route.extAuthzPerRouteConfig, {
+    disabled: false,
+    checkSettings: {
+      contextExtensions: { tenant: 'api', policy: 'strict' },
+      disableRequestBodyBuffering: false,
+      withRequestBody: { maxRequestBytes: 4096, allowPartialMessage: false, packAsBytes: true },
+    },
+  });
+  assert.deepEqual(route.action.clusters[0].extAuthzPerRouteConfig, { disabled: false });
+
+  const invalidPath = structuredClone(bootstrap);
+  invalidPath.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0].typed_config.http_service.path_prefix = '/x';
+  invalidPath.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0].typed_config.http_service.path_override = '/y';
+  assert.throws(() => normalizeBootstrap(invalidPath), /must use only one of path_prefix or path_override/);
+
+  const invalidBodyLimit = structuredClone(bootstrap);
+  invalidBodyLimit.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.http_filters[0].typed_config.with_request_body = { max_request_bytes: 0 };
+  assert.throws(() => normalizeBootstrap(invalidBodyLimit), /max_request_bytes must be an integer from 1 through 4294967295/);
+
+  const invalidRouteCacheHeader = structuredClone(bootstrap);
+  invalidRouteCacheHeader.static_resources.listeners[0].filter_chains[0].filters[0]
+    .typed_config.http_filters[0].typed_config.clear_route_cache_headers = ['invalid header'];
+  assert.throws(() => normalizeBootstrap(invalidRouteCacheHeader), /must be an HTTP header name/);
 });
 
 test('parses string filter state setters and route matchers', () => {
@@ -4431,6 +5027,98 @@ test('parses upstream TLS validation and client certificate settings', () => {
   const autoSniValidationWithoutSni = structuredClone(autoSniValidation);
   delete autoSniValidationWithoutSni.static_resources.clusters[0].transport_socket.typed_config.sni;
   assert.throws(() => normalizeBootstrap(autoSniValidationWithoutSni), /requires sni or auto_host_sni/);
+});
+
+test('parses upstream PROXY protocol transports with raw and TLS inner sockets', () => {
+  const rawBootstrap = httpBootstrap(8080);
+  rawBootstrap.static_resources.clusters[0].transport_socket = {
+    name: 'envoy.transport_sockets.upstream_proxy_protocol',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport',
+      config: { version: 'V2' },
+      transport_socket: {
+        name: 'envoy.transport_sockets.raw_buffer',
+        typed_config: { '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer' },
+      },
+    },
+  };
+  const rawCluster = normalizeBootstrap(rawBootstrap).clusters[0];
+  assert.deepEqual(rawCluster.upstreamProxyProtocol, { version: 'V2' });
+  assert.equal(rawCluster.upstreamTls, undefined);
+
+  const addedTlvs = structuredClone(rawBootstrap);
+  addedTlvs.static_resources.clusters[0].transport_socket.typed_config.config.added_tlvs = [
+    { type: 240, value: Buffer.from('cluster-value').toString('base64') },
+    { type: 241, format_string: { text_format: '%UPSTREAM_CLUSTER%' } },
+  ];
+  addedTlvs.static_resources.clusters[0].load_assignment.endpoints[0].lb_endpoints[0].metadata = {
+    typed_filter_metadata: {
+      'envoy.transport_sockets.proxy_protocol': {
+        '@type': 'type.googleapis.com/envoy.config.core.v3.PerHostConfig',
+        added_tlvs: [{ type: 240, value: Buffer.from('host-value').toString('base64') }],
+      },
+    },
+  };
+  const addedTlvsCluster = normalizeBootstrap(addedTlvs).clusters[0];
+  assert.deepEqual(addedTlvsCluster.upstreamProxyProtocol.addedTlvs, [
+    { type: 240, value: Buffer.from('cluster-value') },
+    { type: 241, format: { formatString: '%UPSTREAM_CLUSTER%', omitEmptyValues: false } },
+  ]);
+  assert.deepEqual(addedTlvsCluster.endpoints[0].proxyProtocolAddedTlvs, [
+    { type: 240, value: Buffer.from('host-value') },
+  ]);
+
+  const tlsBootstrap = httpBootstrap(8080);
+  tlsBootstrap.static_resources.clusters[0].http2_protocol_options = {};
+  tlsBootstrap.static_resources.clusters[0].transport_socket = {
+    name: 'envoy.transport_sockets.upstream_proxy_protocol',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport',
+      config: { version: 'V1' },
+      transport_socket: {
+        name: 'envoy.transport_sockets.tls',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext',
+          sni: 'localhost',
+          common_tls_context: { alpn_protocols: ['h2'] },
+        },
+      },
+    },
+  };
+  const tlsCluster = normalizeBootstrap(tlsBootstrap).clusters[0];
+  assert.deepEqual(tlsCluster.upstreamProxyProtocol, { version: 'V1' });
+  assert.equal(tlsCluster.upstreamTls.sni, 'localhost');
+  assert.deepEqual(tlsCluster.upstreamTls.alpnProtocols, ['h2']);
+
+  const invalidTlv = structuredClone(rawBootstrap);
+  invalidTlv.static_resources.clusters[0].transport_socket.typed_config.config.pass_through_tlvs = {
+    match_type: 'INCLUDE_ALL',
+  };
+  assert.deepEqual(normalizeBootstrap(invalidTlv).clusters[0].upstreamProxyProtocol.passThroughTlvs, {
+    matchType: 'INCLUDE_ALL',
+    tlvTypes: [],
+  });
+
+  const invalidTlvType = structuredClone(rawBootstrap);
+  invalidTlvType.static_resources.clusters[0].transport_socket.typed_config.config.added_tlvs = [
+    { type: 256, value: Buffer.from('too-large').toString('base64') },
+  ];
+  assert.throws(() => normalizeBootstrap(invalidTlvType), /added_tlvs\[0\].type must be an unsigned integer no greater than 255/);
+
+  const dynamicTlv = structuredClone(rawBootstrap);
+  dynamicTlv.static_resources.clusters[0].transport_socket.typed_config.config.added_tlvs = [
+    {
+      type: 240,
+      format_string: { text_format_source: { inline_string: '%DOWNSTREAM_REMOTE_ADDRESS%' } },
+    },
+  ];
+  assert.deepEqual(normalizeBootstrap(dynamicTlv).clusters[0].upstreamProxyProtocol.addedTlvs, [
+    { type: 240, format: { formatString: '%DOWNSTREAM_REMOTE_ADDRESS%', omitEmptyValues: false } },
+  ]);
+
+  const invalidInnerSocket = structuredClone(rawBootstrap);
+  invalidInnerSocket.static_resources.clusters[0].transport_socket.typed_config.transport_socket.name = 'envoy.transport_sockets.custom';
+  assert.throws(() => normalizeBootstrap(invalidInnerSocket), /must identify envoy\.transport_sockets\.tls or envoy\.transport_sockets\.raw_buffer/);
 });
 
 test('parses RingHash, Maglev, route hash policies, and endpoint hash keys', () => {
@@ -6175,6 +6863,61 @@ test('normalizes HTTP connection manager forwarded-header settings', () => {
   assert.throws(() => normalizeBootstrap(bootstrap), /xff_num_trusted_hops must be an integer/);
 });
 
+test('parses original IP detection extensions and validates their HCM constraints', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.original_ip_detection_extensions = [{
+    name: 'envoy.http.original_ip_detection.xff',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.XffConfig',
+      xff_trusted_cidrs: {
+        cidrs: [{ address_prefix: '127.0.0.0', prefix_len: 8 }],
+      },
+      skip_xff_append: { value: false },
+    },
+  }, {
+    name: 'envoy.http.original_ip_detection.custom_header',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig',
+      header_name: 'X-Client-IP',
+      allow_extension_to_set_address_as_trusted: true,
+      reject_with_status: { code: 403 },
+    },
+  }];
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].originalIpDetectionExtensions, [
+    {
+      kind: 'xff',
+      xffNumTrustedHops: 0,
+      xffTrustedCidrs: [{ addressPrefix: '127.0.0.0', prefixLength: 8 }],
+      skipXffAppend: false,
+    },
+    {
+      kind: 'custom_header',
+      headerName: 'x-client-ip',
+      allowExtensionToSetAddressAsTrusted: true,
+      rejectWithStatus: 403,
+    },
+  ]);
+
+  const xffConflict = structuredClone(bootstrap);
+  xffConflict.static_resources.listeners[0].filter_chains[0].filters[0]
+    .typed_config.original_ip_detection_extensions[0].typed_config.xff_num_trusted_hops = 1;
+  assert.throws(() => normalizeBootstrap(xffConflict), /cannot set both xff_num_trusted_hops and xff_trusted_cidrs/);
+
+  const remoteAddressConflict = structuredClone(bootstrap);
+  remoteAddressConflict.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.use_remote_address = true;
+  assert.throws(() => normalizeBootstrap(remoteAddressConflict), /cannot be combined with use_remote_address/);
+
+  const trustedHopsConflict = structuredClone(bootstrap);
+  trustedHopsConflict.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.xff_num_trusted_hops = 1;
+  assert.throws(() => normalizeBootstrap(trustedHopsConflict), /cannot be combined with xff_num_trusted_hops/);
+
+  const unsupported = structuredClone(bootstrap);
+  unsupported.static_resources.listeners[0].filter_chains[0].filters[0]
+    .typed_config.original_ip_detection_extensions[0].name = 'envoy.http.original_ip_detection.future';
+  assert.throws(() => normalizeBootstrap(unsupported), /uses an unsupported original IP detection extension/);
+});
+
 test('normalizes slow-start settings from legacy and typed load-balancer configurations', () => {
   const expectedDefaults = { windowMs: 30_000, aggression: 1, minWeightPercent: 10 };
   const legacyRoundRobin = httpBootstrap(8080);
@@ -6738,6 +7481,472 @@ test('normalizes HTTP connection manager request timeouts', () => {
   assert.throws(() => normalizeBootstrap(bootstrap), /request_timeout must be a non-negative safe duration/);
 });
 
+test('normalizes HTTP file access logs with text and JSON formats', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.access_log = [
+    {
+      name: 'envoy.access_loggers.file',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+        path: '/tmp/envoy-http-access.log',
+        log_format: { text_format_source: { inline_string: '%REQ(:METHOD)% %RESPONSE_CODE%\n' } },
+      },
+    },
+    {
+      name: 'envoy.access_loggers.file',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+        path: '/tmp/envoy-http-access.jsonl',
+        log_format: { json_format: { method: '%REQ(:METHOD)%', status: '%RESPONSE_CODE%' } },
+      },
+    },
+  ];
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].accessLogs, [
+    {
+      path: '/tmp/envoy-http-access.log',
+      formatString: '%REQ(:METHOD)% %RESPONSE_CODE%\n',
+      omitEmptyValues: false,
+    },
+    {
+      path: '/tmp/envoy-http-access.jsonl',
+      jsonFormat: { method: '%REQ(:METHOD)%', status: '%RESPONSE_CODE%' },
+      omitEmptyValues: false,
+    },
+  ]);
+
+  hcm.access_log[0].filter = { not_health_check_filter: {} };
+  assert.throws(() => normalizeBootstrap(bootstrap), /filter requires access-log filter evaluation/);
+  delete hcm.access_log[0].filter;
+  delete hcm.access_log[0].typed_config.log_format;
+  hcm.access_log[0].typed_config.typed_json_format = { status: '%RESPONSE_CODE%' };
+  assert.throws(() => normalizeBootstrap(bootstrap), /typed_json_format requires typed JSON access-log formatting/);
+  delete hcm.access_log[0].typed_config.typed_json_format;
+  hcm.access_log.shift();
+  delete hcm.access_log[0].typed_config.log_format;
+  hcm.access_log[0].typed_config.json_format = { method: '%UNSUPPORTED%' };
+  assert.throws(() => normalizeBootstrap(bootstrap), /uses an unsupported HTTP header formatter operator/);
+});
+
+test('parses UDP file access logs and periodic session flush options', () => {
+  const bootstrap = configureUdpBootstrap(tcpBootstrap(9000), {
+    access_log: [
+      {
+        name: 'envoy.access_loggers.file',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+          path: '/tmp/envoy-udp-access.log',
+          log_format: {
+            text_format_source: {
+              inline_string: '%START_TIME% %DOWNSTREAM_LOCAL_ADDRESS% %DOWNSTREAM_REMOTE_ADDRESS% %BYTES_RECEIVED% %BYTES_SENT% %UPSTREAM_CLUSTER% %UPSTREAM_HOST%\n',
+            },
+            omit_empty_values: true,
+          },
+        },
+      },
+      {
+        name: 'envoy.access_loggers.file',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog',
+          path: '/tmp/envoy-udp-access.jsonl',
+          json_format: { received: '%BYTES_RECEIVED%', sent: '%BYTES_SENT%' },
+        },
+      },
+    ],
+    access_log_options: { access_log_flush_interval: '0.25s' },
+  });
+  const udpProxy = normalizeBootstrap(bootstrap).listeners[0].udpProxy;
+  assert.equal(udpProxy.accessLogFlushIntervalMs, 250);
+  assert.deepEqual(udpProxy.accessLogs, [
+    {
+      path: '/tmp/envoy-udp-access.log',
+      formatString: '%START_TIME% %DOWNSTREAM_LOCAL_ADDRESS% %DOWNSTREAM_REMOTE_ADDRESS% %BYTES_RECEIVED% %BYTES_SENT% %UPSTREAM_CLUSTER% %UPSTREAM_HOST%\n',
+      omitEmptyValues: true,
+    },
+    {
+      path: '/tmp/envoy-udp-access.jsonl',
+      jsonFormat: { received: '%BYTES_RECEIVED%', sent: '%BYTES_SENT%' },
+      omitEmptyValues: false,
+    },
+  ]);
+
+  const filter = bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.access_log[0];
+  filter.filter = { not_health_check_filter: {} };
+  assert.throws(() => normalizeBootstrap(bootstrap), /filter requires access-log filter evaluation/);
+  delete filter.filter;
+  bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.access_log_options.access_log_flush_interval = '0.0001s';
+  assert.throws(() => normalizeBootstrap(bootstrap), /access_log_flush_interval must be at least 1ms/);
+  bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.access_log_options.access_log_flush_interval = '1s';
+  bootstrap.static_resources.listeners[0].listener_filters[0].typed_config.access_log_options.flush_access_log_on_tunnel_connected = true;
+  assert.throws(() => normalizeBootstrap(bootstrap), /flush_access_log_on_tunnel_connected requires UDP tunneling behavior/);
+});
+
+test('normalizes HTTP OpenTelemetry tracing and validates its gRPC cluster', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'trace-service';
+  traceCluster.http2_protocol_options = {};
+  traceCluster.load_assignment.cluster_name = 'trace-service';
+  bootstrap.static_resources.clusters.push(traceCluster);
+  hcm.tracing = {
+    client_sampling: { value: 12.5 },
+    random_sampling: { value: 0 },
+    overall_sampling: { value: 50 },
+    no_context_propagation: true,
+    operation: '%REQ(:METHOD)% %PATH(NQ:PATH)%',
+    provider: {
+      name: 'envoy.tracers.opentelemetry',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig',
+        service_name: 'edge-gateway',
+        grpc_service: {
+          envoy_grpc: { cluster_name: 'trace-service', authority: 'otel.example.test' },
+        },
+      },
+    },
+  };
+
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].tracing, {
+    clientSamplingFraction: 125_000,
+    randomSamplingFraction: 0,
+    overallSamplingFraction: 500_000,
+    noContextPropagation: true,
+    spawnUpstreamSpan: false,
+    operation: '%REQ(:METHOD)% %PATH(NQ:PATH)%',
+    maxPathTagLength: 256,
+    provider: {
+      kind: 'opentelemetry',
+      serviceName: 'edge-gateway',
+      serviceCluster: 'trace-service',
+      serviceAuthority: 'otel.example.test',
+      serviceTimeoutMs: 200,
+      serviceInitialMetadata: [],
+    },
+  });
+
+  hcm.tracing.provider.typed_config.grpc_service.envoy_grpc.cluster_name = 'missing';
+  assert.throws(() => normalizeBootstrap(bootstrap), /tracing provider references unknown cluster missing/);
+  hcm.tracing.provider.typed_config.grpc_service.envoy_grpc.cluster_name = 'backend';
+  assert.throws(() => normalizeBootstrap(bootstrap), /tracing provider cluster backend must use HTTP\/2/);
+  hcm.tracing.provider.typed_config.grpc_service.envoy_grpc.cluster_name = 'trace-service';
+  hcm.tracing.provider.typed_config.max_cache_size = { value: 2_048 };
+  assert.throws(() => normalizeBootstrap(bootstrap), /max_cache_size requires the corresponding OpenTelemetry exporter behavior/);
+});
+
+test('normalizes modern and legacy Zipkin tracing services and accepts HTTP collectors', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'zipkin-service';
+  traceCluster.load_assignment.cluster_name = 'zipkin-service';
+  bootstrap.static_resources.clusters.push(traceCluster);
+  hcm.tracing = {
+    random_sampling: { value: 100 },
+    spawn_upstream_span: { value: true },
+    provider: {
+      name: 'envoy.tracers.zipkin',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.config.trace.v3.ZipkinConfig',
+        collector_endpoint_version: 'HTTP_JSON',
+        trace_id_128bit: true,
+        shared_span_context: { value: false },
+        split_spans_for_request: true,
+        trace_context_option: 'USE_B3_WITH_W3C_PROPAGATION',
+        timestamp_trace_ids: true,
+        collector_service: {
+          http_uri: {
+            uri: 'https://zipkin.example.test/api/v2/spans?tenant=edge',
+            cluster: 'zipkin-service',
+            timeout: '3s',
+          },
+          request_headers_to_add: [{ header: { key: 'x-collector-token', value: 'secret' } }],
+        },
+      },
+    },
+  };
+  const normalized = normalizeBootstrap(bootstrap);
+  assert.deepEqual(normalized.listeners[0].tracing.provider, {
+    kind: 'zipkin',
+    serviceName: 'envoy',
+    serviceCluster: 'zipkin-service',
+    serviceAuthority: 'zipkin.example.test',
+    servicePath: '/api/v2/spans?tenant=edge',
+    serviceTimeoutMs: 3_000,
+    serviceInitialMetadata: [{
+      name: 'x-collector-token',
+      value: 'secret',
+      appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+      keepEmptyValue: false,
+      formatValue: true,
+    }],
+    collectorEndpointVersion: 'HTTP_JSON',
+    traceId128Bit: true,
+    sharedSpanContext: false,
+    splitSpansForRequest: true,
+    traceContextOption: 'USE_B3_WITH_W3C_PROPAGATION',
+    timestampTraceIds: true,
+  });
+
+  hcm.tracing.provider.typed_config.collector_service.http_uri.uri = '/api/v2/spans';
+  hcm.tracing.provider.typed_config.collector_service.http_uri.cluster = 'backend';
+  hcm.tracing.provider.typed_config.collector_service.http_uri.timeout = '1s';
+  hcm.tracing.provider.typed_config.collector_endpoint_version = 'HTTP_PROTO';
+  const pathOnly = normalizeBootstrap(bootstrap);
+  assert.equal(pathOnly.listeners[0].tracing.provider.serviceAuthority, 'backend');
+  assert.equal(pathOnly.listeners[0].tracing.provider.servicePath, '/api/v2/spans');
+  assert.equal(pathOnly.listeners[0].tracing.provider.serviceCluster, 'backend');
+  assert.equal(pathOnly.listeners[0].tracing.provider.collectorEndpointVersion, 'HTTP_PROTO');
+
+  hcm.tracing.provider.typed_config.collector_service = undefined;
+  hcm.tracing.provider.typed_config.collector_cluster = 'zipkin-service';
+  hcm.tracing.provider.typed_config.collector_endpoint = '/custom/spans';
+  hcm.tracing.provider.typed_config.collector_hostname = 'collector.example.test';
+  hcm.tracing.provider.typed_config.collector_service = undefined;
+  const legacy = normalizeBootstrap(bootstrap);
+  assert.equal(legacy.listeners[0].tracing.provider.serviceAuthority, 'collector.example.test');
+  assert.equal(legacy.listeners[0].tracing.provider.servicePath, '/custom/spans');
+  assert.equal(legacy.listeners[0].tracing.provider.serviceCluster, 'zipkin-service');
+
+  delete hcm.tracing.provider.typed_config.collector_endpoint_version;
+  assert.throws(() => normalizeBootstrap(bootstrap), /collector_endpoint_version must be HTTP_JSON or HTTP_PROTO/);
+  hcm.tracing.provider.typed_config.collector_endpoint_version = 'HTTP_JSON';
+  hcm.tracing.provider.typed_config.collector_cluster = 'missing';
+  assert.throws(() => normalizeBootstrap(bootstrap), /tracing provider references unknown cluster missing/);
+});
+
+test('rejects malformed Zipkin collector paths and legacy hostnames', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'zipkin-service';
+  traceCluster.load_assignment.cluster_name = 'zipkin-service';
+  bootstrap.static_resources.clusters.push(traceCluster);
+  const config = {
+    '@type': 'type.googleapis.com/envoy.config.trace.v3.ZipkinConfig',
+    collector_endpoint_version: 'HTTP_JSON',
+    collector_service: {
+      http_uri: {
+        uri: '/api/v2/spans',
+        cluster: 'zipkin-service',
+      },
+    },
+  };
+  hcm.tracing = {
+    provider: { name: 'envoy.tracers.zipkin', typed_config: config },
+  };
+  for (const uri of [
+    '/api spans',
+    '/api/\r\nspans',
+    '/api\\spans',
+    '/api/spans#fragment',
+    'https://zipkin.test/api/\nspans',
+    'https://zipkin.test/api\\spans',
+  ]) {
+    config.collector_service.http_uri.uri = uri;
+    assert.throws(() => normalizeBootstrap(bootstrap), /collector_service.http_uri.uri/);
+  }
+
+  config.collector_service = undefined;
+  config.collector_cluster = 'zipkin-service';
+  config.collector_endpoint = '/api/v2/spans';
+  for (const collectorHostname of ['zipkin test', 'user@zipkin.test', 'zipkin.test/path', 'zipkin.test:invalid']) {
+    config.collector_hostname = collectorHostname;
+    assert.throws(() => normalizeBootstrap(bootstrap), /collector_hostname must be a valid HTTP authority/);
+  }
+  config.collector_hostname = undefined;
+  config.collector_endpoint = '/api bad';
+  assert.throws(() => normalizeBootstrap(bootstrap), /collector_endpoint must be a valid absolute HTTP request path/);
+});
+
+test('normalizes Datadog collector settings and requires its core configuration', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const traceCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  traceCluster.name = 'datadog-agent';
+  traceCluster.load_assignment.cluster_name = 'datadog-agent';
+  bootstrap.static_resources.clusters.push(traceCluster);
+  const config = {
+    '@type': 'type.googleapis.com/envoy.config.trace.v3.DatadogConfig',
+    collector_cluster: 'datadog-agent',
+    service_name: 'edge-gateway',
+    collector_hostname: 'agent.datadog.test',
+  };
+  hcm.tracing = {
+    random_sampling: { value: 100 },
+    provider: { name: 'envoy.tracers.datadog', typed_config: config },
+  };
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].tracing.provider, {
+    kind: 'datadog',
+    serviceName: 'edge-gateway',
+    serviceCluster: 'datadog-agent',
+    serviceAuthority: 'agent.datadog.test',
+    serviceTimeoutMs: 2_000,
+    serviceInitialMetadata: [],
+  });
+
+  config.collector_cluster = '';
+  assert.throws(() => normalizeBootstrap(bootstrap), /collector_cluster must be a non-empty string/);
+  config.collector_cluster = 'datadog-agent';
+  config.service_name = '';
+  assert.throws(() => normalizeBootstrap(bootstrap), /service_name must be a non-empty string/);
+  config.service_name = 'edge-gateway';
+  for (const hostname of ['agent datadog.test', 'user@agent.test', 'agent.test/path', 'agent.test:invalid']) {
+    config.collector_hostname = hostname;
+    assert.throws(() => normalizeBootstrap(bootstrap), /collector_hostname must be a valid HTTP authority/);
+  }
+  config.collector_hostname = 'agent.datadog.test';
+  config.remote_config = {};
+  assert.throws(() => normalizeBootstrap(bootstrap), /remote_config requires Datadog Remote Configuration polling support/);
+  delete config.remote_config;
+  config.collector_cluster = 'missing';
+  assert.throws(() => normalizeBootstrap(bootstrap), /tracing provider references unknown cluster missing/);
+});
+
+test('normalizes X-Ray daemon, sampling manifest, and segment fields', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const config = {
+    '@type': 'type.googleapis.com/envoy.config.trace.v3.XRayConfig',
+    segment_name: 'edge-gateway',
+    sampling_rule_manifest: {
+      inline_string: JSON.stringify({ version: 2, default: { fixed_target: 2, rate: 0.1 } }),
+    },
+    segment_fields: {
+      origin: 'AWS::AppMesh::Proxy',
+      aws: { region: 'eu-central-1', account: { id: '123456789012' } },
+    },
+  };
+  hcm.tracing = {
+    random_sampling: { value: 0 },
+    overall_sampling: { value: 0 },
+    provider: { name: 'envoy.tracers.xray', typed_config: config },
+  };
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].tracing.provider, {
+    kind: 'xray',
+    serviceName: 'edge-gateway',
+    serviceTimeoutMs: 0,
+    serviceInitialMetadata: [],
+    daemonEndpoint: { kind: 'socket_address', host: '127.0.0.1', port: 2_000, protocol: 'UDP' },
+    samplingRuleManifest: {
+      kind: 'inline',
+      value: Buffer.from(config.sampling_rule_manifest.inline_string),
+    },
+    segmentName: 'edge-gateway',
+    segmentOrigin: 'AWS::AppMesh::Proxy',
+    segmentAwsMetadata: { region: 'eu-central-1', account: { id: '123456789012' } },
+  });
+
+  config.sampling_rule_manifest.inline_string = '';
+  assert.equal(normalizeBootstrap(bootstrap).listeners[0].tracing.provider.samplingRuleManifest.value.length, 0);
+  config.sampling_rule_manifest.inline_string = JSON.stringify({ version: 2, default: { fixed_target: 2, rate: 0.1 } });
+  config.segment_name = '';
+  assert.throws(() => normalizeBootstrap(bootstrap), /segment_name must be a non-empty string/);
+  config.segment_name = 'edge-gateway';
+  config.daemon_endpoint = {
+    socket_address: { address: 'daemon.example.test', port_value: 2_000, protocol: 'UDP' },
+  };
+  assert.throws(() => normalizeBootstrap(bootstrap), /daemon_endpoint.socket_address.address must be an IP address/);
+});
+
+test('normalizes HTTP route tracing sampling and operation overrides', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const route = hcm.route_config.virtual_hosts[0].routes[1];
+  route.tracing = {
+    client_sampling: { numerator: 25, denominator: 'HUNDRED' },
+    random_sampling: { numerator: 250, denominator: 'TEN_THOUSAND' },
+    overall_sampling: { numerator: 5, denominator: 'HUNDRED' },
+    operation: '%REQ(:METHOD)% %PATH(NQ:PATH)%',
+    upstream_operation: 'route upstream %REQ(:METHOD)%',
+  };
+
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].virtualHosts[0].routes[1].tracing, {
+    clientSamplingFraction: 250_000,
+    randomSamplingFraction: 25_000,
+    overallSamplingFraction: 50_000,
+    operation: '%REQ(:METHOD)% %PATH(NQ:PATH)%',
+    upstreamOperation: 'route upstream %REQ(:METHOD)%',
+  });
+
+  route.tracing = { operation: '' };
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].virtualHosts[0].routes[1].tracing, {
+    clientSamplingFraction: 1_000_000,
+    randomSamplingFraction: 1_000_000,
+    overallSamplingFraction: 1_000_000,
+  });
+
+  route.tracing = { custom_tags: [{ tag: 'missing-source' }] };
+  assert.throws(() => normalizeBootstrap(bootstrap), /requires exactly one of literal, environment, request_header, metadata, value/);
+  route.tracing = { random_sampling: { numerator: 101, denominator: 'HUNDRED' } };
+  assert.equal(normalizeBootstrap(bootstrap).listeners[0].virtualHosts[0].routes[1].tracing.randomSamplingFraction, 1_000_000);
+});
+
+test('normalizes HTTP tracing custom tag sources and value types', () => {
+  const bootstrap = httpBootstrap(8080);
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  const environmentName = 'PATH';
+  hcm.tracing = {
+    custom_tags: [
+      { tag: 'literal', literal: { value: '42' }, value_type: 'INT' },
+      { tag: 'environment', environment: { name: environmentName, default_value: 'fallback' } },
+      { tag: 'header', request_header: { name: 'X-Tenant', default_value: 'public' } },
+      {
+        tag: 'metadata',
+        metadata: {
+          kind: { request: {} },
+          metadata_key: { key: 'envoy.tenant', path: [{ key: 'name' }] },
+          default_value: 'unknown',
+        },
+      },
+      { tag: 'formatted', value: '%REQ(:METHOD)%-%UNKNOWN_OPERATOR%', value_type: 'BOOL' },
+    ],
+  };
+  const normalized = normalizeBootstrap(bootstrap).listeners[0].tracing;
+  assert.deepEqual(normalized.customTags, [
+    { tag: 'literal', kind: 'literal', value: '42', valueType: 'int' },
+    { tag: 'environment', kind: 'environment', value: process.env[environmentName], valueType: 'string' },
+    { tag: 'header', kind: 'request_header', name: 'x-tenant', defaultValue: 'public', valueType: 'string' },
+    {
+      tag: 'metadata',
+      kind: 'metadata',
+      metadataKind: 'request',
+      metadataKey: { namespace: 'envoy.tenant', path: [{ kind: 'key', key: 'name' }] },
+      defaultValue: 'unknown',
+      valueType: 'string',
+    },
+    { tag: 'formatted', kind: 'formatter', template: '%REQ(:METHOD)%-%UNKNOWN_OPERATOR%', valueType: 'bool' },
+  ]);
+
+  const route = hcm.route_config.virtual_hosts[0].routes[1];
+  route.tracing = {
+    custom_tags: [
+      {
+        tag: 'route-metadata',
+        metadata: {
+          kind: { route: {} },
+          metadata_key: { key: 'envoy.route', path: [{ key: 'team' }] },
+        },
+      },
+    ],
+  };
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].virtualHosts[0].routes[1].tracing.customTags, [
+    {
+      tag: 'route-metadata',
+      kind: 'metadata',
+      metadataKind: 'route',
+      metadataKey: { namespace: 'envoy.route', path: [{ kind: 'key', key: 'team' }] },
+      defaultValue: '',
+      valueType: 'string',
+    },
+  ]);
+
+  route.tracing.custom_tags = [{ tag: 'invalid-header', request_header: { name: 'bad name' } }];
+  assert.throws(() => normalizeBootstrap(bootstrap), /request_header.name must be an HTTP header name/);
+  route.tracing.custom_tags = [{ tag: 'missing-source' }];
+  assert.throws(() => normalizeBootstrap(bootstrap), /requires exactly one of literal, environment, request_header, metadata, value/);
+});
+
 test('normalizes HTTP request header timeouts for HTTP/1', () => {
   const bootstrap = httpBootstrap(8080);
   const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
@@ -6807,11 +8016,21 @@ test('normalizes maximum HTTP connection duration and safe HTTP/1 draining', () 
   }
 });
 
-test('reports a route reference to a missing cluster', () => {
+test('accepts cluster-free bootstraps when routes do not need upstream clusters', () => {
   const bootstrap = httpBootstrap(8080);
   bootstrap.static_resources.clusters = [];
+  const routeConfig = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.route_config;
+  routeConfig.virtual_hosts[0].routes.splice(1, 1);
 
-  assert.throws(() => normalizeBootstrap(bootstrap), ConfigurationError);
+  assert.deepEqual(normalizeBootstrap(bootstrap).clusters, []);
+});
+
+test('reports a route reference to a missing cluster', () => {
+  const bootstrap = httpBootstrap(8080);
+  bootstrap.static_resources.clusters[0].name = 'other';
+  bootstrap.static_resources.clusters[0].load_assignment.cluster_name = 'other';
+
+  assert.throws(() => normalizeBootstrap(bootstrap), /references unknown cluster backend/);
 });
 
 test('validates route cluster references unless disabled', () => {
