@@ -31,7 +31,7 @@ Configure the proxy by following the request path from listeners through filters
 - [Downstream TLS](tls-listeners.md) — Configure listener certificates and ALPN.
 - [PROXY protocol](proxy-protocol.md) — Restore listener addresses and format or forward selected v2 TLVs upstream.
 - [HTTP/2 upstream clusters](upstream-http2.md) — Configure upstream sessions and TLS.
-- [UDP proxy](udp-proxy.md) — Configure UDP listeners, upstream sessions, load balancing, statistics, and file access logs.
+- [UDP proxy](udp-proxy.md) — Configure UDP listeners, session routing and authorization, load balancing, statistics, and file access logs.
 
 ## Dynamic discovery
 

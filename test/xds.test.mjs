@@ -1723,6 +1723,21 @@ test('decodes LDS UDP session filters, HTTP/2 tunneling, and tunnel access-log s
     encodeStringField(1, 'envoy.filters.udp.session.http_capsule'),
     encodeBytesField(2, capsuleConfig),
   ]);
+  const extAuthzGrpcService = Buffer.concat([
+    encodeBytesField(1, encodeStringField(1, 'authz')),
+  ]);
+  const extAuthzConfig = Buffer.concat([
+    encodeStringField(1, 'udp-policy'),
+    encodeBytesField(2, extAuthzGrpcService),
+    encodeBytesField(4, Buffer.alloc(0)),
+  ]);
+  const extAuthzSessionFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.udp.session.ext_authz'),
+    encodeBytesField(2, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig',
+      extAuthzConfig,
+    )),
+  ]);
   const retryOptions = Buffer.concat([
     encodeBytesField(1, encodeVarintField(1, 3)),
     encodeBytesField(2, encodeBytesField(1, Buffer.concat([
@@ -1760,6 +1775,7 @@ test('decodes LDS UDP session filters, HTTP/2 tunneling, and tunnel access-log s
     encodeStringField(1, 'tunnel'),
     encodeStringField(2, 'backend'),
     encodeBytesField(11, sessionFilter),
+    encodeBytesField(11, extAuthzSessionFilter),
     encodeBytesField(12, tunnelConfig),
     encodeBytesField(13, accessLogOptions),
   ]);
@@ -1779,7 +1795,18 @@ test('decodes LDS UDP session filters, HTTP/2 tunneling, and tunnel access-log s
     ]))),
     encodeBytesField(9, listenerFilter),
   ])));
-  assert.deepEqual(listener.udpProxy.sessionFilters, [{ kind: 'http_capsule' }]);
+  assert.deepEqual(listener.udpProxy.sessionFilters, [
+    { kind: 'http_capsule' },
+    {
+      kind: 'ext_authz',
+      statPrefix: 'udp-policy',
+      service: { kind: 'grpc', cluster: 'authz', timeoutMs: 200, initialMetadata: [] },
+      failureModeAllow: false,
+      bufferEnabled: true,
+      maxBufferedDatagrams: 1024,
+      maxBufferedBytes: 16_384,
+    },
+  ]);
   assert.equal(listener.udpProxy.tunnelingConfig.proxyHost, 'proxy.example.test');
   assert.equal(listener.udpProxy.tunnelingConfig.proxyPort, 8443);
   assert.equal(listener.udpProxy.tunnelingConfig.targetHost, 'dns.example.test');

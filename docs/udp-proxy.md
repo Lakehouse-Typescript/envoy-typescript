@@ -153,6 +153,34 @@ The HTTP capsule filter can also be used with a UDP datagram upstream when capsu
 
 Session identity uses the remote address family, IP address, and port within a listener socket. For a wildcard listener, the listener socket is the local-address scope used for session identity.
 
+## UDP session authorization
+
+Use the UDP session external-authorization filter to check a new UDP session with an Envoy gRPC authorization service. The filter sends the source and destination peer addresses in an `Authorization.Check` request. Its cluster must use HTTP/2.
+
+```yaml
+session_filters:
+  - name: envoy.filters.udp.session.ext_authz
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig
+      stat_prefix: dns_policy
+      grpc_service:
+        envoy_grpc:
+          cluster_name: authz
+          authority: authz.example.test
+        timeout: 500ms
+        initial_metadata:
+          - key: x-auth-source
+            value: udp-proxy
+      failure_mode_allow: false
+      buffer_options:
+        max_buffered_datagrams: 512
+        max_buffered_bytes: 65536
+```
+
+Add an `authz` cluster with `http2_protocol_options` and the authorization service endpoint. When the service allows a session, buffered datagrams are replayed in order. A denied check closes the session. Set `failure_mode_allow: true` to forward traffic after an authorization service error.
+
+`buffer_options` keeps datagrams received while a check is pending. Its limits apply to each session. Without this block, datagrams received during the check are not retained. Each configured authorization filter runs in order before the session forwards traffic. The filter records `total`, `active`, `ok`, `denied`, `error`, `failure_mode_allowed`, and `buffer_overflow` counters under `udp.session.ext_authz.<stat_prefix>`.
+
 ## Original source address
 
 Set `use_original_src_ip: true` to preserve the downstream source IP on

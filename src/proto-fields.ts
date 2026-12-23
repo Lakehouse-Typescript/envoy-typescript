@@ -46,6 +46,8 @@ const fieldNames = {
   udpProxyHashPolicy: 'key source_ip',
   udpSessionFilter: 'config_discovery name typed_config',
   udpHttpCapsuleFilterConfig: '@type type_url',
+  udpExtAuthzFilterConfig: '@type type_url buffer_options failure_mode_allow grpc_service stat_prefix',
+  udpExtAuthzBufferOptions: 'max_buffered_bytes max_buffered_datagrams',
   udpTunnelingConfig: 'buffer_options default_target_port formatters headers_to_add post_path propagate_response_headers propagate_response_trailers proxy_host proxy_port retry_options target_host use_post',
   udpTunnelingBufferOptions: 'max_buffered_bytes max_buffered_datagrams',
   udpTunnelingRetryOptions: 'backoff_options max_connect_attempts',

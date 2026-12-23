@@ -1,12 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { UdpDatagramCapsuleDecoder, encodeUdpDatagramCapsule } from '../dist/udp-capsule.js';
+import {
+  UdpDatagramCapsuleDecoder,
+  encodeUdpDatagramCapsule,
+  encodedUdpDatagramCapsuleLength,
+} from '../dist/udp-capsule.js';
 
 test('encodes UDP datagrams as HTTP capsule datagrams with context zero', () => {
   assert.deepEqual(
     encodeUdpDatagramCapsule(Buffer.from('abc')),
     Buffer.from([0x00, 0x04, 0x00, 0x61, 0x62, 0x63]),
   );
+});
+
+test('reports encoded capsule lengths across QUIC varint boundaries', () => {
+  for (const datagramLength of [0, 1, 62, 63, 16_382, 16_383, 65_535]) {
+    assert.equal(
+      encodedUdpDatagramCapsuleLength(datagramLength),
+      encodeUdpDatagramCapsule(Buffer.alloc(datagramLength)).length,
+    );
+  }
+  assert.throws(() => encodedUdpDatagramCapsuleLength(-1), RangeError);
+  assert.throws(() => encodedUdpDatagramCapsuleLength(1.5), RangeError);
 });
 
 test('decodes capsules across every byte boundary and emits multiple datagrams', () => {

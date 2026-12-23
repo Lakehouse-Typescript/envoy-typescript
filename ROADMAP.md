@@ -196,8 +196,8 @@ proxy data plane, following the v1.40.2 configuration and protocol contracts.
 - [x] Add UDP proxy listeners with static and matcher-tree cluster routing, session-pinned and per-packet load balancing, hash policies, idle expiry, and datagram size controls.
 - [x] Add Linux UDP transparent source binding with `use_original_src_ip` and per-packet source IP selection.
 - [x] Add UDP file access logging with text and JSON formats, periodic and final session records, byte totals, local and remote addresses, upstream host values, and LDS decoding.
-- [x] Add reusable static UDP session-filter chains with HTTP capsule encoding/decoding and per-session HTTP/2 CONNECT-UDP or POST tunnels, pooled streams, retries, buffering, request headers, and tunnel-connected access-log flushing.
-- [ ] Add dynamic UDP session-filter discovery, Dynamic Forward Proxy and Ext AuthZ session filters, and custom UDP tunnel formatter extensions.
+- [x] Add reusable static UDP session-filter chains with HTTP capsule encoding/decoding, per-session HTTP/2 CONNECT-UDP or POST tunnels, pooled streams, retries, buffering, request headers, tunnel-connected access-log flushing, and ordered UDP ExtAuthZ checks with address-only requests, failure handling, bounded buffering, and counters.
+- [ ] Add dynamic UDP session-filter discovery, UDP Dynamic Forward Proxy, and custom UDP tunnel formatter extensions.
 - [x] Add a local Envoy v1.40.2 differential fixture runner for cluster-free HTTP direct responses, route matcher constraints, cleartext HTTP/2, gRPC RDS updates, CDS cluster delivery, replacement and removal, EDS endpoint delivery, replacement, and empty-cluster behavior, and TLS SNI filter-chain selection.
 - [ ] Add HTTP/3 and supported network filters.
 - [ ] Add Envoy conformance fixtures for configuration, routing, protocols, and xDS.

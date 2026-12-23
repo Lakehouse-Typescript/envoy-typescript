@@ -26,7 +26,7 @@ import { authenticateApiKey } from './api-key-auth.js';
 import type { ApiKeyAuthPerRouteConfig } from './config.js';
 
 const processLoadBalancingClientIdentity = randomUUID();
-import { bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, oauth2SecretReferences, parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost, validateClusterReferences, validateEndpointHealthCheckCompatibility, validateExtAuthzClusterReferences, validateHttpRateLimitClusterReferences, validateHttpTracingClusterReferences, validateJwtRemoteJwksClusterReferences, validateOAuth2ClusterReferences, validateUdpProxyClusters, type ActiveHealthCheck, type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy, type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig, type CorsPolicy, type DownstreamTlsConfig, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig, type ExtAuthzConfig, type ExtAuthzPerRouteConfig, type FilterMetadata, type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher, type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate, type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig, type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer, type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig, type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig, type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener, type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction, type HttpRateLimitConfig, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy, type HttpRoute, type HttpRouteTracingConfig, type HttpTracingConfig, type HttpTracingCustomTag, type HttpUpgradeConfig, type JsonToMetadataPerRouteConfig, type JwtProviderConfig, type ListenerFilterChainMatch, type ListenerFilterSettings, type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress, type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain, type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation, type RateLimitPerRouteConfig, type RequestMirrorHeaderMutation, type RequestMirrorPolicy, type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference, type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy, type TlsDataSource, type TlsTrustChainVerification, type UdpListener, type UdpMatcher, type UdpMatcherContext, type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type UpstreamTlsConfig, type VirtualHost, type WeightedCluster, type XdsResourceLocator } from './config.js';
+import { bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, oauth2SecretReferences, parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost, validateClusterReferences, validateEndpointHealthCheckCompatibility, validateExtAuthzClusterReferences, validateHttpRateLimitClusterReferences, validateHttpTracingClusterReferences, validateJwtRemoteJwksClusterReferences, validateOAuth2ClusterReferences, validateUdpProxyClusters, type ActiveHealthCheck, type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy, type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig, type CorsPolicy, type DownstreamTlsConfig, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig, type ExtAuthzConfig, type ExtAuthzPerRouteConfig, type FilterMetadata, type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher, type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate, type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig, type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer, type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig, type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig, type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener, type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction, type HttpRateLimitConfig, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy, type HttpRoute, type HttpRouteTracingConfig, type HttpTracingConfig, type HttpTracingCustomTag, type HttpUpgradeConfig, type JsonToMetadataPerRouteConfig, type JwtProviderConfig, type ListenerFilterChainMatch, type ListenerFilterSettings, type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress, type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain, type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation, type RateLimitPerRouteConfig, type RequestMirrorHeaderMutation, type RequestMirrorPolicy, type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference, type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy, type TlsDataSource, type TlsTrustChainVerification, type UdpExtAuthzFilterConfig, type UdpListener, type UdpMatcher, type UdpMatcherContext, type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type UpstreamTlsConfig, type VirtualHost, type WeightedCluster, type XdsResourceLocator } from './config.js';
 import type { HttpAccessLog, HttpRateLimitLimitOverride, ProxyProtocolPassThroughTlvs, ProxyProtocolTlv, ProxyProtocolTlvConfig, UpstreamProxyProtocolConfig } from './config.js';
 import { applyHeaderToMetadataRules } from './header-to-metadata.js';
 import { applyJsonToMetadataRules, jsonToMetadataContentTypeAllowed } from './json-to-metadata.js';
@@ -2923,7 +2923,7 @@ interface UdpProxySession {
   key: string;
   remoteAddress: string;
   remotePort: number;
-  family: string;
+  family: RemoteInfo['family'];
   startTime: Date;
   startedAt: number;
   downstreamBytesReceived: number;
@@ -2933,6 +2933,7 @@ interface UdpProxySession {
   upstreamHost?: string;
   upstreamSockets: Map<string, UdpUpstreamSocket>;
   sessionFilterChain: UdpSessionFilterChain;
+  authorization?: UdpSessionAuthorization;
   tunnel?: UdpHttp2Tunnel;
   tunnelConnectedLogged?: boolean;
   clusterName?: string;
@@ -2940,6 +2941,17 @@ interface UdpProxySession {
   lastActivityAt: number;
   idleTimer?: NodeJS.Timeout;
   accessLogTimer?: NodeJS.Timeout;
+}
+
+interface UdpSessionAuthorization {
+  filters: UdpExtAuthzFilterConfig[];
+  filterIndices: number[];
+  nextFilterIndex: number;
+  activeFilter: UdpExtAuthzFilterConfig;
+  activeFilterIndex: number;
+  status: 'pending' | 'allowed' | 'denied';
+  bufferedDatagrams: Buffer[];
+  bufferedBytes: number;
 }
 
 interface UdpHttp2Tunnel {
@@ -20428,6 +20440,11 @@ export class EnvoyProxy {
     }
     if (session === undefined) {
       const downstreamAddress = downstream.address();
+      const extAuthzFilterEntries = config.sessionFilters.flatMap((filter, filterIndex) =>
+        filter.kind === 'ext_authz' ? [{ filter, filterIndex }] : [],
+      );
+      const boundIp = typeof downstreamAddress === 'string' ? '' : downstreamAddress.address;
+      const boundIsWildcard = ipAddressesEqual(boundIp, '0.0.0.0') || ipAddressesEqual(boundIp, '::');
       session = {
         key,
         remoteAddress: remote.address,
@@ -20440,21 +20457,61 @@ export class EnvoyProxy {
         ...(typeof downstreamAddress === 'string'
           ? {}
           : {
-            downstreamLocalAddress: downstreamAddress.address,
+            downstreamLocalAddress: boundIsWildcard && listener.address.kind === 'socket_address'
+              ? listener.address.host
+              : downstreamAddress.address,
             downstreamLocalPort: downstreamAddress.port,
           }),
         upstreamSockets: new Map(),
         sessionFilterChain: new UdpSessionFilterChain(config.sessionFilters),
+        ...(extAuthzFilterEntries.length === 0 ? {} : {
+          authorization: {
+            filters: extAuthzFilterEntries.map(({ filter }) => filter),
+            filterIndices: extAuthzFilterEntries.map(({ filterIndex }) => filterIndex),
+            nextFilterIndex: 0,
+            activeFilter: extAuthzFilterEntries[0]!.filter,
+            activeFilterIndex: extAuthzFilterEntries[0]!.filterIndex,
+            status: 'pending',
+            bufferedDatagrams: [],
+            bufferedBytes: 0,
+          } satisfies UdpSessionAuthorization,
+        }),
         lastActivityAt: now,
       };
       sessions.set(key, session);
       this.incrementCounter(`${statsPrefix}.downstream_sess_total`);
       this.scheduleUdpAccessLogFlush(listener, sessions, session);
+      if (session.authorization !== undefined) {
+        void this.runUdpSessionAuthorization(listener, downstream, sessions, session);
+      }
     }
     session.downstreamBytesReceived += message.length;
     this.touchUdpProxySession(listener, sessions, session);
+    if (session.authorization?.status === 'pending') {
+      this.bufferUdpSessionAuthorizationDatagram(listener, session, message);
+      return;
+    }
+    if (session.authorization?.status === 'denied') return;
     const outgoingDatagrams = session.sessionFilterChain.onDownstreamDatagram(message);
-    if (outgoingDatagrams.length === 0) return;
+    this.forwardUdpSessionDatagrams(listener, downstream, sessions, session, outgoingDatagrams);
+  }
+
+  private forwardUdpSessionDatagrams(
+    listener: UdpListener,
+    downstream: DgramSocket,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+    outgoingDatagrams: readonly Buffer[],
+  ): void {
+    if (outgoingDatagrams.length === 0 || sessions.get(session.key) !== session) return;
+    const config = listener.udpProxy;
+    const statsPrefix = `udp.${config.statPrefix}`;
+    const remote: RemoteInfo = {
+      address: session.remoteAddress,
+      family: session.family,
+      port: session.remotePort,
+      size: 0,
+    };
 
     let clusterName = session.clusterName;
     if (clusterName === undefined) {
@@ -20543,6 +20600,215 @@ export class EnvoyProxy {
     for (const datagram of outgoingDatagrams) {
       this.sendUdpUpstreamDatagram(listener, sessions, session, upstream, datagram);
     }
+  }
+
+  private bufferUdpSessionAuthorizationDatagram(
+    listener: UdpListener,
+    session: UdpProxySession,
+    datagram: Buffer,
+  ): void {
+    const authorization = session.authorization;
+    if (authorization === undefined || authorization.status !== 'pending') return;
+    const config = authorization.activeFilter;
+    if (!config.bufferEnabled) return;
+    const datagramSize = session.sessionFilterChain.downstreamDatagramSizeBeforeFilter(
+      datagram,
+      authorization.activeFilterIndex,
+    );
+    if (authorization.bufferedDatagrams.length >= config.maxBufferedDatagrams
+      || authorization.bufferedBytes + datagramSize > config.maxBufferedBytes) {
+      this.incrementCounter(`udp.session.ext_authz.${config.statPrefix}.buffer_overflow`);
+      return;
+    }
+    authorization.bufferedDatagrams.push(Buffer.from(datagram));
+    authorization.bufferedBytes += datagramSize;
+  }
+
+  private retainUdpAuthorizationBuffer(
+    authorization: UdpSessionAuthorization,
+    config: UdpExtAuthzFilterConfig,
+    sessionFilterChain: UdpSessionFilterChain,
+    filterIndex: number,
+  ): void {
+    if (!config.bufferEnabled) {
+      authorization.bufferedDatagrams = [];
+      authorization.bufferedBytes = 0;
+      return;
+    }
+    const retained: Buffer[] = [];
+    let retainedBytes = 0;
+    for (const datagram of authorization.bufferedDatagrams) {
+      const datagramSize = sessionFilterChain.downstreamDatagramSizeBeforeFilter(datagram, filterIndex);
+      if (retained.length >= config.maxBufferedDatagrams
+        || retainedBytes + datagramSize > config.maxBufferedBytes) {
+        this.incrementCounter(`udp.session.ext_authz.${config.statPrefix}.buffer_overflow`);
+        continue;
+      }
+      retained.push(datagram);
+      retainedBytes += datagramSize;
+    }
+    authorization.bufferedDatagrams = retained;
+    authorization.bufferedBytes = retainedBytes;
+  }
+
+  private async runUdpSessionAuthorization(
+    listener: UdpListener,
+    downstream: DgramSocket,
+    sessions: Map<string, UdpProxySession>,
+    session: UdpProxySession,
+  ): Promise<void> {
+    const authorization = session.authorization;
+    if (authorization === undefined) return;
+    while (authorization.nextFilterIndex < authorization.filters.length) {
+      const config = authorization.filters[authorization.nextFilterIndex]!;
+      authorization.activeFilter = config;
+      const statsPrefix = `udp.session.ext_authz.${config.statPrefix}`;
+      this.incrementCounter(`${statsPrefix}.total`);
+      this.incrementCounter(`${statsPrefix}.active`);
+      let response: ExtAuthzCheckResponse | undefined;
+      let failed = false;
+      try {
+        response = await this.sendUdpExtAuthzCheck(config, session);
+      } catch {
+        failed = true;
+      } finally {
+        this.incrementCounter(`${statsPrefix}.active`, -1);
+      }
+      if (sessions.get(session.key) !== session) return;
+
+      if (failed || response?.error === true) {
+        this.incrementCounter(`${statsPrefix}.error`);
+        if (!config.failureModeAllow) {
+          authorization.status = 'denied';
+          authorization.bufferedDatagrams = [];
+          authorization.bufferedBytes = 0;
+          this.expireUdpProxySession(listener, sessions, session, false);
+          return;
+        }
+        this.incrementCounter(`${statsPrefix}.failure_mode_allowed`);
+      } else if (response?.allowed !== true) {
+        this.incrementCounter(`${statsPrefix}.denied`);
+        authorization.status = 'denied';
+        authorization.bufferedDatagrams = [];
+        authorization.bufferedBytes = 0;
+        this.expireUdpProxySession(listener, sessions, session, false);
+        return;
+      } else {
+        this.incrementCounter(`${statsPrefix}.ok`);
+      }
+
+      authorization.nextFilterIndex += 1;
+      const nextFilter = authorization.filters[authorization.nextFilterIndex];
+      const nextFilterIndex = authorization.filterIndices[authorization.nextFilterIndex];
+      if (nextFilter !== undefined) {
+        if (nextFilterIndex === undefined) throw new Error('UDP authorization filter order is inconsistent');
+        authorization.activeFilter = nextFilter;
+        authorization.activeFilterIndex = nextFilterIndex;
+        this.retainUdpAuthorizationBuffer(authorization, nextFilter, session.sessionFilterChain, nextFilterIndex);
+        continue;
+      }
+
+      authorization.status = 'allowed';
+      authorization.bufferedBytes = 0;
+      for (const datagram of authorization.bufferedDatagrams.splice(0)) {
+        if (sessions.get(session.key) !== session) return;
+        const outgoing = session.sessionFilterChain.onDownstreamDatagram(datagram);
+        this.forwardUdpSessionDatagrams(listener, downstream, sessions, session, outgoing);
+      }
+      return;
+    }
+    authorization.status = 'allowed';
+  }
+
+  private sendUdpExtAuthzCheck(
+    config: UdpExtAuthzFilterConfig,
+    session: UdpProxySession,
+  ): Promise<ExtAuthzCheckResponse> {
+    const service = config.service;
+    const runtime = this.clusters.get(service.cluster);
+    if (runtime === undefined) {
+      return Promise.reject(new Error(`UDP ext_authz cluster ${JSON.stringify(service.cluster)} is not configured`));
+    }
+    if (runtime.config.upstreamProtocol !== 'HTTP2') {
+      return Promise.reject(new Error(`UDP ext_authz cluster ${JSON.stringify(service.cluster)} must use HTTP/2`));
+    }
+    const selected = this.selectUpstream(runtime, 'request');
+    if (selected === undefined) {
+      return Promise.reject(new Error(`UDP ext_authz cluster ${JSON.stringify(service.cluster)} has no available endpoint`));
+    }
+    const payload = encodeGrpcFrame(encodeExtAuthzCheckRequest({
+      method: '',
+      path: '',
+      host: '',
+      scheme: '',
+      headers: {},
+      includeHttpRequest: false,
+      sourceAddress: { address: session.remoteAddress, port: session.remotePort },
+      ...(session.downstreamLocalAddress === undefined || session.downstreamLocalPort === undefined
+        ? {}
+        : { destinationAddress: { address: session.downstreamLocalAddress, port: session.downstreamLocalPort } }),
+    }));
+    const headers: IncomingHttpHeaders = {
+      host: service.authority ?? service.cluster,
+      'content-type': 'application/grpc',
+      'grpc-accept-encoding': 'identity',
+      te: 'trailers',
+    };
+    for (const addition of service.initialMetadata) applyOrderedHeaderAddition(headers, addition);
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeout: NodeJS.Timeout | undefined;
+      let upstreamRequest: UpstreamRequest | undefined;
+      const finish = (callback: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timeout !== undefined) clearTimeout(timeout);
+        callback();
+      };
+      const fail = (error: Error): void => finish(() => reject(error));
+      try {
+        upstreamRequest = this.sendUpstreamRequest(
+          selected.runtime,
+          selected.endpointIndex,
+          'POST',
+          '/envoy.service.auth.v3.Authorization/Check',
+          headers,
+          (upstreamResponse) => {
+            const chunks: Buffer[] = [];
+            upstreamResponse.on('data', (chunk: Buffer | string) => {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            });
+            upstreamResponse.once('error', fail);
+            upstreamResponse.once('aborted', () => fail(new Error('UDP ext_authz response was aborted')));
+            upstreamResponse.once('end', () => finish(() => {
+              const statusCode = upstreamResponse.statusCode
+                ?? Number(firstHeaderValue(upstreamResponse.headers, ':status') ?? 0);
+              const grpcStatus = firstHeaderValue(upstreamResponse.trailers, 'grpc-status');
+              if (statusCode !== 200 || grpcStatus !== '0') {
+                reject(new Error(
+                  `UDP ext_authz gRPC request failed with HTTP ${statusCode} and gRPC status ${grpcStatus ?? 'missing'}`,
+                ));
+                return;
+              }
+              try {
+                resolve(decodeExtAuthzCheckResponse(Buffer.concat(chunks)));
+              } catch (error) {
+                reject(error instanceof Error ? error : new Error(String(error)));
+              }
+            }));
+          },
+        );
+        upstreamRequest.once('error', fail);
+        timeout = setTimeout(() => {
+          fail(new Error(`UDP ext_authz request timed out after ${service.timeoutMs} ms`));
+          upstreamRequest?.destroy();
+        }, service.timeoutMs);
+        upstreamRequest.end(payload);
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
   }
 
   private selectUdpUpstream(

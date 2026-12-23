@@ -2174,6 +2174,16 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     3: routeProtoField('config_discovery', 'message', { message: 'empty' }),
   },
   udpHttpCapsuleFilterConfig: {},
+  udpExtAuthzFilterConfig: {
+    1: routeProtoField('stat_prefix', 'string'),
+    2: routeProtoField('grpc_service', 'message', { message: 'grpcService' }),
+    3: routeProtoField('failure_mode_allow', 'bool'),
+    4: routeProtoField('buffer_options', 'message', { message: 'udpExtAuthzBufferOptions' }),
+  },
+  udpExtAuthzBufferOptions: {
+    1: routeProtoField('max_buffered_datagrams', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    2: routeProtoField('max_buffered_bytes', 'wrapper', { message: 'uint64Wrapper', wrappedKind: 'uint64' }),
+  },
   udpTunnelingConfig: {
     1: routeProtoField('proxy_host', 'string'),
     2: routeProtoField('proxy_port', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
@@ -3518,6 +3528,7 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
     'envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy': 'tcpProxy',
     'envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig': 'udpProxyConfig',
     'envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig': 'udpHttpCapsuleFilterConfig',
+    'envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig': 'udpExtAuthzFilterConfig',
     'envoy.extensions.access_loggers.file.v3.FileAccessLog': 'fileAccessLog',
     'envoy.extensions.filters.udp.udp_proxy.v3.Route': 'udpMatcherRoute',
     'envoy.extensions.matching.common_inputs.network.v3.SourceIPInput': 'empty',

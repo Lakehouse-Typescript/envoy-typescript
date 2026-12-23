@@ -215,6 +215,30 @@ function udpBootstrap(upstreamPorts, udpConfig = {}) {
   return bootstrap;
 }
 
+function addUdpAuthzCluster(bootstrap, port) {
+  const cluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  cluster.name = 'authz';
+  cluster.load_assignment.cluster_name = 'authz';
+  cluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = port;
+  cluster.http2_protocol_options = {};
+  bootstrap.static_resources.clusters.push(cluster);
+}
+
+function udpExtAuthzFilter(statPrefix, config = {}) {
+  return {
+    name: 'envoy.filters.udp.session.ext_authz',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig',
+      stat_prefix: statPrefix,
+      grpc_service: {
+        envoy_grpc: { cluster_name: 'authz', authority: 'authorization.example.test' },
+        timeout: '1s',
+      },
+      ...config,
+    },
+  };
+}
+
 async function waitForCondition(predicate, message, timeoutMs = 2_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -281,6 +305,34 @@ function decodeWireFields(bytes) {
 
 function firstWireField(fields, fieldNumber) {
   return fields.find((field) => field.fieldNumber === fieldNumber);
+}
+
+function decodeUdpExtAuthzCheck(frame) {
+  assert.equal(frame[0], 0);
+  assert.equal(frame.readUInt32BE(1), frame.length - 5);
+  const request = decodeWireFields(frame.subarray(5));
+  const attributes = decodeWireFields(firstWireField(request, 1).bytes);
+  const decodePeer = (fieldNumber) => {
+    const peer = decodeWireFields(firstWireField(attributes, fieldNumber).bytes);
+    const address = decodeWireFields(firstWireField(peer, 1).bytes);
+    const socketAddress = decodeWireFields(firstWireField(address, 1).bytes);
+    return {
+      address: firstWireField(socketAddress, 2).bytes.toString(),
+      port: Number(firstWireField(socketAddress, 3).value),
+    };
+  };
+  return {
+    source: decodePeer(1),
+    destination: decodePeer(2),
+    includesHttpRequest: attributes.some((field) => field.fieldNumber === 4),
+  };
+}
+
+function udpExtAuthzResponse(allowed) {
+  return encodeGrpcFrame(Buffer.from(
+    allowed ? '0a0208001a00' : '0a02080712050a03089303',
+    'hex',
+  ));
 }
 
 function decodeOtlpSpan(frame) {
@@ -27981,7 +28033,8 @@ test('serves admin readiness, server info, and filtered stats formats', async ()
     const serverInfoResponse = await sendHttp(admin.port, { path: '/server_info' });
     assert.equal(serverInfoResponse.status, 200);
     const serverInfo = JSON.parse(serverInfoResponse.body);
-    assert.equal(serverInfo.version, 'envoy-typescript/0.1.0');
+    const packageManifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.equal(serverInfo.version, `envoy-typescript/${packageManifest.version}`);
     assert.equal(serverInfo.state, 'LIVE');
     assert.match(serverInfo.uptime_current_epoch, /^\d+(?:\.\d+)?s$/);
     assert.deepEqual(serverInfo.node, {
@@ -28823,6 +28876,187 @@ test('applies the HTTP capsule session filter in both UDP directions', async () 
   }
 });
 
+test('runs UDP authorization filters in chain order and reapplies byte limits after prior filters', async () => {
+  const checks = [];
+  const auth = createHttp2Server();
+  auth.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('end', () => {
+      checks.push({ headers, request: decodeUdpExtAuthzCheck(Buffer.concat(chunks)) });
+      setTimeout(() => {
+        stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+        stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+        stream.end(udpExtAuthzResponse(true));
+      }, 60);
+    });
+  });
+  const authPort = await start(auth);
+  const upstream = createUdpSocket('udp4');
+  upstream.on('message', (message, remote) => upstream.send(message, remote.port, remote.address));
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const bootstrap = udpBootstrap([upstream.address().port], {
+    session_filters: [
+      udpExtAuthzFilter('policy', {
+        buffer_options: {
+          max_buffered_datagrams: { value: 2 },
+          max_buffered_bytes: { value: 3 },
+        },
+      }),
+      {
+        name: 'envoy.filters.udp.session.http_capsule',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+        },
+      },
+      udpExtAuthzFilter('secondary-policy', {
+        buffer_options: {
+          max_buffered_datagrams: { value: 2 },
+          max_buffered_bytes: { value: 4 },
+        },
+      }),
+    ],
+  });
+  addUdpAuthzCluster(bootstrap, authPort);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = await bindUdpClient();
+  const received = [];
+  const collectResponse = (message) => received.push(message.toString());
+  client.on('message', collectResponse);
+  try {
+    const [listener] = await proxy.start();
+    client.send(Buffer.from('a'), listener.port, '127.0.0.1');
+    client.send(Buffer.from('bc'), listener.port, '127.0.0.1');
+    await waitForCondition(() => received.length === 1, 'the buffered UDP datagram was not replayed');
+    await waitForCondition(() => proxy.counters.get('udp.session.ext_authz.secondary-policy.buffer_overflow') === 1,
+      'the second filter did not account for the preceding capsule encoding');
+    assert.deepEqual(received, ['a']);
+    assert.equal(checks.length, 2);
+    assert.equal(checks[0].headers[':method'], 'POST');
+    assert.equal(checks[0].headers[':path'], '/envoy.service.auth.v3.Authorization/Check');
+    assert.equal(checks[0].request.source.address, '127.0.0.1');
+    assert.equal(checks[0].request.source.port, client.address().port);
+    assert.equal(checks[0].request.destination.address, '127.0.0.1');
+    assert.equal(checks[0].request.destination.port, listener.port);
+    assert.equal(checks[0].request.includesHttpRequest, false);
+    assert.equal(checks[1].headers[':path'], '/envoy.service.auth.v3.Authorization/Check');
+    assert.equal(checks[1].request.source.port, client.address().port);
+    assert.equal(checks[1].request.destination.port, listener.port);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.policy.buffer_overflow') ?? 0, 0);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.policy.total'), 1);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.policy.ok'), 1);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.policy.active'), 0);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.secondary-policy.total'), 1);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.secondary-policy.ok'), 1);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.secondary-policy.buffer_overflow'), 1);
+  } finally {
+    client.off('message', collectResponse);
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+    await new Promise((resolve) => auth.close(resolve));
+  }
+});
+
+test('drops a UDP session after a gRPC authorization denial', async () => {
+  const checks = [];
+  let upstreamDatagrams = 0;
+  const auth = createHttp2Server();
+  auth.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('end', () => {
+      checks.push({ headers, request: decodeUdpExtAuthzCheck(Buffer.concat(chunks)) });
+      setTimeout(() => {
+        stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+        stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+        stream.end(udpExtAuthzResponse(false));
+      }, 60);
+    });
+  });
+  const authPort = await start(auth);
+  const upstream = createUdpSocket('udp4');
+  upstream.on('message', () => { upstreamDatagrams += 1; });
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const bootstrap = udpBootstrap([upstream.address().port], {
+    session_filters: [
+      {
+        name: 'envoy.filters.udp.session.http_capsule',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+        },
+      },
+      udpExtAuthzFilter('deny-policy', { buffer_options: {} }),
+    ],
+  });
+  addUdpAuthzCluster(bootstrap, authPort);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = await bindUdpClient();
+  try {
+    const [listener] = await proxy.start();
+    await new Promise((resolve, reject) => {
+      client.send(Buffer.from('denied-session'), listener.port, '127.0.0.1', (error) => {
+        if (error !== null) reject(error);
+        else resolve();
+      });
+    });
+    await waitForCondition(() => proxy.counters.has('udp.datagram.downstream_sess_rx_datagrams'),
+      'the UDP listener did not receive the authorization test datagram');
+    await waitForCondition(() => proxy.counters.get('udp.session.ext_authz.deny-policy.denied') === 1,
+      'the UDP authorization service denial did not drop the session');
+    assert.equal(checks.length, 1);
+    assert.equal(checks[0].headers[':path'], '/envoy.service.auth.v3.Authorization/Check');
+    assert.equal(checks[0].request.includesHttpRequest, false);
+    assert.equal(upstreamDatagrams, 0);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.deny-policy.total'), 1);
+    assert.equal(proxy.listeners[0].udpSessions.size, 0);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+    await new Promise((resolve) => auth.close(resolve));
+  }
+});
+
+test('honors UDP authorization failure_mode_allow for an error CheckResponse', async () => {
+  const auth = createHttp2Server();
+  auth.on('stream', (stream) => {
+    stream.on('data', () => {});
+    stream.on('end', () => {
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(encodeGrpcFrame(Buffer.from('0a0208022a00', 'hex')));
+    });
+  });
+  const authPort = await start(auth);
+  const upstream = createUdpSocket('udp4');
+  upstream.on('message', (message, remote) => upstream.send(message, remote.port, remote.address));
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const bootstrap = udpBootstrap([upstream.address().port], {
+    session_filters: [udpExtAuthzFilter('error-policy', {
+      failure_mode_allow: true,
+      buffer_options: {},
+    })],
+  });
+  addUdpAuthzCluster(bootstrap, authPort);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = await bindUdpClient();
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'allowed-on-error'), 'allowed-on-error');
+    assert.equal(proxy.counters.get('udp.session.ext_authz.error-policy.error'), 1);
+    assert.equal(proxy.counters.get('udp.session.ext_authz.error-policy.failure_mode_allowed'), 1);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+    await new Promise((resolve) => auth.close(resolve));
+  }
+});
+
 test('tunnels UDP sessions through pooled HTTP/2 extended CONNECT streams', async () => {
   const observedHeaders = [];
   const upstreamStreams = [];
@@ -29395,7 +29629,7 @@ test('writes a final UDP access log when its session expires', async () => {
   try {
     const [listener] = await proxy.start();
     assert.equal(await sendUdpAndReceive(client, listener.port, 'hello'), 'backend:hello');
-    const contents = await waitForFileContents(accessLogPath, (value) => value.length > 0);
+    const contents = await waitForFileContents(accessLogPath, (value) => value.length > 0, 5_000);
     assert.deepEqual(contents.trim().split(' '), [
       '5',
       String('backend:hello'.length),

@@ -34,6 +34,14 @@ function encodeQuicVarint(value: bigint): Buffer {
   return output;
 }
 
+export function encodedUdpDatagramCapsuleLength(datagramLength: number): number {
+  if (!Number.isSafeInteger(datagramLength) || datagramLength < 0) {
+    throw new RangeError('UDP datagram length is out of range');
+  }
+  const payloadLength = datagramLength + 1;
+  return 2 + encodeQuicVarint(BigInt(payloadLength)).length + datagramLength;
+}
+
 export function encodeUdpDatagramCapsule(datagram: Buffer): Buffer {
   const payloadLength = datagram.length + 1;
   const capsuleLength = encodeQuicVarint(BigInt(payloadLength));

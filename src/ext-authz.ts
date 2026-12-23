@@ -17,6 +17,7 @@ export interface ExtAuthzCheckRequest {
   routeMetadataContext?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   sourceAddress?: { address: string; port: number };
   destinationAddress?: { address: string; port: number };
+  includeHttpRequest?: boolean;
 }
 
 export interface ExtAuthzResponseHeader {
@@ -127,11 +128,10 @@ export function encodeExtAuthzCheckRequest(request: ExtAuthzCheckRequest): Buffe
       ? encodeBytesField(12, request.body)
       : encodeStringField(11, request.body.toString('utf8')));
   }
-  const attributeRequest = encodeBytesField(2, Buffer.concat(httpFields));
   const attributes = [
     ...(request.sourceAddress === undefined ? [] : [encodeBytesField(1, encodePeer(request.sourceAddress))]),
     ...(request.destinationAddress === undefined ? [] : [encodeBytesField(2, encodePeer(request.destinationAddress))]),
-    encodeBytesField(4, attributeRequest),
+    ...(request.includeHttpRequest === false ? [] : [encodeBytesField(4, encodeBytesField(2, Buffer.concat(httpFields)))]),
   ];
   for (const [key, value] of Object.entries(request.contextExtensions ?? {})) {
     attributes.push(encodeBytesField(10, encodeMapEntry(key, value)));

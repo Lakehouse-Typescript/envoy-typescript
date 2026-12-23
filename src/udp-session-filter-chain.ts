@@ -1,5 +1,5 @@
 import type { UdpSessionFilterConfig } from './config.js';
-import { encodeUdpDatagramCapsule, UdpDatagramCapsuleDecoder } from './udp-capsule.js';
+import { encodeUdpDatagramCapsule, encodedUdpDatagramCapsuleLength, UdpDatagramCapsuleDecoder } from './udp-capsule.js';
 
 export const UDP_PROXY_PROPAGATE_RESPONSE_HEADERS_FILTER_STATE_KEY =
   'envoy.udp_proxy.propagate_response_headers';
@@ -11,6 +11,7 @@ export interface UdpSessionFilterContext {
 }
 
 interface UdpSessionFilter {
+  downstreamDatagramSize(inputSize: number): number;
   onDownstreamDatagram(datagram: Buffer, context: UdpSessionFilterContext): Buffer[];
   onUpstreamData(data: Buffer, context: UdpSessionFilterContext): Buffer[];
 }
@@ -18,12 +19,30 @@ interface UdpSessionFilter {
 class HttpCapsuleSessionFilter implements UdpSessionFilter {
   private readonly decoder = new UdpDatagramCapsuleDecoder();
 
+  downstreamDatagramSize(inputSize: number): number {
+    return encodedUdpDatagramCapsuleLength(inputSize);
+  }
+
   onDownstreamDatagram(datagram: Buffer, _context: UdpSessionFilterContext): Buffer[] {
     return [encodeUdpDatagramCapsule(datagram)];
   }
 
   onUpstreamData(data: Buffer, _context: UdpSessionFilterContext): Buffer[] {
     return this.decoder.push(data);
+  }
+}
+
+class ExtAuthzSessionFilter implements UdpSessionFilter {
+  downstreamDatagramSize(inputSize: number): number {
+    return inputSize;
+  }
+
+  onDownstreamDatagram(datagram: Buffer, _context: UdpSessionFilterContext): Buffer[] {
+    return [datagram];
+  }
+
+  onUpstreamData(data: Buffer, _context: UdpSessionFilterContext): Buffer[] {
+    return [data];
   }
 }
 
@@ -35,6 +54,7 @@ export class UdpSessionFilterChain {
   constructor(configs: readonly UdpSessionFilterConfig[]) {
     this.filters = configs.map((config) => {
       if (config.kind === 'http_capsule') return new HttpCapsuleSessionFilter();
+      if (config.kind === 'ext_authz') return new ExtAuthzSessionFilter();
       throw new Error('unsupported UDP session filter');
     });
   }
@@ -45,6 +65,17 @@ export class UdpSessionFilterChain {
 
   getFilterState<T = unknown>(key: string): T | undefined {
     return this.filterState.get(key) as T | undefined;
+  }
+
+  downstreamDatagramSizeBeforeFilter(datagram: Buffer, filterIndex: number): number {
+    if (!Number.isSafeInteger(filterIndex) || filterIndex < 0 || filterIndex > this.filters.length) {
+      throw new RangeError('UDP session filter index is out of range');
+    }
+    let size = datagram.length;
+    for (let index = 0; index < filterIndex; index += 1) {
+      size = this.filters[index]!.downstreamDatagramSize(size);
+    }
+    return size;
   }
 
   onDownstreamDatagram(datagram: Buffer): Buffer[] {

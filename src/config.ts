@@ -1392,9 +1392,17 @@ export type TcpProxyTlvMergePolicy =
 
 export type UdpProxyHashPolicy = { kind: 'source_ip' } | { kind: 'key'; key: string };
 
-export interface UdpSessionFilterConfig {
-  kind: 'http_capsule';
+export interface UdpExtAuthzFilterConfig {
+  kind: 'ext_authz';
+  statPrefix: string;
+  service: Extract<ExtAuthzServiceConfig, { kind: 'grpc' }>;
+  failureModeAllow: boolean;
+  bufferEnabled: boolean;
+  maxBufferedDatagrams: number;
+  maxBufferedBytes: number;
 }
+
+export type UdpSessionFilterConfig = { kind: 'http_capsule' } | UdpExtAuthzFilterConfig;
 
 export interface UdpTunnelingConfig {
   proxyHost: string;
@@ -12785,7 +12793,7 @@ function parseUdpSessionFilter(value: unknown, path: string): UdpSessionFilterCo
   const filter = object(value, path);
   validateProtoFields(filter, path, 'udpSessionFilter');
   const name = requiredString(field(filter, 'name'), `${path}.name`);
-  if (name !== 'envoy.filters.udp.session.http_capsule') {
+  if (name !== 'envoy.filters.udp.session.http_capsule' && name !== 'envoy.filters.udp.session.ext_authz') {
     throw new ConfigurationError(`${path}.name uses an unsupported UDP session filter ${name}`);
   }
   const configType = oneof(filter, path, ['typed_config', 'config_discovery']);
@@ -12795,12 +12803,49 @@ function parseUdpSessionFilter(value: unknown, path: string): UdpSessionFilterCo
   const typedPath = `${path}.typed_config`;
   const typed = object(field(filter, configType), typedPath);
   const typeUrl = field(typed, '@type') ?? field(typed, 'type_url');
-  if (typeof typeUrl !== 'string'
-    || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig') {
-    throw new ConfigurationError(`${typedPath} must identify the HTTP capsule UDP session-filter configuration`);
+  if (name === 'envoy.filters.udp.session.http_capsule') {
+    if (typeof typeUrl !== 'string'
+      || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig') {
+      throw new ConfigurationError(`${typedPath} must identify the HTTP capsule UDP session-filter configuration`);
+    }
+    validateProtoFields(typed, typedPath, 'udpHttpCapsuleFilterConfig');
+    return { kind: 'http_capsule' };
   }
-  validateProtoFields(typed, typedPath, 'udpHttpCapsuleFilterConfig');
-  return { kind: 'http_capsule' };
+  if (typeof typeUrl !== 'string'
+    || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig') {
+    throw new ConfigurationError(`${typedPath} must identify the UDP session external authorization configuration`);
+  }
+  validateProtoFields(typed, typedPath, 'udpExtAuthzFilterConfig');
+  const statPrefix = requiredString(field(typed, 'stat_prefix'), `${typedPath}.stat_prefix`);
+  if (statPrefix === '') throw new ConfigurationError(`${typedPath}.stat_prefix must be non-empty`);
+  const service = parseExtAuthzGrpcService(field(typed, 'grpc_service'), `${typedPath}.grpc_service`);
+  const bufferOptionsValue = field(typed, 'buffer_options');
+  const bufferEnabled = bufferOptionsValue !== undefined;
+  let maxBufferedDatagrams = 1_024;
+  let maxBufferedBytes = 16_384;
+  if (bufferOptionsValue !== undefined) {
+    const bufferPath = `${typedPath}.buffer_options`;
+    const bufferOptions = object(bufferOptionsValue, bufferPath);
+    validateProtoFields(bufferOptions, bufferPath, 'udpExtAuthzBufferOptions');
+    const maxDatagramsValue = field(bufferOptions, 'max_buffered_datagrams');
+    if (maxDatagramsValue !== undefined) {
+      maxBufferedDatagrams = parseUInt32Wrapper(maxDatagramsValue, `${bufferPath}.max_buffered_datagrams`);
+    }
+    const maxBytesValue = field(bufferOptions, 'max_buffered_bytes');
+    if (maxBytesValue !== undefined) {
+      const parsed = BigInt(parseUInt64Wrapper(maxBytesValue, `${bufferPath}.max_buffered_bytes`));
+      maxBufferedBytes = parsed > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(parsed);
+    }
+  }
+  return {
+    kind: 'ext_authz',
+    statPrefix,
+    service,
+    failureModeAllow: booleanValue(field(typed, 'failure_mode_allow'), `${typedPath}.failure_mode_allow`, false),
+    bufferEnabled,
+    maxBufferedDatagrams,
+    maxBufferedBytes,
+  };
 }
 
 function parseUdpTunnelingConfig(value: unknown, path: string): UdpTunnelingConfig {
@@ -15854,6 +15899,21 @@ export function validateUdpProxyClusters(
       ...(listener.udpProxy.matcher === undefined ? [] : matcherClusters(listener.udpProxy.matcher)),
     ];
     for (const clusterName of routeClusters) inspect(clusterName);
+    for (const filter of listener.udpProxy.sessionFilters) {
+      if (filter.kind !== 'ext_authz') continue;
+      const cluster = clustersByName.get(filter.service.cluster);
+      if (cluster === undefined) {
+        if (allowMissing) continue;
+        throw new ConfigurationError(
+          `listener ${listener.name} UDP session external authorization references unknown cluster ${filter.service.cluster}`,
+        );
+      }
+      if (cluster.upstreamProtocol !== 'HTTP2') {
+        throw new ConfigurationError(
+          `listener ${listener.name} UDP session external authorization cluster ${cluster.name} must use HTTP/2`,
+        );
+      }
+    }
   }
 }
 

@@ -1013,6 +1013,99 @@ test('parses static HTTP capsule filters and UDP-over-HTTP/2 tunnel settings', (
   assert.throws(() => normalizeBootstrap(http1Cluster), /UDP tunnel cluster backend must use HTTP\/2/);
 });
 
+test('parses UDP session external authorization settings and enforces its gRPC cluster requirements', () => {
+  const bootstrap = configureUdpBootstrap(tcpBootstrap(9000), {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.ext_authz',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig',
+        stat_prefix: 'session-policy',
+        grpc_service: {
+          envoy_grpc: { cluster_name: 'authz', authority: 'authorization.example.test' },
+          timeout: '0.750s',
+          initial_metadata: [{ key: 'x-auth-source', value: 'udp-proxy' }],
+        },
+        failure_mode_allow: true,
+        buffer_options: {
+          max_buffered_datagrams: { value: 8 },
+          max_buffered_bytes: { value: 2048 },
+        },
+      },
+    }],
+  });
+  const authzCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  authzCluster.name = 'authz';
+  authzCluster.load_assignment.cluster_name = 'authz';
+  authzCluster.http2_protocol_options = {};
+  bootstrap.static_resources.clusters.push(authzCluster);
+  assert.deepEqual(normalizeBootstrap(bootstrap).listeners[0].udpProxy.sessionFilters, [{
+    kind: 'ext_authz',
+    statPrefix: 'session-policy',
+    service: {
+      kind: 'grpc',
+      cluster: 'authz',
+      authority: 'authorization.example.test',
+      timeoutMs: 750,
+      initialMetadata: [{
+        name: 'x-auth-source',
+        value: 'udp-proxy',
+        appendAction: 'OVERWRITE_IF_EXISTS_OR_ADD',
+        keepEmptyValue: true,
+      }],
+    },
+    failureModeAllow: true,
+    bufferEnabled: true,
+    maxBufferedDatagrams: 8,
+    maxBufferedBytes: 2048,
+  }]);
+
+  const defaults = configureUdpBootstrap(tcpBootstrap(9000), {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.ext_authz',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig',
+        stat_prefix: 'default-policy',
+        grpc_service: { envoy_grpc: { cluster_name: 'authz' } },
+      },
+    }],
+  });
+  const defaultsAuthzCluster = structuredClone(defaults.static_resources.clusters[0]);
+  defaultsAuthzCluster.name = 'authz';
+  defaultsAuthzCluster.load_assignment.cluster_name = 'authz';
+  defaultsAuthzCluster.http2_protocol_options = {};
+  defaults.static_resources.clusters.push(defaultsAuthzCluster);
+  const defaultConfig = normalizeBootstrap(defaults).listeners[0].udpProxy.sessionFilters[0];
+  assert.equal(defaultConfig.failureModeAllow, false);
+  assert.equal(defaultConfig.service.timeoutMs, 200);
+  assert.equal(defaultConfig.bufferEnabled, false);
+  assert.equal(defaultConfig.maxBufferedDatagrams, 1024);
+  assert.equal(defaultConfig.maxBufferedBytes, 16_384);
+
+  const missingCluster = configureUdpBootstrap(tcpBootstrap(9000), {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.ext_authz',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig',
+        stat_prefix: 'policy',
+        grpc_service: { envoy_grpc: { cluster_name: 'authz' } },
+      },
+    }],
+  });
+  assert.throws(() => normalizeBootstrap(missingCluster), /UDP session external authorization references unknown cluster authz/);
+
+  const http1Cluster = configureUdpBootstrap(tcpBootstrap(9000), {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.ext_authz',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig',
+        stat_prefix: 'policy',
+        grpc_service: { envoy_grpc: { cluster_name: 'backend' } },
+      },
+    }],
+  });
+  assert.throws(() => normalizeBootstrap(http1Cluster), /UDP session external authorization cluster backend must use HTTP\/2/);
+});
+
 test('parses UDP matcher trees and validates every route cluster', () => {
   const bootstrap = configureUdpBootstrap(tcpBootstrap(9000));
   const typedConfig = bootstrap.static_resources.listeners[0].listener_filters[0].typed_config;

@@ -294,9 +294,11 @@
   periodic session records. Sessions use the remote source address and port
   within their listener socket. Linux transparent source binding is available
   with `use_original_src_ip` when the process has `CAP_NET_ADMIN`. Static HTTP
-  capsule session filters transform UDP datagrams in both directions, and UDP
-  tunneling uses pooled HTTP/2 CONNECT-UDP or POST streams with retry settings,
-  bounded buffering, request headers, and tunnel-connected access-log flushing.
+  capsule session filters transform UDP datagrams in both directions. UDP
+  session external authorization checks source and destination addresses with
+  gRPC before forwarding and can retain bounded pending datagrams. UDP tunneling
+  uses pooled HTTP/2 CONNECT-UDP or POST streams with retry settings, bounded
+  buffering, request headers, and tunnel-connected access-log flushing.
 - Envoy `pipe` addresses for listeners, admin endpoints, and static or EDS
   upstreams, including filesystem permissions, Linux abstract paths, TLS,
   HTTP/1, HTTP/2, TCP proxying, and active health checks.
