@@ -111,6 +111,20 @@ function configureUdpBootstrap(bootstrap, udpConfig = {}) {
   return bootstrap;
 }
 
+function addUdpEcdsAdsConfig(bootstrap, apiType = 'GRPC') {
+  const cluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  cluster.name = 'xds-control-plane';
+  cluster.load_assignment.cluster_name = 'xds-control-plane';
+  cluster.http2_protocol_options = {};
+  bootstrap.static_resources.clusters.push(cluster);
+  bootstrap.dynamic_resources = {
+    ads_config: {
+      api_type: apiType,
+      grpc_services: [{ envoy_grpc: { cluster_name: 'xds-control-plane' } }],
+    },
+  };
+}
+
 test('parses downstream TLS certificates, protocol limits, and ALPN', () => {
   const bootstrap = httpBootstrap(8080);
   addTlsTransportSocket(bootstrap, {
@@ -955,11 +969,43 @@ test('parses static HTTP capsule filters and UDP-over-HTTP/2 tunnel settings', (
       proxy_port: { value: 8443 },
       target_host: 'dns.example.test',
       default_target_port: 53,
+      formatters: [
+        {
+          name: 'envoy.formatter.file_content',
+          typed_config: {
+            '@type': 'type.googleapis.com/envoy.extensions.formatter.file_content.v3.FileContent',
+          },
+        },
+        {
+          name: 'envoy.formatter.req_without_query',
+          typed_config: {
+            '@type': 'type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery',
+          },
+        },
+        {
+          name: 'envoy.formatter.metadata',
+          typed_config: {
+            '@type': 'type.googleapis.com/envoy.extensions.formatter.metadata.v3.Metadata',
+          },
+        },
+        {
+          name: 'envoy.formatter.generic_secret',
+          typed_config: {
+            '@type': 'type.googleapis.com/envoy.extensions.formatter.generic_secret.v3.GenericSecret',
+            secret_configs: { token: { name: 'udp-tunnel-token' } },
+          },
+        },
+      ],
       retry_options: {
         max_connect_attempts: { value: 3 },
         backoff_options: { base_interval: '0.01s', max_interval: '1s' },
       },
-      headers_to_add: [{ header: { key: 'x-downstream', value: '%DOWNSTREAM_REMOTE_ADDRESS%' } }],
+      headers_to_add: [
+        { header: { key: 'x-downstream', value: '%DOWNSTREAM_REMOTE_ADDRESS%' } },
+        { header: { key: 'x-file-content', value: '%FILE_CONTENT(/tmp/udp-tunnel-config)%' } },
+        { header: { key: 'x-request-path', value: '%REQ_WITHOUT_QUERY(:path)%' } },
+        { header: { key: 'x-tunnel-token', value: '%SECRET(token)%' } },
+      ],
       buffer_options: {
         max_buffered_datagrams: { value: 8 },
         max_buffered_bytes: { value: 2048 },
@@ -969,6 +1015,10 @@ test('parses static HTTP capsule filters and UDP-over-HTTP/2 tunnel settings', (
     },
     access_log_options: { flush_access_log_on_tunnel_connected: true },
   });
+  bootstrap.static_resources.secrets = [{
+    name: 'udp-tunnel-token',
+    generic_secret: { secret: { inline_string: 'static-udp-token' } },
+  }];
   bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
   const udpProxy = normalizeBootstrap(bootstrap).listeners[0].udpProxy;
   assert.deepEqual(udpProxy.sessionFilters, [{ kind: 'http_capsule' }]);
@@ -978,6 +1028,20 @@ test('parses static HTTP capsule filters and UDP-over-HTTP/2 tunnel settings', (
     proxyPort: 8443,
     targetHost: 'dns.example.test',
     defaultTargetPort: 53,
+    formatters: [
+      'envoy.formatter.file_content',
+      'envoy.formatter.req_without_query',
+      'envoy.formatter.metadata',
+      'envoy.formatter.generic_secret',
+    ],
+    celFormatterConfig: {
+      enableStringConversion: false,
+      enableStringConcat: false,
+      enableStringFunctions: false,
+    },
+    genericSecretConfigs: {
+      token: { name: 'udp-tunnel-token', source: 'static', initialFetchTimeoutMs: 15_000 },
+    },
     usePost: false,
     postPath: '/',
     maxConnectAttempts: 3,
@@ -994,8 +1058,121 @@ test('parses static HTTP capsule filters and UDP-over-HTTP/2 tunnel settings', (
       appendAction: 'APPEND_IF_EXISTS_OR_ADD',
       keepEmptyValue: false,
       formatValue: true,
+    }, {
+      name: 'x-file-content',
+      value: '%FILE_CONTENT(/tmp/udp-tunnel-config)%',
+      appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+      keepEmptyValue: false,
+      formatValue: true,
+    }, {
+      name: 'x-request-path',
+      value: '%REQ_WITHOUT_QUERY(:path)%',
+      appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+      keepEmptyValue: false,
+      formatValue: true,
+    }, {
+      name: 'x-tunnel-token',
+      value: '%SECRET(token)%',
+      appendAction: 'APPEND_IF_EXISTS_OR_ADD',
+      keepEmptyValue: false,
+      formatValue: true,
     }],
   });
+
+  const unknownFormatter = configureUdpBootstrap(tcpBootstrap(9000), {
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      formatters: [{
+        name: 'envoy.formatter.unknown',
+        typed_config: { '@type': 'type.googleapis.com/envoy.extensions.formatter.unknown.v3.Unknown' },
+      }],
+    },
+  });
+  assert.throws(() => normalizeBootstrap(unknownFormatter), /uses an unsupported UDP tunnel formatter/);
+
+  const formatterWithoutExtension = configureUdpBootstrap(tcpBootstrap(9000), {
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      headers_to_add: [{ header: { key: 'x-path', value: '%REQ_WITHOUT_QUERY(:path)%' } }],
+    },
+  });
+  assert.throws(() => normalizeBootstrap(formatterWithoutExtension), /unsupported HTTP header formatter operator/);
+
+  const celFormatter = configureUdpBootstrap(tcpBootstrap(9000), {
+    tunneling_config: {
+      proxy_host: '%CEL(source.address)%',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      formatters: [{
+        name: 'envoy.formatter.cel',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.formatter.cel.v3.Cel',
+          cel_config: {
+            enable_string_conversion: true,
+            enable_string_concat: true,
+            enable_string_functions: true,
+          },
+        },
+      }],
+      headers_to_add: [
+        { header: { key: 'x-path-check', value: "%CEL(request.headers['x-path'] || request.url_path.contains('v1')):16%" } },
+        { header: { key: 'x-parenthesis', value: '%CEL(\"literal )% delimiter\")%' } },
+        { header: { key: 'x-typed', value: '%TYPED_CEL(source.port):4%' } },
+      ],
+    },
+  });
+  celFormatter.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const celTunnel = normalizeBootstrap(celFormatter).listeners[0].udpProxy.tunnelingConfig;
+  assert.equal(celTunnel.proxyHost, '%CEL(source.address)%');
+  assert.deepEqual(celTunnel.celFormatterConfig, {
+    enableStringConversion: true,
+    enableStringConcat: true,
+    enableStringFunctions: true,
+  });
+  assert.deepEqual(celTunnel.headersToAdd.map(({ name, value }) => [name, value]), [
+    ['x-path-check', "%CEL(request.headers['x-path'] || request.url_path.contains('v1')):16%"],
+    ['x-parenthesis', '%CEL("literal )% delimiter")%'],
+    ['x-typed', '%TYPED_CEL(source.port):4%'],
+  ]);
+
+  const invalidCel = configureUdpBootstrap(tcpBootstrap(9000), {
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      headers_to_add: [{ header: { key: 'x-invalid', value: '%CEL(source.address +)%' } }],
+    },
+  });
+  invalidCel.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  assert.throws(() => normalizeBootstrap(invalidCel), /invalid CEL expression/);
+
+  const comprehensionCel = configureUdpBootstrap(tcpBootstrap(9000), {
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      headers_to_add: [{ header: { key: 'x-comprehension', value: '%CEL([1, 2].all(value, value > 0))%' } }],
+    },
+  });
+  comprehensionCel.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  assert.throws(() => normalizeBootstrap(comprehensionCel), /invalid CEL expression/);
+
+  const oversizedRegexCel = configureUdpBootstrap(tcpBootstrap(9000), {
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      headers_to_add: [{
+        header: { key: 'x-regex-limit', value: `%CEL(source.address.matches('${'a'.repeat(99)}'))%` },
+      }],
+    },
+  });
+  oversizedRegexCel.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  assert.throws(() => normalizeBootstrap(oversizedRegexCel), /invalid CEL expression/);
 
   const zeroBackoff = configureUdpBootstrap(tcpBootstrap(9000), {
     tunneling_config: {
@@ -1104,6 +1281,210 @@ test('parses UDP session external authorization settings and enforces its gRPC c
     }],
   });
   assert.throws(() => normalizeBootstrap(http1Cluster), /UDP session external authorization cluster backend must use HTTP\/2/);
+});
+
+test('parses UDP session-filter ECDS defaults and requires the shared ADS source', () => {
+  const typeUrl = 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig';
+  const bootstrap = configureUdpBootstrap(tcpBootstrap(9000), {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.ext_authz',
+      config_discovery: {
+        config_source: { ads: {}, initial_fetch_timeout: '0.25s' },
+        default_config: {
+          '@type': typeUrl,
+          stat_prefix: 'dynamic-policy',
+          grpc_service: { envoy_grpc: { cluster_name: 'authz' } },
+        },
+        apply_default_config_without_warming: true,
+        type_urls: [typeUrl],
+      },
+    }],
+  });
+  const authzCluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  authzCluster.name = 'authz';
+  authzCluster.load_assignment.cluster_name = 'authz';
+  authzCluster.http2_protocol_options = {};
+  bootstrap.static_resources.clusters.push(authzCluster);
+  addUdpEcdsAdsConfig(bootstrap);
+  const filter = normalizeBootstrap(bootstrap).listeners[0].udpProxy.sessionFilters[0];
+  assert.deepEqual(filter, {
+    kind: 'discovery',
+    resourceName: 'envoy.filters.udp.session.ext_authz',
+    typeUrls: [typeUrl],
+    initialFetchTimeoutMs: 250,
+    applyDefaultConfigWithoutWarming: true,
+    defaultConfig: {
+      kind: 'ext_authz',
+      statPrefix: 'dynamic-policy',
+      service: {
+        kind: 'grpc',
+        cluster: 'authz',
+        timeoutMs: 200,
+        initialMetadata: [],
+      },
+      failureModeAllow: false,
+      bufferEnabled: false,
+      maxBufferedDatagrams: 1_024,
+      maxBufferedBytes: 16_384,
+    },
+  });
+
+  const unsupportedTypeUrl = structuredClone(bootstrap);
+  unsupportedTypeUrl.static_resources.listeners[0].listener_filters[0].typed_config.session_filters[0]
+    .config_discovery.type_urls.push('type.googleapis.com/example.filters.udp.v3.CustomFilter');
+  assert.throws(
+    () => normalizeBootstrap(unsupportedTypeUrl),
+    /config_discovery\.type_urls contains an unsupported UDP session-filter type URL/,
+  );
+
+  const missingDefault = structuredClone(bootstrap);
+  delete missingDefault.static_resources.listeners[0].listener_filters[0].typed_config.session_filters[0]
+    .config_discovery.default_config;
+  assert.throws(
+    () => normalizeBootstrap(missingDefault),
+    /apply_default_config_without_warming requires default_config/,
+  );
+
+  const withoutAds = configureUdpBootstrap(tcpBootstrap(9000), {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      config_discovery: {
+        config_source: { ads: {} },
+        type_urls: ['type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig'],
+      },
+    }],
+  });
+  assert.throws(
+    () => normalizeBootstrap(withoutAds),
+    /UDP session-filter discovery requires bootstrap\.dynamic_resources\.ads_config/,
+  );
+});
+
+test('parses UDP dynamic forward proxy clusters, typed session state, and shared DNS cache settings', () => {
+  const cacheConfig = {
+    name: 'udp-dynamic-cache',
+    dns_lookup_family: 'V4_ONLY',
+    dns_refresh_rate: '2s',
+    dns_min_refresh_rate: '1s',
+    host_ttl: '30s',
+    max_hosts: { value: 32 },
+    dns_query_timeout: '0.75s',
+    dns_cache_circuit_breaker: { max_pending_requests: { value: 12 } },
+  };
+  const bootstrap = configureUdpBootstrap(tcpBootstrap(9000), {
+    cluster: 'dynamic-service',
+    session_filters: [
+      {
+        name: 'envoy.typescript.filters.udp.session.set_filter_state',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.typescript.extensions.filters.udp.session.set_filter_state.v1.Config',
+          values: [
+            { key: 'envoy.upstream.dynamic_host', string_value: 'localhost' },
+            { key: 'envoy.upstream.dynamic_port', uint32_value: 9001 },
+          ],
+        },
+      },
+      {
+        name: 'envoy.filters.udp.session.dynamic_forward_proxy',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig',
+          stat_prefix: 'dynamic',
+          dns_cache_config: cacheConfig,
+          buffer_options: {
+            max_buffered_datagrams: { value: 24 },
+            max_buffered_bytes: { value: 12_288 },
+          },
+        },
+      },
+    ],
+  });
+  bootstrap.static_resources.clusters.push({
+    name: 'dynamic-service',
+    cluster_type: {
+      name: 'envoy.clusters.dynamic_forward_proxy',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig',
+        dns_cache_config: structuredClone(cacheConfig),
+      },
+    },
+  });
+
+  const config = normalizeBootstrap(bootstrap);
+  assert.deepEqual(config.listeners[0].udpProxy.sessionFilters, [
+    {
+      kind: 'set_filter_state',
+      values: [
+        { key: 'envoy.upstream.dynamic_host', stringValue: 'localhost' },
+        { key: 'envoy.upstream.dynamic_port', uint32Value: 9001 },
+      ],
+    },
+    {
+      kind: 'dynamic_forward_proxy',
+      statPrefix: 'dynamic',
+      dnsCacheConfig: {
+        name: 'udp-dynamic-cache',
+        dnsLookupFamily: 'V4_ONLY',
+        dnsRefreshRateMs: 2_000,
+        dnsMinRefreshRateMs: 1_000,
+        hostTtlMs: 30_000,
+        maxHosts: 32,
+        disableDnsRefreshOnFailure: false,
+        dnsFailureRefreshBaseIntervalMs: 2_000,
+        dnsFailureRefreshMaxIntervalMs: 2_000,
+        dnsQueryTimeoutMs: 750,
+        maxPendingRequests: 12,
+      },
+      bufferEnabled: true,
+      maxBufferedDatagrams: 24,
+      maxBufferedBytes: 12_288,
+    },
+  ]);
+  assert.equal(config.clusters.find((cluster) => cluster.name === 'dynamic-service').discoveryType, 'DYNAMIC_FORWARD_PROXY');
+
+  const mismatchedCache = structuredClone(bootstrap);
+  mismatchedCache.static_resources.listeners[0].listener_filters[0].typed_config.session_filters[1]
+    .typed_config.dns_cache_config.name = 'other-cache';
+  assert.throws(
+    () => normalizeBootstrap(mismatchedCache),
+    /UDP dynamic forward proxy filter DNS cache config must match cluster dynamic-service/,
+  );
+
+  const conflictingSharedCache = structuredClone(bootstrap);
+  conflictingSharedCache.static_resources.listeners[0].listener_filters[0].typed_config.session_filters[1]
+    .typed_config.dns_cache_config.dns_refresh_rate = '4s';
+  assert.throws(
+    () => normalizeBootstrap(conflictingSharedCache),
+    /UDP Dynamic Forward Proxy DNS cache udp-dynamic-cache must use identical settings across filters and clusters/,
+  );
+
+  const missingFilter = structuredClone(bootstrap);
+  missingFilter.static_resources.listeners[0].listener_filters[0].typed_config.session_filters = [];
+  assert.throws(
+    () => normalizeBootstrap(missingFilter),
+    /dynamic forward proxy cluster dynamic-service requires the UDP dynamic forward proxy session filter/,
+  );
+
+  const invalidPortState = structuredClone(bootstrap);
+  invalidPortState.static_resources.listeners[0].listener_filters[0].typed_config.session_filters[0]
+    .typed_config.values[1].uint32_value = 4_294_967_296;
+  assert.throws(() => normalizeBootstrap(invalidPortState), /uint32_value must be an unsigned integer/);
+
+  const unsupportedResolver = structuredClone(bootstrap);
+  unsupportedResolver.static_resources.clusters[1].cluster_type.typed_config.dns_cache_config.typed_dns_resolver_config = {
+    name: 'envoy.network.dns_resolver.cares',
+    typed_config: { '@type': 'type.googleapis.com/envoy.extensions.network.dns_resolver.cares.v3.CaresDnsResolverConfig' },
+  };
+  assert.throws(
+    () => normalizeBootstrap(unsupportedResolver),
+    /typed_dns_resolver_config requires its DNS resolver or cache extension/,
+  );
+
+  const unsupportedClusterOption = structuredClone(bootstrap);
+  unsupportedClusterOption.static_resources.clusters[1].cluster_type.typed_config.allow_coalesced_connections = true;
+  assert.throws(
+    () => normalizeBootstrap(unsupportedClusterOption),
+    /allow_coalesced_connections requires its corresponding dynamic forward proxy behavior/,
+  );
 });
 
 test('parses UDP matcher trees and validates every route cluster', () => {

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, X509Certificate } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import dns from 'node:dns';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { Agent as HttpsAgent, request as httpsRequest, createServer as createHttpsServer } from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import { createSocket as createUdpSocket } from 'node:dgram';
 import { connect as connectHttp2, createServer as createHttp2Server, createSecureServer as createSecureHttp2Server } from 'node:http2';
 import { Agent, request as httpRequest, createServer as createHttpServer } from 'node:http';
@@ -224,6 +226,21 @@ function addUdpAuthzCluster(bootstrap, port) {
   bootstrap.static_resources.clusters.push(cluster);
 }
 
+function addUdpEcdsAdsConfig(bootstrap, controlPort, apiType = 'GRPC') {
+  const cluster = structuredClone(bootstrap.static_resources.clusters[0]);
+  cluster.name = 'xds-control-plane';
+  cluster.load_assignment.cluster_name = 'xds-control-plane';
+  cluster.load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value = controlPort;
+  cluster.http2_protocol_options = {};
+  bootstrap.static_resources.clusters.push(cluster);
+  bootstrap.dynamic_resources = {
+    ads_config: {
+      api_type: apiType,
+      grpc_services: [{ envoy_grpc: { cluster_name: 'xds-control-plane' } }],
+    },
+  };
+}
+
 function udpExtAuthzFilter(statPrefix, config = {}) {
   return {
     name: 'envoy.filters.udp.session.ext_authz',
@@ -237,6 +254,73 @@ function udpExtAuthzFilter(statPrefix, config = {}) {
       ...config,
     },
   };
+}
+
+function udpDynamicForwardProxyFilter(cacheConfig, config = {}) {
+  return {
+    name: 'envoy.filters.udp.session.dynamic_forward_proxy',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig',
+      stat_prefix: 'dynamic',
+      dns_cache_config: structuredClone(cacheConfig),
+      ...config,
+    },
+  };
+}
+
+function udpSetFilterStateFilter(values) {
+  return {
+    name: 'envoy.typescript.filters.udp.session.set_filter_state',
+    typed_config: {
+      '@type': 'type.googleapis.com/envoy.typescript.extensions.filters.udp.session.set_filter_state.v1.Config',
+      values,
+    },
+  };
+}
+
+function addUdpDynamicForwardProxyCluster(bootstrap, name, cacheConfig) {
+  bootstrap.static_resources.clusters.push({
+    name,
+    cluster_type: {
+      name: 'envoy.clusters.dynamic_forward_proxy',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig',
+        dns_cache_config: structuredClone(cacheConfig),
+      },
+    },
+  });
+}
+
+const ecdsTypeUrl = 'type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig';
+const udpCapsuleFilterTypeUrl = 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig';
+const udpExtAuthzFilterTypeUrl = 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig';
+const udpDynamicForwardProxyFilterTypeUrl = 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig';
+
+function udpEcdsTypedExtensionConfig(name, configTypeUrl, config = Buffer.alloc(0)) {
+  const typedConfig = Buffer.concat([
+    encodeProtoStringField(1, configTypeUrl),
+    encodeProtoBytesField(2, config),
+  ]);
+  return Buffer.concat([
+    encodeProtoStringField(1, name),
+    encodeProtoBytesField(2, typedConfig),
+  ]);
+}
+
+function udpEcdsResource(name, configTypeUrl, config = Buffer.alloc(0)) {
+  return Buffer.concat([
+    encodeProtoStringField(1, ecdsTypeUrl),
+    encodeProtoBytesField(2, udpEcdsTypedExtensionConfig(name, configTypeUrl, config)),
+  ]);
+}
+
+function ecdsDiscoveryResponse({ resources = [], versionInfo, nonce }) {
+  return Buffer.concat([
+    encodeProtoStringField(1, versionInfo),
+    ...resources.map((resource) => encodeProtoBytesField(2, resource)),
+    encodeProtoStringField(4, ecdsTypeUrl),
+    encodeProtoStringField(5, nonce),
+  ]);
 }
 
 async function waitForCondition(predicate, message, timeoutMs = 2_000) {
@@ -758,7 +842,7 @@ function enableCsrf(bootstrap, policy) {
 function sendHttp(port, { method = 'GET', path = '/', host, body, localPort, headers: extraHeaders = {}, trailers, agent = false } = {}) {
   return new Promise((resolve, reject) => {
     const headers = { ...extraHeaders, ...(host ? { host } : {}) };
-    if (body !== undefined && trailers === undefined) headers['content-length'] = Buffer.byteLength(body);
+    if (body !== undefined && trailers === undefined && !headers['transfer-encoding']) headers['content-length'] = Buffer.byteLength(body);
     if (trailers !== undefined) {
       delete headers['content-length'];
       headers.trailer = Object.keys(trailers).join(', ');
@@ -5913,6 +5997,14 @@ test('loads and rotates generic credential secrets through SDS', async () => {
     response.end(receivedCredential ?? 'missing');
   });
   const upstreamPort = await start(upstream);
+  const udpTunnelHeaders = [];
+  const udpTunnelUpstream = createHttp2Server();
+  udpTunnelUpstream.on('stream', (stream, headers) => {
+    udpTunnelHeaders.push(headers);
+    stream.respond({ ':status': 200 });
+    stream.on('data', (chunk) => stream.write(chunk));
+  });
+  const udpTunnelPort = await start(udpTunnelUpstream);
   const controlPlane = createHttp2Server();
   let resolveInitialAck;
   let resolveRotationAck;
@@ -5984,14 +6076,53 @@ test('loads and rotates generic credential secrets through SDS', async () => {
   bootstrap.dynamic_resources = {
     ads_config: { api_type: 'GRPC', grpc_services: [{ envoy_grpc: { cluster_name: 'xds-control-plane' } }] },
   };
+  const udpTunnelBootstrap = udpBootstrap([udpTunnelPort], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+      },
+    }],
+    cluster: 'udp-tunnel-backend',
+    tunneling_config: {
+      proxy_host: 'proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      use_post: true,
+      post_path: '/tunnel',
+      buffer_options: {},
+      formatters: [{
+        name: 'envoy.formatter.generic_secret',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.formatter.generic_secret.v3.GenericSecret',
+          secret_configs: {
+            token: {
+              name: 'workload-token',
+              sds_config: { ads: {}, initial_fetch_timeout: '2s', resource_api_version: 'V3' },
+            },
+          },
+        },
+      }],
+      headers_to_add: [{ header: { key: 'x-workload-token', value: '%SECRET(token)%' } }],
+    },
+  });
+  const udpListenerConfig = udpTunnelBootstrap.static_resources.listeners[0];
+  udpListenerConfig.name = 'udp-secret-tunnel';
+  bootstrap.static_resources.listeners.push(udpListenerConfig);
+  const udpTunnelCluster = structuredClone(udpTunnelBootstrap.static_resources.clusters[0]);
+  udpTunnelCluster.name = 'udp-tunnel-backend';
+  udpTunnelCluster.load_assignment.cluster_name = 'udp-tunnel-backend';
+  udpTunnelCluster.http2_protocol_options = { allow_connect: true };
+  bootstrap.static_resources.clusters.push(udpTunnelCluster);
   let proxy;
   try {
     proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
-    const [listener] = await waitWithTimeout(
+    const listeners = await waitWithTimeout(
       Promise.race([proxy.start(), controlFailure]),
       2_000,
       'timed out waiting for the generic SDS secret',
     );
+    const [listener, udpTunnelListener] = listeners;
     const initialAck = await waitWithTimeout(
       Promise.race([initialAckPromise, controlFailure]),
       2_000,
@@ -6006,6 +6137,13 @@ test('loads and rotates generic credential secrets through SDS', async () => {
     });
     assert.equal(response.body, 'Bearer initial-token');
     assert.equal(receivedCredential, 'Bearer initial-token');
+    const initialUdpClient = createUdpSocket('udp4');
+    try {
+      assert.equal(await sendUdpAndReceive(initialUdpClient, udpTunnelListener.port, 'initial-udp'), 'initial-udp');
+      assert.equal(udpTunnelHeaders[0]['x-workload-token'], 'initial-token');
+    } finally {
+      await closeUdpSocket(initialUdpClient);
+    }
 
     triggerRotation();
     const rotationAck = await waitWithTimeout(
@@ -6022,10 +6160,18 @@ test('loads and rotates generic credential secrets through SDS', async () => {
     });
     assert.equal(response.body, 'Bearer rotated-token');
     assert.equal(receivedCredential, 'Bearer rotated-token');
+    const rotatedUdpClient = createUdpSocket('udp4');
+    try {
+      assert.equal(await sendUdpAndReceive(rotatedUdpClient, udpTunnelListener.port, 'rotated-udp'), 'rotated-udp');
+      assert.equal(udpTunnelHeaders[1]['x-workload-token'], 'rotated-token');
+    } finally {
+      await closeUdpSocket(rotatedUdpClient);
+    }
   } finally {
     await proxy?.stop();
     await Promise.all([
       new Promise((resolve) => upstream.close(resolve)),
+      new Promise((resolve) => udpTunnelUpstream.close(resolve)),
       new Promise((resolve) => controlPlane.close(resolve)),
     ]);
   }
@@ -10864,6 +11010,32 @@ test('compresses eligible HTTP/1 responses and keeps downstream negotiation afte
     assert.equal(identity.headers['content-encoding'], undefined);
     assert.match(identity.headers.vary, /(?:^|,\s*)accept-encoding/i);
     assert.equal(identity.body, body);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('streams HTTP/1 request bodies independently of the method', async () => {
+  const upstream = createHttpServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    response.end(Buffer.concat(chunks));
+  });
+  const bootstrap = httpBootstrap(await start(upstream));
+  const hcm = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config;
+  hcm.route_config.virtual_hosts[0].routes = [{ match: { prefix: '/' }, route: { cluster: 'backend' } }];
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    for (const method of ['GET', 'DELETE', 'POST']) {
+      const result = await sendHttp(listener.port, {
+        method, host: 'api.example.test', path: '/api/items?limit=2',
+        headers: { 'transfer-encoding': 'chunked' }, body: 'sample',
+      });
+      assert.equal(result.status, 200);
+      assert.equal(result.body, 'sample');
+    }
   } finally {
     await proxy.stop();
     await new Promise((resolve) => upstream.close(resolve));
@@ -27968,6 +28140,7 @@ test('serves admin readiness, server info, and filtered stats formats', async ()
     assert.equal(help.status, 200);
     assert.match(help.body, /GET \/clusters/);
     assert.match(help.body, /GET \/init_dump/);
+    assert.match(help.body, /extension_config/);
     assert.match(help.body, /GET \/runtime/);
     assert.match(help.body, /GET \/config_dump/);
     assert.match(help.body, /GET \/stats/);
@@ -28029,6 +28202,7 @@ test('serves admin readiness, server info, and filtered stats formats', async ()
     assert.match(initDumpResponse.headers['content-type'], /application\/json/);
     assert.deepEqual(JSON.parse(initDumpResponse.body), { unready_targets_dumps: [] });
     assert.equal((await sendHttp(admin.port, { path: '/init_dump?mask=cluster' })).body, '{"unready_targets_dumps":[]}');
+    assert.equal((await sendHttp(admin.port, { path: '/init_dump?mask=extension_config' })).body, '{"unready_targets_dumps":[]}');
 
     const serverInfoResponse = await sendHttp(admin.port, { path: '/server_info' });
     assert.equal(serverInfoResponse.status, 200);
@@ -28851,6 +29025,139 @@ test('proxies UDP datagrams and keeps an upstream endpoint for each session', as
   }
 });
 
+test('forwards UDP sessions through a Dynamic Forward Proxy cluster', async () => {
+  const upstream = await startUdpEchoServer('dynamic');
+  const client = await bindUdpClient();
+  const secondClient = await bindUdpClient();
+  const cacheConfig = {
+    name: 'udp-dynamic-cache',
+    dns_lookup_family: 'V4_ONLY',
+    dns_refresh_rate: '30s',
+    dns_min_refresh_rate: '1s',
+  };
+  const bootstrap = udpBootstrap([upstream.port], {
+    cluster: 'dynamic-backend',
+    session_filters: [
+      udpSetFilterStateFilter([
+        { key: 'envoy.upstream.dynamic_host', string_value: 'localhost' },
+        { key: 'envoy.upstream.dynamic_port', uint32_value: upstream.port },
+      ]),
+      udpDynamicForwardProxyFilter(cacheConfig, {
+        buffer_options: {
+          max_buffered_datagrams: { value: 8 },
+          max_buffered_bytes: { value: 4096 },
+        },
+      }),
+    ],
+  });
+  addUdpDynamicForwardProxyCluster(bootstrap, 'dynamic-backend', cacheConfig);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'first-dynamic-session'), 'dynamic:first-dynamic-session');
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'same-session'), 'dynamic:same-session');
+    assert.equal(await sendUdpAndReceive(secondClient, listener.port, 'cached-target-session'), 'dynamic:cached-target-session');
+    assert.equal(proxy.counters.get('udp.session.dynamic.buffer_overflow') ?? 0, 0);
+    assert.equal(proxy.counters.get('cluster.dynamic-backend.udp.sess_tx_datagrams'), 3);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(secondClient);
+    await closeUdpSocket(upstream.server);
+  }
+});
+
+test('forwards an immediate UDP DFP target without requiring buffer options', async () => {
+  const upstream = await startUdpEchoServer('direct-dynamic');
+  const client = await bindUdpClient();
+  const cacheConfig = { name: 'udp-direct-dynamic-cache' };
+  const bootstrap = udpBootstrap([upstream.port], {
+    cluster: 'direct-dynamic-backend',
+    session_filters: [
+      udpSetFilterStateFilter([
+        { key: 'envoy.upstream.dynamic_host', string_value: '127.0.0.1' },
+        { key: 'envoy.upstream.dynamic_port', uint32_value: upstream.port },
+      ]),
+      udpDynamicForwardProxyFilter(cacheConfig),
+    ],
+  });
+  addUdpDynamicForwardProxyCluster(bootstrap, 'direct-dynamic-backend', cacheConfig);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'first-packet'), 'direct-dynamic:first-packet');
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream.server);
+  }
+});
+
+test('recovers UDP DFP sessions after a failed lookup refreshes successfully', async () => {
+  const originalLookup = dns.lookup;
+  const upstream = await startUdpEchoServer('recovered-dynamic');
+  const client = await bindUdpClient();
+  let lookupCount = 0;
+  let proxy;
+  try {
+    dns.lookup = (hostname, options, callback) => {
+      if (hostname !== 'recover-after-dns-failure.example.test') {
+        originalLookup(hostname, options, callback);
+        return;
+      }
+      lookupCount += 1;
+      queueMicrotask(() => {
+        if (lookupCount === 1) {
+          const error = Object.assign(new Error('temporary DNS failure'), { code: 'ENOTFOUND' });
+          callback(error);
+        } else {
+          callback(null, [{ address: '127.0.0.1', family: 4 }]);
+        }
+      });
+    };
+    syncBuiltinESMExports();
+
+    const cacheConfig = {
+      name: 'udp-dynamic-recovery-cache',
+      dns_lookup_family: 'V4_ONLY',
+      dns_refresh_rate: '30s',
+      dns_min_refresh_rate: '1s',
+      dns_failure_refresh_rate: { base_interval: '0.020s', max_interval: '0.020s' },
+    };
+    const bootstrap = udpBootstrap([upstream.port], {
+      cluster: 'dynamic-recovery-backend',
+      session_filters: [
+        udpSetFilterStateFilter([
+          { key: 'envoy.upstream.dynamic_host', string_value: 'recover-after-dns-failure.example.test' },
+          { key: 'envoy.upstream.dynamic_port', uint32_value: upstream.port },
+        ]),
+        udpDynamicForwardProxyFilter(cacheConfig),
+      ],
+    });
+    addUdpDynamicForwardProxyCluster(bootstrap, 'dynamic-recovery-backend', cacheConfig);
+    proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+    const [listener] = await proxy.start();
+    await new Promise((resolve, reject) => {
+      client.send(Buffer.from('lookup-fails-once'), listener.port, '127.0.0.1', (error) => {
+        if (error === null) resolve();
+        else reject(error);
+      });
+    });
+    await waitForCondition(() => lookupCount >= 2, 'the DNS cache did not retry after the failed lookup');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      await sendUdpAndReceive(client, listener.port, 'recovered-after-refresh'),
+      'recovered-dynamic:recovered-after-refresh',
+    );
+  } finally {
+    dns.lookup = originalLookup;
+    syncBuiltinESMExports();
+    await proxy?.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream.server);
+  }
+});
+
 test('applies the HTTP capsule session filter in both UDP directions', async () => {
   const upstream = createUdpSocket('udp4');
   upstream.on('message', (message, remote) => upstream.send(message, remote.port, remote.address));
@@ -29057,6 +29364,555 @@ test('honors UDP authorization failure_mode_allow for an error CheckResponse', a
   }
 });
 
+test('loads UDP session filter configs from a shared SotW ECDS stream', async () => {
+  const upstream = createUdpSocket('udp4');
+  upstream.on('message', (message, remote) => upstream.send(message, remote.port, remote.address));
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const controlPlane = createHttp2Server();
+  let resolveSubscription;
+  let resolveAck;
+  let rejectControl;
+  const subscriptionPromise = new Promise((resolve) => { resolveSubscription = resolve; });
+  const ackPromise = new Promise((resolve) => { resolveAck = resolve; });
+  const controlFailure = new Promise((_resolve, reject) => { rejectControl = reject; });
+  controlFailure.catch(() => undefined);
+  controlPlane.on('stream', (stream, headers) => {
+    if (headers[':path'] !== '/envoy.service.discovery.v3.AggregatedDiscoveryService/StreamAggregatedResources') {
+      stream.respond({ ':status': 404 });
+      stream.end();
+      return;
+    }
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' });
+    let pending = Buffer.alloc(0);
+    let sentResource = false;
+    stream.on('data', (chunk) => {
+      try {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 5) {
+          const messageLength = pending.readUInt32BE(1);
+          if (pending.length < messageLength + 5) return;
+          const request = discoveryRequestFields(pending.subarray(5, messageLength + 5));
+          pending = pending.subarray(messageLength + 5);
+          if (request.typeUrl !== ecdsTypeUrl) continue;
+          if (request.responseNonce === undefined && !sentResource) {
+            sentResource = true;
+            resolveSubscription(request);
+            stream.write(grpcFrame(ecdsDiscoveryResponse({
+              resources: [udpEcdsResource(
+                'envoy.filters.udp.session.http_capsule',
+                udpCapsuleFilterTypeUrl,
+              )],
+              versionInfo: 'udp-ecds-v1',
+              nonce: 'udp-ecds-nonce-1',
+            })));
+          } else if (request.responseNonce === 'udp-ecds-nonce-1') {
+            resolveAck(request);
+          }
+        }
+      } catch (error) {
+        rejectControl(error);
+        stream.destroy();
+      }
+    });
+  });
+  const controlPort = await start(controlPlane);
+  const bootstrap = udpBootstrap([upstream.address().port], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      config_discovery: {
+        config_source: { ads: {}, initial_fetch_timeout: '1s' },
+        type_urls: [udpCapsuleFilterTypeUrl],
+      },
+    }],
+  });
+  addUdpEcdsAdsConfig(bootstrap, controlPort);
+  bootstrap.admin = { address: { socket_address: { address: '127.0.0.1', port_value: 0 } } };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = await bindUdpClient();
+  try {
+    const [listener] = await waitWithTimeout(
+      Promise.race([proxy.start(), controlFailure]),
+      2_000,
+      'timed out waiting for the initial ECDS UDP filter config',
+    );
+    const subscription = await waitWithTimeout(
+      Promise.race([subscriptionPromise, controlFailure]),
+      2_000,
+      'timed out waiting for the ECDS subscription',
+    );
+    assert.equal(subscription.typeUrl, ecdsTypeUrl);
+    assert.deepEqual(subscription.resourceNames, ['envoy.filters.udp.session.http_capsule']);
+    const ack = await waitWithTimeout(Promise.race([ackPromise, controlFailure]), 2_000, 'timed out waiting for ECDS ACK');
+    assert.equal(ack.versionInfo, 'udp-ecds-v1');
+    assert.equal(ack.responseNonce, 'udp-ecds-nonce-1');
+    const dumpResponse = await sendHttp(proxy.adminAddress().port, { path: '/config_dump' });
+    assert.equal(dumpResponse.status, 200);
+    const ecdsDump = JSON.parse(dumpResponse.body).configs.find((config) =>
+      config['@type'] === 'type.googleapis.com/envoy.admin.v3.EcdsConfigDump');
+    assert.equal(ecdsDump.ecds_filters[0].version_info, 'udp-ecds-v1');
+    assert.equal(
+      ecdsDump.ecds_filters[0].ecds_filter.name,
+      'envoy.filters.udp.session.http_capsule',
+    );
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'dynamic-capsule'), 'dynamic-capsule');
+    assert.equal(proxy.listeners[0].udpSessions.size, 1);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+    await new Promise((resolve) => controlPlane.close(resolve));
+  }
+});
+
+test('loads UDP Dynamic Forward Proxy filter settings from ECDS and forwards by session state', async () => {
+  const upstream = await startUdpEchoServer('ecds-dynamic');
+  const controlPlane = createHttp2Server();
+  let resolveSubscription;
+  let resolveAck;
+  let rejectControl;
+  const subscriptionPromise = new Promise((resolve) => { resolveSubscription = resolve; });
+  const ackPromise = new Promise((resolve) => { resolveAck = resolve; });
+  const controlFailure = new Promise((_resolve, reject) => { rejectControl = reject; });
+  controlFailure.catch(() => undefined);
+  controlPlane.on('stream', (stream, headers) => {
+    if (headers[':path'] !== '/envoy.service.discovery.v3.AggregatedDiscoveryService/StreamAggregatedResources') {
+      stream.respond({ ':status': 404 });
+      stream.end();
+      return;
+    }
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' });
+    let pending = Buffer.alloc(0);
+    let sentResource = false;
+    stream.on('data', (chunk) => {
+      try {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 5) {
+          const messageLength = pending.readUInt32BE(1);
+          if (pending.length < messageLength + 5) return;
+          const request = discoveryRequestFields(pending.subarray(5, messageLength + 5));
+          pending = pending.subarray(messageLength + 5);
+          if (request.typeUrl !== ecdsTypeUrl) continue;
+          if (request.responseNonce === undefined && !sentResource) {
+            sentResource = true;
+            resolveSubscription(request);
+            const dnsCache = Buffer.concat([
+              encodeProtoStringField(1, 'udp-ecds-dynamic-cache'),
+              encodeProtoVarintField(2, 1),
+            ]);
+            const config = Buffer.concat([
+              encodeProtoStringField(1, 'ecds-dynamic'),
+              encodeProtoBytesField(2, dnsCache),
+              encodeProtoBytesField(3, Buffer.concat([
+                encodeProtoBytesField(1, encodeProtoVarintField(1, 8)),
+                encodeProtoBytesField(2, encodeProtoVarintField(1, 4096)),
+              ])),
+            ]);
+            stream.write(grpcFrame(ecdsDiscoveryResponse({
+              resources: [udpEcdsResource(
+                'envoy.filters.udp.session.dynamic_forward_proxy',
+                udpDynamicForwardProxyFilterTypeUrl,
+                config,
+              )],
+              versionInfo: 'udp-dfp-ecds-v1',
+              nonce: 'udp-dfp-ecds-nonce-1',
+            })));
+          } else if (request.responseNonce === 'udp-dfp-ecds-nonce-1') {
+            resolveAck(request);
+          }
+        }
+      } catch (error) {
+        rejectControl(error);
+        stream.destroy();
+      }
+    });
+  });
+  const controlPort = await start(controlPlane);
+  const cacheConfig = { name: 'udp-ecds-dynamic-cache', dns_lookup_family: 'V4_ONLY' };
+  const bootstrap = udpBootstrap([upstream.port], {
+    cluster: 'ecds-dynamic-backend',
+    session_filters: [
+      udpSetFilterStateFilter([
+        { key: 'envoy.upstream.dynamic_host', string_value: 'localhost' },
+        { key: 'envoy.upstream.dynamic_port', uint32_value: upstream.port },
+      ]),
+      {
+        name: 'envoy.filters.udp.session.dynamic_forward_proxy',
+        config_discovery: {
+          config_source: { ads: {}, initial_fetch_timeout: '1s' },
+          type_urls: [udpDynamicForwardProxyFilterTypeUrl],
+        },
+      },
+    ],
+  });
+  addUdpDynamicForwardProxyCluster(bootstrap, 'ecds-dynamic-backend', cacheConfig);
+  addUdpEcdsAdsConfig(bootstrap, controlPort);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = await bindUdpClient();
+  try {
+    const [listener] = await waitWithTimeout(
+      Promise.race([proxy.start(), controlFailure]),
+      2_000,
+      'timed out waiting for the ECDS UDP DFP filter configuration',
+    );
+    const subscription = await waitWithTimeout(
+      Promise.race([subscriptionPromise, controlFailure]),
+      2_000,
+      'timed out waiting for the UDP DFP ECDS subscription',
+    );
+    assert.deepEqual(subscription.resourceNames, ['envoy.filters.udp.session.dynamic_forward_proxy']);
+    const ack = await waitWithTimeout(Promise.race([ackPromise, controlFailure]), 2_000, 'timed out waiting for the UDP DFP ECDS ACK');
+    assert.equal(ack.versionInfo, 'udp-dfp-ecds-v1');
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'dynamic-from-ecds'), 'ecds-dynamic:dynamic-from-ecds');
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream.server);
+    await new Promise((resolve) => controlPlane.close(resolve));
+  }
+});
+
+test('uses UDP ECDS default config without warming while the resource is unavailable', async () => {
+  const upstream = createUdpSocket('udp4');
+  upstream.on('message', (message, remote) => upstream.send(message, remote.port, remote.address));
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const controlPlane = createHttp2Server();
+  let resolveSubscription;
+  let rejectControl;
+  const subscriptionPromise = new Promise((resolve) => { resolveSubscription = resolve; });
+  const controlFailure = new Promise((_resolve, reject) => { rejectControl = reject; });
+  controlFailure.catch(() => undefined);
+  controlPlane.on('stream', (stream, headers) => {
+    if (headers[':path'] !== '/envoy.service.discovery.v3.AggregatedDiscoveryService/StreamAggregatedResources') {
+      stream.respond({ ':status': 404 });
+      stream.end();
+      return;
+    }
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' });
+    let pending = Buffer.alloc(0);
+    stream.on('data', (chunk) => {
+      try {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 5) {
+          const messageLength = pending.readUInt32BE(1);
+          if (pending.length < messageLength + 5) return;
+          const request = discoveryRequestFields(pending.subarray(5, messageLength + 5));
+          pending = pending.subarray(messageLength + 5);
+          if (request.typeUrl === ecdsTypeUrl) resolveSubscription(request);
+        }
+      } catch (error) {
+        rejectControl(error);
+        stream.destroy();
+      }
+    });
+  });
+  const controlPort = await start(controlPlane);
+  const bootstrap = udpBootstrap([upstream.address().port], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      config_discovery: {
+        config_source: { ads: {} },
+        default_config: { '@type': udpCapsuleFilterTypeUrl },
+        apply_default_config_without_warming: true,
+        type_urls: [udpCapsuleFilterTypeUrl],
+      },
+    }],
+  });
+  addUdpEcdsAdsConfig(bootstrap, controlPort);
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = await bindUdpClient();
+  try {
+    const [listener] = await waitWithTimeout(
+      Promise.race([proxy.start(), controlFailure]),
+      1_000,
+      'UDP proxy startup waited for an ECDS resource despite its default config',
+    );
+    const subscription = await waitWithTimeout(
+      Promise.race([subscriptionPromise, controlFailure]),
+      2_000,
+      'timed out waiting for the ECDS subscription',
+    );
+    assert.deepEqual(subscription.resourceNames, ['envoy.filters.udp.session.http_capsule']);
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'default-capsule'), 'default-capsule');
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+    await new Promise((resolve) => controlPlane.close(resolve));
+  }
+});
+
+test('waits for initial UDP ECDS before applying a warming default config', async () => {
+  const upstream = createUdpSocket('udp4');
+  upstream.on('message', (message, remote) => upstream.send(message, remote.port, remote.address));
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const controlPlane = createHttp2Server();
+  let resolveSubscription;
+  let rejectControl;
+  const subscriptionPromise = new Promise((resolve) => { resolveSubscription = resolve; });
+  const controlFailure = new Promise((_resolve, reject) => { rejectControl = reject; });
+  controlFailure.catch(() => undefined);
+  controlPlane.on('stream', (stream, headers) => {
+    if (headers[':path'] !== '/envoy.service.discovery.v3.AggregatedDiscoveryService/StreamAggregatedResources') {
+      stream.respond({ ':status': 404 });
+      stream.end();
+      return;
+    }
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' });
+    let pending = Buffer.alloc(0);
+    stream.on('data', (chunk) => {
+      try {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 5) {
+          const messageLength = pending.readUInt32BE(1);
+          if (pending.length < messageLength + 5) return;
+          const request = discoveryRequestFields(pending.subarray(5, messageLength + 5));
+          pending = pending.subarray(messageLength + 5);
+          if (request.typeUrl !== ecdsTypeUrl) continue;
+          if (request.responseNonce === undefined) resolveSubscription(request);
+        }
+      } catch (error) {
+        rejectControl(error);
+        stream.destroy();
+      }
+    });
+  });
+  const controlPort = await start(controlPlane);
+  const bootstrap = udpBootstrap([upstream.address().port], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      config_discovery: {
+        config_source: { ads: {}, initial_fetch_timeout: '2s' },
+        default_config: { '@type': udpCapsuleFilterTypeUrl },
+        type_urls: [udpCapsuleFilterTypeUrl],
+      },
+    }],
+  });
+  addUdpEcdsAdsConfig(bootstrap, controlPort);
+  bootstrap.admin = { address: { socket_address: { address: '127.0.0.1', port_value: 0 } } };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = await bindUdpClient();
+  try {
+    const startPromise = Promise.race([proxy.start(), controlFailure]);
+    const subscription = await waitWithTimeout(
+      Promise.race([subscriptionPromise, controlFailure]),
+      2_000,
+      'timed out waiting for the UDP ECDS warming subscription',
+    );
+    assert.deepEqual(subscription.resourceNames, ['envoy.filters.udp.session.http_capsule']);
+    const initDumpResponse = await sendHttp(proxy.adminAddress().port, {
+      path: '/init_dump?mask=extension_config',
+    });
+    assert.deepEqual(JSON.parse(initDumpResponse.body), {
+      unready_targets_dumps: [{
+        name: 'init manager dynamic configuration',
+        target_names: ['extension_config:envoy.filters.udp.session.http_capsule'],
+      }],
+    });
+    const address = proxy.addresses()[0];
+    assert.ok(address);
+    await new Promise((resolve, reject) => {
+      client.send(Buffer.from('while-warming'), address.port, '127.0.0.1', (error) => {
+        if (error !== null) reject(error);
+        else resolve();
+      });
+    });
+    await waitForCondition(
+      () => proxy.counters.get('udp.datagram.downstream_sess_rx_datagrams') === 1,
+      'the UDP listener did not receive a datagram while ECDS was warming',
+    );
+    assert.equal(proxy.listeners[0].udpSessions.size, 0);
+
+    const [listener] = await waitWithTimeout(startPromise, 3_000, 'proxy startup did not finish after the ECDS timeout');
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'after-timeout'), 'after-timeout');
+    assert.equal(proxy.listeners[0].udpSessions.size, 1);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await closeUdpSocket(upstream);
+    await new Promise((resolve) => controlPlane.close(resolve));
+  }
+});
+
+test('applies Delta ECDS removals to new UDP sessions while existing sessions retain their config', async () => {
+  const authzRequests = [];
+  const auth = createHttp2Server();
+  auth.on('stream', (stream, headers) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('end', () => {
+      authzRequests.push({ headers, request: decodeUdpExtAuthzCheck(Buffer.concat(chunks)) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(udpExtAuthzResponse(true));
+    });
+  });
+  const authPort = await start(auth);
+  const upstream = createUdpSocket('udp4');
+  upstream.on('message', (message, remote) => upstream.send(message, remote.port, remote.address));
+  upstream.bind(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const authzService = encodeProtoBytesField(1, encodeProtoStringField(1, 'authz'));
+  const authzConfig = Buffer.concat([
+    encodeProtoStringField(1, 'dynamic-policy'),
+    encodeProtoBytesField(2, authzService),
+    encodeProtoBytesField(4, Buffer.alloc(0)),
+  ]);
+  const controlPlane = createHttp2Server();
+  let resolveSubscription;
+  let resolveInitialAck;
+  let resolveRemovalAck;
+  let resolveRemovalTrigger;
+  let rejectControl;
+  const subscriptionPromise = new Promise((resolve) => { resolveSubscription = resolve; });
+  const initialAckPromise = new Promise((resolve) => { resolveInitialAck = resolve; });
+  const removalAckPromise = new Promise((resolve) => { resolveRemovalAck = resolve; });
+  const removalTriggerPromise = new Promise((resolve) => { resolveRemovalTrigger = resolve; });
+  const controlFailure = new Promise((_resolve, reject) => { rejectControl = reject; });
+  controlFailure.catch(() => undefined);
+  controlPlane.on('stream', (stream, headers) => {
+    if (headers[':path'] !== '/envoy.service.discovery.v3.AggregatedDiscoveryService/DeltaAggregatedResources') {
+      stream.respond({ ':status': 404 });
+      stream.end();
+      return;
+    }
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' });
+    let pending = Buffer.alloc(0);
+    let sentResource = false;
+    let sentRemoval = false;
+    stream.on('data', (chunk) => {
+      try {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 5) {
+          const messageLength = pending.readUInt32BE(1);
+          if (pending.length < messageLength + 5) return;
+          const request = deltaDiscoveryRequestFields(pending.subarray(5, messageLength + 5));
+          pending = pending.subarray(messageLength + 5);
+          if (request.typeUrl !== ecdsTypeUrl) continue;
+          if (!sentResource && request.resourceNamesSubscribe.includes('envoy.filters.udp.session.ext_authz')) {
+            sentResource = true;
+            resolveSubscription(request);
+            stream.write(grpcFrame(deltaDiscoveryResponse({
+              typeUrl: ecdsTypeUrl,
+              resources: [deltaWrappedResource({
+                typeUrl: ecdsTypeUrl,
+                resourceName: 'envoy.filters.udp.session.ext_authz.v2',
+                resourceValue: udpEcdsTypedExtensionConfig(
+                  'envoy.filters.udp.session.ext_authz.v2',
+                  udpExtAuthzFilterTypeUrl,
+                  authzConfig,
+                ),
+                version: 'ecds-resource-v1',
+                aliases: ['envoy.filters.udp.session.ext_authz'],
+              })],
+              nonce: 'udp-delta-ecds-nonce-1',
+              systemVersion: 'udp-delta-ecds-v1',
+            })));
+          } else if (request.responseNonce === 'udp-delta-ecds-nonce-1' && !sentRemoval) {
+            sentRemoval = true;
+            resolveInitialAck(request);
+            void removalTriggerPromise.then(() => stream.write(grpcFrame(deltaDiscoveryResponse({
+              typeUrl: ecdsTypeUrl,
+              removed: ['envoy.filters.udp.session.ext_authz.v2'],
+              nonce: 'udp-delta-ecds-nonce-2',
+              systemVersion: 'udp-delta-ecds-v2',
+            }))));
+          } else if (request.responseNonce === 'udp-delta-ecds-nonce-2') {
+            resolveRemovalAck(request);
+          }
+        }
+      } catch (error) {
+        rejectControl(error);
+        stream.destroy();
+      }
+    });
+  });
+  const controlPort = await start(controlPlane);
+  const bootstrap = udpBootstrap([upstream.address().port], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.ext_authz',
+      config_discovery: {
+        config_source: { ads: {}, initial_fetch_timeout: '1s' },
+        type_urls: [udpExtAuthzFilterTypeUrl],
+      },
+    }],
+  });
+  addUdpAuthzCluster(bootstrap, authPort);
+  addUdpEcdsAdsConfig(bootstrap, controlPort, 'DELTA_GRPC');
+  bootstrap.admin = { address: { socket_address: { address: '127.0.0.1', port_value: 0 } } };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const existingClient = await bindUdpClient();
+  const newClient = await bindUdpClient();
+  try {
+    const [listener] = await waitWithTimeout(
+      Promise.race([proxy.start(), controlFailure]),
+      2_000,
+      'timed out waiting for the initial Delta ECDS UDP filter config',
+    );
+    const subscription = await waitWithTimeout(
+      Promise.race([subscriptionPromise, controlFailure]),
+      2_000,
+      'timed out waiting for the Delta ECDS subscription',
+    );
+    assert.deepEqual(subscription.resourceNamesSubscribe, ['envoy.filters.udp.session.ext_authz']);
+    const initialAck = await waitWithTimeout(
+      Promise.race([initialAckPromise, controlFailure]),
+      2_000,
+      'timed out waiting for the Delta ECDS initial ACK',
+    );
+    assert.equal(initialAck.errorMessage, undefined);
+    const ecdsDump = await sendHttp(proxy.adminAddress().port, {
+      path: '/config_dump?resource=ecds_filters&name_regex=^envoy\\.filters\\.udp\\.session\\.ext_authz\\.v2$',
+    });
+    assert.equal(ecdsDump.status, 200);
+    const ecdsFilterDump = JSON.parse(ecdsDump.body).configs[0];
+    assert.equal(ecdsFilterDump.version_info, 'ecds-resource-v1');
+    assert.equal(ecdsFilterDump.ecds_filter.name,
+      'envoy.filters.udp.session.ext_authz.v2');
+    const firstResponse = sendUdpAndReceive(existingClient, listener.port, 'before-removal')
+      .then((value) => ({ value }), (error) => ({ error }));
+    await waitForCondition(() => authzRequests.length === 1,
+      'the dynamic ECDS authorization filter did not send a Check request');
+    const firstResponseResult = await firstResponse;
+    if (firstResponseResult.error !== undefined) throw firstResponseResult.error;
+    assert.equal(firstResponseResult.value, 'before-removal');
+    await waitForCondition(() => proxy.counters.get('udp.session.ext_authz.dynamic-policy.ok') === 1,
+      'the dynamic ECDS authorization filter did not authorize the first session');
+    resolveRemovalTrigger();
+    const removalAck = await waitWithTimeout(
+      Promise.race([removalAckPromise, controlFailure]),
+      2_000,
+      'timed out waiting for the Delta ECDS removal ACK',
+    );
+    assert.equal(removalAck.responseNonce, 'udp-delta-ecds-nonce-2');
+    const dumpResponse = await sendHttp(proxy.adminAddress().port, { path: '/config_dump?resource=ecds_filters' });
+    assert.equal(dumpResponse.status, 404);
+    assert.equal(await sendUdpAndReceive(existingClient, listener.port, 'existing-session'), 'existing-session');
+    assert.equal(proxy.counters.get('udp.session.ext_authz.dynamic-policy.ok'), 1);
+    const receivedCount = proxy.counters.get('udp.datagram.downstream_sess_rx_datagrams');
+    await new Promise((resolve, reject) => {
+      newClient.send(Buffer.from('new-session'), listener.port, '127.0.0.1', (error) => {
+        if (error !== null) reject(error);
+        else resolve();
+      });
+    });
+    await waitForCondition(
+      () => proxy.counters.get('udp.datagram.downstream_sess_rx_datagrams') === receivedCount + 1,
+      'the UDP proxy did not process the datagram for the new session',
+    );
+    assert.equal(proxy.listeners[0].udpSessions.size, 1);
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(existingClient);
+    await closeUdpSocket(newClient);
+    await closeUdpSocket(upstream);
+    await new Promise((resolve) => controlPlane.close(resolve));
+    await new Promise((resolve) => auth.close(resolve));
+  }
+});
+
 test('tunnels UDP sessions through pooled HTTP/2 extended CONNECT streams', async () => {
   const observedHeaders = [];
   const upstreamStreams = [];
@@ -29178,6 +30034,187 @@ test('retries failed HTTP/2 UDP tunnel creation before forwarding buffered datag
     await proxy.stop();
     await closeUdpSocket(client);
     await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('formats HTTP/2 UDP tunnel headers with file contents and query-free request headers', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'envoy-udp-tunnel-formatters-'));
+  const filePath = join(directory, 'tunnel-token.txt');
+  await writeFile(filePath, 'first-token');
+  const observedHeaders = [];
+  const upstream = createHttp2Server();
+  upstream.on('stream', (stream, headers) => {
+    observedHeaders.push(headers);
+    stream.respond({ ':status': 200 });
+    stream.on('data', (chunk) => stream.write(chunk));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = udpBootstrap([upstreamPort], {
+    session_filters: [{
+      name: 'envoy.filters.udp.session.http_capsule',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+      },
+    }],
+    tunneling_config: {
+      proxy_host: 'post-proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      use_post: true,
+      post_path: '/tunnel?secret=hidden',
+      formatters: [
+        {
+          name: 'envoy.formatter.file_content',
+          typed_config: {
+            '@type': 'type.googleapis.com/envoy.extensions.formatter.file_content.v3.FileContent',
+          },
+        },
+        {
+          name: 'envoy.formatter.req_without_query',
+          typed_config: {
+            '@type': 'type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery',
+          },
+        },
+        {
+          name: 'envoy.formatter.generic_secret',
+          typed_config: {
+            '@type': 'type.googleapis.com/envoy.extensions.formatter.generic_secret.v3.GenericSecret',
+            secret_configs: { token: { name: 'udp-tunnel-token' } },
+          },
+        },
+      ],
+      headers_to_add: [
+        { header: { key: 'x-token', value: `%FILE_CONTENT(${filePath})%` } },
+        { header: { key: 'x-query-free-path', value: '%REQ_WITHOUT_QUERY(:path)%' } },
+        { header: { key: 'x-path-fallback', value: '%REQ_WITHOUT_QUERY(x-missing?:path)%' } },
+        { header: { key: 'x-static-token', value: '%SECRET(token)%' } },
+      ],
+      buffer_options: {},
+    },
+  });
+  bootstrap.static_resources.secrets = [{
+    name: 'udp-tunnel-token',
+    generic_secret: { secret: { inline_string: 'static-tunnel-token' } },
+  }];
+  bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const clients = [createUdpSocket('udp4'), createUdpSocket('udp4'), createUdpSocket('udp4')];
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(clients[0], listener.port, 'first-tunnel'), 'first-tunnel');
+    assert.equal(observedHeaders[0][':path'], '/tunnel?secret=hidden');
+    assert.equal(observedHeaders[0]['x-token'], 'first-token');
+    assert.equal(observedHeaders[0]['x-query-free-path'], '/tunnel');
+    assert.equal(observedHeaders[0]['x-path-fallback'], '/tunnel');
+    assert.equal(observedHeaders[0]['x-static-token'], 'static-tunnel-token');
+
+    await writeFile(filePath, 'second-token');
+    assert.equal(await sendUdpAndReceive(clients[1], listener.port, 'second-tunnel'), 'second-tunnel');
+    assert.equal(observedHeaders[1]['x-token'], 'second-token');
+    assert.equal(observedHeaders[1]['x-query-free-path'], '/tunnel');
+    assert.equal(observedHeaders[1]['x-static-token'], 'static-tunnel-token');
+
+    await rm(filePath, { force: true });
+    assert.equal(await sendUdpAndReceive(clients[2], listener.port, 'cached-tunnel'), 'cached-tunnel');
+    assert.equal(observedHeaders[2]['x-token'], 'second-token');
+    assert.equal(observedHeaders[2]['x-static-token'], 'static-tunnel-token');
+  } finally {
+    await proxy.stop();
+    for (const client of clients) await closeUdpSocket(client);
+    await new Promise((resolve) => upstream.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('evaluates CEL expressions in HTTP/2 UDP tunnel headers with connection and filter state', async () => {
+  let observedHeaders;
+  const upstream = createHttp2Server({ settings: { enableConnectProtocol: true } });
+  upstream.on('stream', (stream, headers) => {
+    observedHeaders = headers;
+    stream.respond({ ':status': 200, 'capsule-protocol': '?1' });
+    stream.on('data', (chunk) => stream.write(chunk));
+  });
+  const upstreamPort = await start(upstream);
+  const bootstrap = udpBootstrap([upstreamPort], {
+    session_filters: [udpSetFilterStateFilter([
+      { key: 'session.tenant', string_value: 'blue' },
+      { key: 'session.target_port', uint32_value: 53 },
+    ])],
+    tunneling_config: {
+      proxy_host: '%CEL(source.address)%',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      formatters: [{
+        name: 'envoy.formatter.cel',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.formatter.cel.v3.Cel',
+          cel_config: {
+            enable_string_conversion: true,
+            enable_string_concat: true,
+            enable_string_functions: true,
+          },
+        },
+      }],
+      headers_to_add: [
+        { header: { key: 'x-source-address', value: '%CEL(source.address)%' } },
+        { header: { key: 'x-source-port', value: '%CEL(source.port)%' } },
+        { header: { key: 'x-destination-port', value: '%CEL(destination.port)%' } },
+        { header: { key: 'x-tenant', value: "%CEL(filter_state['session.tenant'])%" } },
+        { header: { key: 'x-check', value: "%CEL(source.address.startsWith('127.') && filter_state['session.target_port'] == 53)%" } },
+        { header: { key: 'x-composed', value: "%CEL(source.address + ':' + string(destination.port))%" } },
+        { header: { key: 'x-function', value: "%CEL(filter_state['session.tenant'].upperAscii())%" } },
+        { header: { key: 'x-unavailable', value: '%CEL(request.url_path)%' } },
+      ],
+      buffer_options: {},
+    },
+  });
+  bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const client = createUdpSocket('udp4');
+  try {
+    const [listener] = await proxy.start();
+    assert.equal(await sendUdpAndReceive(client, listener.port, 'cel-tunnel'), 'cel-tunnel');
+    assert.equal(observedHeaders[':authority'], '127.0.0.1');
+    assert.equal(observedHeaders['x-source-address'], '127.0.0.1');
+    assert.equal(observedHeaders['x-source-port'], String(client.address().port));
+    assert.equal(observedHeaders['x-destination-port'], String(listener.port));
+    assert.equal(observedHeaders['x-tenant'], 'blue');
+    assert.equal(observedHeaders['x-check'], 'true');
+    assert.equal(observedHeaders['x-composed'], `127.0.0.1:${listener.port}`);
+    assert.equal(observedHeaders['x-function'], 'BLUE');
+    assert.equal(observedHeaders['x-unavailable'], '-');
+  } finally {
+    await proxy.stop();
+    await closeUdpSocket(client);
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('requires UDP tunnel FILE_CONTENT files to load during proxy startup', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'envoy-udp-tunnel-missing-file-'));
+  const filePath = join(directory, 'missing-token.txt');
+  const bootstrap = udpBootstrap([9000], {
+    tunneling_config: {
+      proxy_host: 'post-proxy.example.test',
+      target_host: 'dns.example.test',
+      default_target_port: 53,
+      use_post: true,
+      formatters: [{
+        name: 'envoy.formatter.file_content',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.formatter.file_content.v3.FileContent',
+        },
+      }],
+      headers_to_add: [{ header: { key: 'x-token', value: `%FILE_CONTENT(${filePath})%` } }],
+    },
+  });
+  bootstrap.static_resources.clusters[0].http2_protocol_options = { allow_connect: true };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    await assert.rejects(proxy.start(), /UDP tunnel FILE_CONTENT could not read configured file/);
+  } finally {
+    await proxy.stop();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

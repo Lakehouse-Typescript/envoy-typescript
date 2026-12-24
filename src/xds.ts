@@ -7,6 +7,7 @@ export const VHDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.route.v3
 export const SRDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.route.v3.ScopedRouteConfiguration';
 export const LDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.listener.v3.Listener';
 export const CDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.cluster.v3.Cluster';
+export const ECDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig';
 export const SDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret';
 export const RTDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.service.runtime.v3.Runtime';
 
@@ -1352,6 +1353,21 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     1: routeProtoField('name', 'string'),
     2: routeProtoField('sds_config', 'message', { message: 'configSource' }),
   },
+  udpTunnelGenericSecretFormatterConfig: {
+    1: routeProtoField('secret_configs', 'map', { message: 'udpTunnelGenericSecretFormatterConfigMapEntry' }),
+  },
+  udpTunnelGenericSecretFormatterConfigMapEntry: {
+    1: routeProtoField('key', 'string'),
+    2: routeProtoField('value', 'message', { message: 'sdsSecretConfig' }),
+  },
+  udpTunnelCelFormatterConfig: {
+    1: routeProtoField('cel_config', 'message', { message: 'celExpressionConfig' }),
+  },
+  celExpressionConfig: {
+    1: routeProtoField('enable_string_conversion', 'bool'),
+    2: routeProtoField('enable_string_concat', 'bool'),
+    3: routeProtoField('enable_string_functions', 'bool'),
+  },
   secret: {
     1: routeProtoField('name', 'string'),
     2: routeProtoField('tls_certificate', 'message', { message: 'tlsCertificate' }),
@@ -2171,7 +2187,7 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
   udpSessionFilter: {
     1: routeProtoField('name', 'string'),
     2: routeProtoField('typed_config', 'any'),
-    3: routeProtoField('config_discovery', 'message', { message: 'empty' }),
+    3: routeProtoField('config_discovery', 'message', { message: 'extensionConfigSource' }),
   },
   udpHttpCapsuleFilterConfig: {},
   udpExtAuthzFilterConfig: {
@@ -2183,6 +2199,23 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
   udpExtAuthzBufferOptions: {
     1: routeProtoField('max_buffered_datagrams', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
     2: routeProtoField('max_buffered_bytes', 'wrapper', { message: 'uint64Wrapper', wrappedKind: 'uint64' }),
+  },
+  udpDynamicForwardProxyFilterConfig: {
+    1: routeProtoField('stat_prefix', 'string'),
+    2: routeProtoField('dns_cache_config', 'message', { message: 'dynamicForwardProxyDnsCacheConfig' }),
+    3: routeProtoField('buffer_options', 'message', { message: 'udpDynamicForwardProxyBufferOptions' }),
+  },
+  udpDynamicForwardProxyBufferOptions: {
+    1: routeProtoField('max_buffered_datagrams', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    2: routeProtoField('max_buffered_bytes', 'wrapper', { message: 'uint64Wrapper', wrappedKind: 'uint64' }),
+  },
+  udpSetFilterStateConfig: {
+    1: routeProtoField('values', 'message', { message: 'udpSetFilterStateValue', repeated: true }),
+  },
+  udpSetFilterStateValue: {
+    1: routeProtoField('key', 'string'),
+    2: routeProtoField('string_value', 'string'),
+    3: routeProtoField('uint32_value', 'uint32'),
   },
   udpTunnelingConfig: {
     1: routeProtoField('proxy_host', 'string'),
@@ -2405,6 +2438,12 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
     6: routeProtoField('resource_api_version', 'enum', { enumValues: { 0: 'AUTO', 1: 'V2', 2: 'V3' } }),
     7: routeProtoField('authorities', 'message', { message: 'empty', repeated: true }),
     8: routeProtoField('path_config_source', 'message', { message: 'empty' }),
+  },
+  extensionConfigSource: {
+    1: routeProtoField('config_source', 'message', { message: 'configSource' }),
+    2: routeProtoField('default_config', 'any'),
+    3: routeProtoField('apply_default_config_without_warming', 'bool'),
+    4: routeProtoField('type_urls', 'string', { repeated: true }),
   },
   rdsConfig: {
     1: routeProtoField('config_source', 'message', { message: 'configSource' }),
@@ -3123,6 +3162,33 @@ const envoyProtoSchemas: Record<string, Record<number, RouteProtoField>> = {
   aggregateClusterConfig: {
     1: routeProtoField('clusters', 'string', { repeated: true }),
   },
+  dynamicForwardProxyClusterConfig: {
+    1: routeProtoField('dns_cache_config', 'message', { message: 'dynamicForwardProxyDnsCacheConfig' }),
+    2: routeProtoField('allow_insecure_cluster_options', 'bool'),
+    3: routeProtoField('allow_coalesced_connections', 'bool'),
+    4: routeProtoField('sub_clusters_config', 'message', { message: 'empty' }),
+  },
+  dynamicForwardProxyDnsCacheConfig: {
+    1: routeProtoField('name', 'string'),
+    2: routeProtoField('dns_lookup_family', 'enum', { enumValues: { 0: 'AUTO', 1: 'V4_ONLY', 2: 'V6_ONLY', 3: 'V4_PREFERRED', 4: 'ALL' } }),
+    3: routeProtoField('dns_refresh_rate', 'message', { message: 'duration' }),
+    4: routeProtoField('host_ttl', 'message', { message: 'duration' }),
+    5: routeProtoField('max_hosts', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+    6: routeProtoField('dns_failure_refresh_rate', 'message', { message: 'refreshRate' }),
+    7: routeProtoField('dns_cache_circuit_breaker', 'message', { message: 'dynamicForwardProxyDnsCacheCircuitBreakers' }),
+    8: routeProtoField('use_tcp_for_dns_lookups', 'bool'),
+    9: routeProtoField('dns_resolution_config', 'message', { message: 'empty' }),
+    10: routeProtoField('preresolve_hostnames', 'message', { message: 'socketAddress', repeated: true }),
+    11: routeProtoField('dns_query_timeout', 'message', { message: 'duration' }),
+    12: routeProtoField('typed_dns_resolver_config', 'message', { message: 'typedExtensionConfig' }),
+    13: routeProtoField('key_value_config', 'message', { message: 'empty' }),
+    14: routeProtoField('dns_min_refresh_rate', 'message', { message: 'duration' }),
+    15: routeProtoField('disable_dns_refresh_on_failure', 'bool'),
+    16: routeProtoField('resolved_address_filter', 'message', { message: 'empty' }),
+  },
+  dynamicForwardProxyDnsCacheCircuitBreakers: {
+    1: routeProtoField('max_pending_requests', 'wrapper', { message: 'uint32Wrapper', wrappedKind: 'uint32' }),
+  },
   originalDstLbConfig: {
     1: routeProtoField('use_http_header', 'bool'),
     2: routeProtoField('http_header_name', 'string'),
@@ -3473,6 +3539,7 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
   const payloadValue = any.value;
   const payload = typeof payloadValue === 'string' ? Buffer.from(payloadValue, 'base64') : Buffer.alloc(0);
   const payloadSchemas: Record<string, string> = {
+    'envoy.config.core.v3.TypedExtensionConfig': 'typedExtensionConfig',
     'envoy.config.route.v3.FilterConfig': 'filterConfig',
     'envoy.extensions.filters.http.cors.v3.CorsPolicy': 'corsPolicy',
     'envoy.extensions.filters.http.cdn_loop.v3.CdnLoopConfig': 'cdnLoopConfig',
@@ -3527,8 +3594,15 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
     'envoy.type.matcher.v3.HttpRequestHeaderMatchInput': 'httpRequestHeaderMatchInput',
     'envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy': 'tcpProxy',
     'envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig': 'udpProxyConfig',
+    'envoy.extensions.formatter.file_content.v3.FileContent': 'empty',
+    'envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery': 'empty',
+    'envoy.extensions.formatter.metadata.v3.Metadata': 'empty',
+    'envoy.extensions.formatter.generic_secret.v3.GenericSecret': 'udpTunnelGenericSecretFormatterConfig',
+    'envoy.extensions.formatter.cel.v3.Cel': 'udpTunnelCelFormatterConfig',
     'envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig': 'udpHttpCapsuleFilterConfig',
     'envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig': 'udpExtAuthzFilterConfig',
+    'envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig': 'udpDynamicForwardProxyFilterConfig',
+    'envoy.typescript.extensions.filters.udp.session.set_filter_state.v1.Config': 'udpSetFilterStateConfig',
     'envoy.extensions.access_loggers.file.v3.FileAccessLog': 'fileAccessLog',
     'envoy.extensions.filters.udp.udp_proxy.v3.Route': 'udpMatcherRoute',
     'envoy.extensions.matching.common_inputs.network.v3.SourceIPInput': 'empty',
@@ -3564,6 +3638,7 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
     'envoy.extensions.load_balancing_policies.subset.v3.Subset': 'subsetExtension',
     'envoy.extensions.load_balancing_policies.override_host.v3.OverrideHost': 'overrideHostExtension',
     'envoy.extensions.clusters.aggregate.v3.ClusterConfig': 'aggregateClusterConfig',
+    'envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig': 'dynamicForwardProxyClusterConfig',
     'envoy.extensions.clusters.original_dst.v3.OriginalDstCluster': 'originalDestinationClusterConfig',
     'envoy.extensions.filters.http.router.v3.Router': 'routerFilter',
     'envoy.extensions.filters.http.cors.v3.Cors': 'empty',
@@ -3582,6 +3657,17 @@ function decodeAny(bytes: Buffer, path: string): Record<string, unknown> {
   return { '@type': typeUrl, ...decoded };
 }
 
+export function decodeTypedExtensionConfig(bytes: Buffer): Record<string, unknown> {
+  const config = decodeProtoObject(bytes, 'typedExtensionConfig', 'TypedExtensionConfig');
+  if (typeof config.name !== 'string' || config.name.length === 0) {
+    throw new ConfigurationError('TypedExtensionConfig.name is required');
+  }
+  if (typeof config.typed_config !== 'object' || config.typed_config === null || Array.isArray(config.typed_config)) {
+    throw new ConfigurationError('TypedExtensionConfig.typed_config is required');
+  }
+  return config;
+}
+
 function decodeProtoObject(bytes: Buffer, schemaName: string, path: string): Record<string, unknown> {
   const schema = envoyProtoSchemas[schemaName];
   if (schema === undefined) throw new ConfigurationError(`${path} references an unsupported protobuf message`);
@@ -3593,11 +3679,17 @@ function decodeProtoObject(bytes: Buffer, schemaName: string, path: string): Rec
     if (descriptor.kind === 'map') {
       const entry = value as Record<string, unknown>;
       const mapKey = entry.key;
-      if (typeof mapKey !== 'string' || mapKey === '') {
+      if (typeof mapKey !== 'string'
+        || (mapKey === '' && descriptor.message !== 'udpTunnelGenericSecretFormatterConfigMapEntry')) {
         throw new ConfigurationError(`${path}.${descriptor.name} map entry requires a non-empty key`);
       }
       const map = (output[descriptor.name] ??= {}) as Record<string, unknown>;
-      map[mapKey] = entry.value;
+      Object.defineProperty(map, mapKey, {
+        configurable: true,
+        enumerable: true,
+        value: entry.value,
+        writable: true,
+      });
       continue;
     }
     if (descriptor.repeated) {

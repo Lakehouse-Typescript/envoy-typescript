@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsVirtualHost } from '../dist/config.js';
-import { decodeCluster, decodeClusterLoadAssignment, decodeDeltaDiscoveryResponse, decodeListener, decodeLoadStatsResponse, decodeRouteConfiguration, decodeRuntime, decodeScopedRouteConfiguration, decodeSecret, decodeVirtualHost, encodeDeltaDiscoveryRequest, encodeLoadStatsRequest, encodeOrcaLoadReportRequest, xdsDynamicParameterConstraintsMatch } from '../dist/xds.js';
+import { decodeCluster, decodeClusterLoadAssignment, decodeDeltaDiscoveryResponse, decodeListener, decodeLoadStatsResponse, decodeRouteConfiguration, decodeRuntime, decodeScopedRouteConfiguration, decodeSecret, decodeTypedExtensionConfig, decodeVirtualHost, encodeDeltaDiscoveryRequest, encodeLoadStatsRequest, encodeOrcaLoadReportRequest, xdsDynamicParameterConstraintsMatch } from '../dist/xds.js';
 
 function encodeVarint(value) {
   const bytes = [];
@@ -60,6 +60,44 @@ function encodeAny(typeUrl, value) {
     encodeBytesField(2, value),
   ]);
 }
+
+test('decodes ECDS TypedExtensionConfig resources with UDP session-filter Any configs', () => {
+  const filterName = 'envoy.filters.udp.session.http_capsule';
+  const typeUrl = 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig';
+  const config = Buffer.concat([
+    encodeStringField(1, filterName),
+    encodeBytesField(2, encodeAny(typeUrl, Buffer.alloc(0))),
+  ]);
+  assert.deepEqual(decodeTypedExtensionConfig(config), {
+    name: filterName,
+    typed_config: { '@type': typeUrl },
+  });
+  assert.throws(() => decodeTypedExtensionConfig(encodeBytesField(2, encodeAny(typeUrl, Buffer.alloc(0)))), /TypedExtensionConfig\.name is required/);
+});
+
+test('decodes CEL formatter runtime flags from a UDP tunnel TypedExtensionConfig', () => {
+  const typeUrl = 'type.googleapis.com/envoy.extensions.formatter.cel.v3.Cel';
+  const celConfig = Buffer.concat([
+    encodeVarintField(1, 1),
+    encodeVarintField(2, 1),
+    encodeVarintField(3, 1),
+  ]);
+  const formatter = Buffer.concat([
+    encodeStringField(1, 'envoy.formatter.cel'),
+    encodeBytesField(2, encodeAny(typeUrl, encodeBytesField(1, celConfig))),
+  ]);
+  assert.deepEqual(decodeTypedExtensionConfig(formatter), {
+    name: 'envoy.formatter.cel',
+    typed_config: {
+      '@type': typeUrl,
+      cel_config: {
+        enable_string_conversion: true,
+        enable_string_concat: true,
+        enable_string_functions: true,
+      },
+    },
+  });
+});
 
 test('decodes and parses scoped route discovery resources', () => {
   const scopeKey = encodeBytesField(1, encodeStringField(1, 'eu'));
@@ -1753,6 +1791,19 @@ test('decodes LDS UDP session filters, HTTP/2 tunneling, and tunnel access-log s
     encodeStringField(1, 'x-tunnel'),
     encodeStringField(2, 'udp'),
   ])));
+  const formatterExtension = (name, typeName, config = Buffer.alloc(0)) => encodeBytesField(12, Buffer.concat([
+    encodeStringField(1, name),
+    encodeBytesField(2, encodeAny(`type.googleapis.com/${typeName}`, config)),
+  ]));
+  const genericSecretConfig = Buffer.concat([
+    encodeBytesField(1, Buffer.concat([
+      encodeStringField(1, 'token'),
+      encodeBytesField(2, Buffer.concat([
+        encodeStringField(1, 'workload-token'),
+        encodeBytesField(2, encodeBytesField(3, Buffer.alloc(0))),
+      ])),
+    ])),
+  ]);
   const tunnelConfig = Buffer.concat([
     encodeStringField(1, 'proxy.example.test'),
     encodeBytesField(2, encodeVarintField(1, 8443)),
@@ -1763,6 +1814,14 @@ test('decodes LDS UDP session filters, HTTP/2 tunneling, and tunnel access-log s
     encodeBytesField(9, bufferOptions),
     encodeVarintField(10, 1),
     encodeVarintField(11, 1),
+    formatterExtension('envoy.formatter.file_content', 'envoy.extensions.formatter.file_content.v3.FileContent'),
+    formatterExtension('envoy.formatter.req_without_query', 'envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery'),
+    formatterExtension('envoy.formatter.metadata', 'envoy.extensions.formatter.metadata.v3.Metadata'),
+    formatterExtension(
+      'envoy.formatter.generic_secret',
+      'envoy.extensions.formatter.generic_secret.v3.GenericSecret',
+      genericSecretConfig,
+    ),
   ]);
   const accessLogOptions = Buffer.concat([
     encodeBytesField(1, Buffer.concat([
@@ -1818,10 +1877,116 @@ test('decodes LDS UDP session filters, HTTP/2 tunneling, and tunnel access-log s
   assert.equal(listener.udpProxy.tunnelingConfig.maxBufferedBytes, 2048);
   assert.equal(listener.udpProxy.tunnelingConfig.propagateResponseHeaders, true);
   assert.equal(listener.udpProxy.tunnelingConfig.propagateResponseTrailers, true);
+  assert.deepEqual(listener.udpProxy.tunnelingConfig.formatters, [
+    'envoy.formatter.file_content',
+    'envoy.formatter.req_without_query',
+    'envoy.formatter.metadata',
+    'envoy.formatter.generic_secret',
+  ]);
+  assert.deepEqual(listener.udpProxy.tunnelingConfig.genericSecretConfigs, {
+    token: { name: 'workload-token', source: 'ads', initialFetchTimeoutMs: 15_000 },
+  });
   assert.equal(listener.udpProxy.flushAccessLogOnTunnelConnected, true);
   assert.deepEqual(listener.udpProxy.tunnelingConfig.headersToAdd.map(({ name, value }) => ({ name, value })), [
     { name: 'x-tunnel', value: 'udp' },
   ]);
+});
+
+test('decodes UDP Dynamic Forward Proxy and typed UDP filter-state configurations from xDS', () => {
+  const dnsCache = Buffer.concat([
+    encodeStringField(1, 'udp-dynamic-cache'),
+    encodeVarintField(2, 1),
+    encodeBytesField(3, Buffer.concat([
+      encodeVarintField(1, 2),
+      encodeVarintField(2, 500_000_000),
+    ])),
+  ]);
+  const setFilterStateConfig = Buffer.concat([
+    encodeBytesField(1, Buffer.concat([
+      encodeStringField(1, 'envoy.upstream.dynamic_host'),
+      encodeStringField(2, 'localhost'),
+    ])),
+    encodeBytesField(1, Buffer.concat([
+      encodeStringField(1, 'envoy.upstream.dynamic_port'),
+      encodeVarintField(3, 9001),
+    ])),
+  ]);
+  const dynamicFilterConfig = Buffer.concat([
+    encodeStringField(1, 'dynamic'),
+    encodeBytesField(2, dnsCache),
+    encodeBytesField(3, Buffer.concat([
+      encodeBytesField(1, encodeVarintField(1, 12)),
+      encodeBytesField(2, encodeVarintField(1, 8192)),
+    ])),
+  ]);
+  const filter = (name, typeUrl, config) => Buffer.concat([
+    encodeStringField(1, name),
+    encodeBytesField(2, encodeAny(typeUrl, config)),
+  ]);
+  const udpProxy = Buffer.concat([
+    encodeStringField(1, 'dynamic'),
+    encodeStringField(2, 'dfp-cluster'),
+    encodeBytesField(11, filter(
+      'envoy.typescript.filters.udp.session.set_filter_state',
+      'type.googleapis.com/envoy.typescript.extensions.filters.udp.session.set_filter_state.v1.Config',
+      setFilterStateConfig,
+    )),
+    encodeBytesField(11, filter(
+      'envoy.filters.udp.session.dynamic_forward_proxy',
+      'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig',
+      dynamicFilterConfig,
+    )),
+  ]);
+  const listenerFilter = Buffer.concat([
+    encodeStringField(1, 'envoy.filters.udp_listener.udp_proxy'),
+    encodeBytesField(3, encodeAny(
+      'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig',
+      udpProxy,
+    )),
+  ]);
+  const listener = parseXdsListener(decodeListener(Buffer.concat([
+    encodeStringField(1, 'udp-dynamic'),
+    encodeBytesField(2, encodeBytesField(1, Buffer.concat([
+      encodeVarintField(1, 1),
+      encodeStringField(2, '127.0.0.1'),
+      encodeVarintField(3, 5353),
+    ]))),
+    encodeBytesField(9, listenerFilter),
+  ])));
+  assert.deepEqual(listener.udpProxy.sessionFilters.map((filterConfig) => filterConfig.kind), [
+    'set_filter_state',
+    'dynamic_forward_proxy',
+  ]);
+  assert.deepEqual(listener.udpProxy.sessionFilters[0], {
+    kind: 'set_filter_state',
+    values: [
+      { key: 'envoy.upstream.dynamic_host', stringValue: 'localhost' },
+      { key: 'envoy.upstream.dynamic_port', uint32Value: 9001 },
+    ],
+  });
+  assert.equal(listener.udpProxy.sessionFilters[1].dnsCacheConfig.name, 'udp-dynamic-cache');
+  assert.equal(listener.udpProxy.sessionFilters[1].dnsCacheConfig.dnsRefreshRateMs, 2_500);
+  assert.equal(listener.udpProxy.sessionFilters[1].maxBufferedDatagrams, 12);
+  assert.equal(listener.udpProxy.sessionFilters[1].maxBufferedBytes, 8192);
+
+  const clusterDnsCache = Buffer.concat([
+    encodeStringField(1, 'udp-dynamic-cache'),
+    encodeVarintField(2, 1),
+  ]);
+  const clusterType = Buffer.concat([
+    encodeStringField(1, 'envoy.clusters.dynamic_forward_proxy'),
+    encodeBytesField(2, encodeAny(
+      'type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig',
+      encodeBytesField(1, clusterDnsCache),
+    )),
+  ]);
+  const cluster = parseXdsCluster(decodeCluster(Buffer.concat([
+    encodeStringField(1, 'dfp-cluster'),
+    encodeVarintField(6, 6),
+    encodeBytesField(38, clusterType),
+  ])));
+  assert.equal(cluster.discoveryType, 'DYNAMIC_FORWARD_PROXY');
+  assert.equal(cluster.dynamicForwardProxyDnsCache.name, 'udp-dynamic-cache');
 });
 
 test('decodes the LDS PROXY protocol listener filter and TLV selection', () => {

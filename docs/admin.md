@@ -41,7 +41,7 @@ With no path matchers, all implemented endpoints are available.
   v3 `UnreadyTargetsDumps` JSON shape. Target names include their component,
   with `*` representing an initial wildcard subscription. Use the `mask` query
   parameter to select a component such as `cluster`, `listener`, `endpoint`,
-  `route`, `secret`, or `runtime`.
+  `route`, `secret`, `runtime`, or `extension_config` for ECDS session filters.
 
 For example, while an initial CDS response is pending, `/init_dump` returns
 `{ "unready_targets_dumps": [{ "name": "init manager dynamic configuration", "target_names": ["cluster:*"] }] }`.
@@ -55,7 +55,8 @@ fetch timeout expires.
   and route configuration. Use `include_eds` to add endpoint
   assignments, `resource` to select a repeated resource field and return each
   matching entry as its own typed config, `mask` to select fields, and
-  `name_regex` to match configuration names.
+  `name_regex` to match configuration names. Loaded UDP session-filter ECDS
+  resources appear in the Envoy `EcdsConfigDump` shape under `ecds_filters`.
 - Static entries include update timestamps, and dynamic xDS entries include
   response versions and update timestamps. TLS private keys and passwords are
   redacted in the JSON response.

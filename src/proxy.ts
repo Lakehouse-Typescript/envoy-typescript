@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Socket as DgramSocket, createSocket as createUdpSocket, type RemoteInfo } from 'node:dgram';
 import { networkInterfaces } from 'node:os';
 import { performance } from 'node:perf_hooks';
+import { DynamicForwardProxyDnsCache } from './dynamic-forward-proxy.js';
 import { selectRandomSubsetEndpointIndices } from './random-subsetting.js';
 import {
   UDP_PROXY_PROPAGATE_RESPONSE_HEADERS_FILTER_STATE_KEY,
@@ -23,7 +24,9 @@ import {
 import { udpTunnelRetryDelayMs } from './udp-tunnel-retry.js';
 import { countCdnLoopOccurrences } from './cdn-loop.js';
 import { authenticateApiKey } from './api-key-auth.js';
-import type { ApiKeyAuthPerRouteConfig } from './config.js';
+import { CelFormatterRuntime, toCelFormatterAttributes, type CelFormatterConfig } from './cel-formatter.js';
+import { findFormatterTokenEnd, parseFormatterToken } from './formatter-token.js';
+import { parseUdpSessionFilter, type ApiKeyAuthPerRouteConfig, type DynamicForwardProxyDnsCacheConfig, type StaticUdpSessionFilterConfig, type UdpDynamicForwardProxyFilterConfig } from './config.js';
 
 const processLoadBalancingClientIdentity = randomUUID();
 import { bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, oauth2SecretReferences, parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost, validateClusterReferences, validateEndpointHealthCheckCompatibility, validateExtAuthzClusterReferences, validateHttpRateLimitClusterReferences, validateHttpTracingClusterReferences, validateJwtRemoteJwksClusterReferences, validateOAuth2ClusterReferences, validateUdpProxyClusters, type ActiveHealthCheck, type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy, type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig, type CorsPolicy, type DownstreamTlsConfig, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig, type ExtAuthzConfig, type ExtAuthzPerRouteConfig, type FilterMetadata, type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher, type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate, type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig, type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer, type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig, type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig, type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener, type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction, type HttpRateLimitConfig, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy, type HttpRoute, type HttpRouteTracingConfig, type HttpTracingConfig, type HttpTracingCustomTag, type HttpUpgradeConfig, type JsonToMetadataPerRouteConfig, type JwtProviderConfig, type ListenerFilterChainMatch, type ListenerFilterSettings, type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress, type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain, type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation, type RateLimitPerRouteConfig, type RequestMirrorHeaderMutation, type RequestMirrorPolicy, type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference, type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy, type TlsDataSource, type TlsTrustChainVerification, type UdpExtAuthzFilterConfig, type UdpListener, type UdpMatcher, type UdpMatcherContext, type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type UpstreamTlsConfig, type VirtualHost, type WeightedCluster, type XdsResourceLocator } from './config.js';
@@ -97,6 +100,7 @@ import { certificateDnsNamePatterns, certificateMatchesPins, certificateMatchesS
 import { installDownstreamSessionTicketKeys } from './tls-ticket-keys.js';
 import {
   CDS_RESOURCE_TYPE_URL,
+  ECDS_RESOURCE_TYPE_URL,
   EDS_RESOURCE_TYPE_URL,
   LDS_RESOURCE_TYPE_URL,
   RDS_RESOURCE_TYPE_URL,
@@ -105,6 +109,7 @@ import {
   SDS_RESOURCE_TYPE_URL,
   VHDS_RESOURCE_TYPE_URL,
   clusterLoadAssignmentResourceName,
+  decodeTypedExtensionConfig,
   decodeCluster,
   decodeClusterLoadAssignment,
   decodeClusterLoadAssignmentConfig,
@@ -2933,7 +2938,8 @@ interface UdpProxySession {
   upstreamHost?: string;
   upstreamSockets: Map<string, UdpUpstreamSocket>;
   sessionFilterChain: UdpSessionFilterChain;
-  authorization?: UdpSessionAuthorization;
+  initialization?: UdpSessionInitialization;
+  dynamicForwardProxyTarget?: { hostname: string; port: number; address?: string };
   tunnel?: UdpHttp2Tunnel;
   tunnelConnectedLogged?: boolean;
   clusterName?: string;
@@ -2943,11 +2949,10 @@ interface UdpProxySession {
   accessLogTimer?: NodeJS.Timeout;
 }
 
-interface UdpSessionAuthorization {
-  filters: UdpExtAuthzFilterConfig[];
-  filterIndices: number[];
+interface UdpSessionInitialization {
+  filters: StaticUdpSessionFilterConfig[];
   nextFilterIndex: number;
-  activeFilter: UdpExtAuthzFilterConfig;
+  activeFilter?: UdpExtAuthzFilterConfig | UdpDynamicForwardProxyFilterConfig;
   activeFilterIndex: number;
   status: 'pending' | 'allowed' | 'denied';
   bufferedDatagrams: Buffer[];
@@ -4644,10 +4649,14 @@ function formatRequestHeaderTemplate(template: string, headers: IncomingHttpHead
 interface HeaderMutationFormatterContext {
   request?: ProxyHttpRequest;
   requestHeaders?: IncomingHttpHeaders;
+  formatterCommands?: ReadonlySet<string>;
+  fileContents?: ReadonlyMap<string, string>;
+  secretValues?: ReadonlyMap<string, string>;
   responseHeaders?: IncomingHttpHeaders;
   responseTrailers?: IncomingHttpHeaders;
   dynamicMetadata?: ReadonlyMap<string, Record<string, unknown>>;
   filterState?: ReadonlyMap<string, string>;
+  celFormatter?: (expression: string) => string | undefined;
   missingValueFallback?: string;
   unknownFormatterValuesAreEmpty?: boolean;
   routeMetadata?: FilterMetadata;
@@ -4667,6 +4676,70 @@ interface HeaderMutationFormatterContext {
   downstreamRemote?: FormatterDownstreamAddress;
   downstreamLocal?: FormatterDownstreamAddress;
   target?: 'request_headers' | 'response_headers' | 'request_trailers' | 'response_trailers';
+}
+
+interface UdpTunnelCelFormatterRuntimes {
+  defaultRuntime: CelFormatterRuntime;
+  configuredRuntime: CelFormatterRuntime;
+}
+
+const udpTunnelCelFormatterRuntimesByConfig = new WeakMap<object, UdpTunnelCelFormatterRuntimes>();
+const defaultUdpTunnelCelFormatterConfig: CelFormatterConfig = {
+  enableStringConversion: false,
+  enableStringConcat: false,
+  enableStringFunctions: false,
+};
+
+function udpTunnelCelFormatterRuntimes(config: { celFormatterConfig: CelFormatterConfig }): UdpTunnelCelFormatterRuntimes {
+  const cached = udpTunnelCelFormatterRuntimesByConfig.get(config);
+  if (cached !== undefined) return cached;
+  const runtimes = {
+    defaultRuntime: new CelFormatterRuntime(defaultUdpTunnelCelFormatterConfig),
+    configuredRuntime: new CelFormatterRuntime(config.celFormatterConfig),
+  };
+  udpTunnelCelFormatterRuntimesByConfig.set(config, runtimes);
+  return runtimes;
+}
+
+function udpTunnelFileContentPaths(headers: readonly HeaderAddition[]): Set<string> {
+  const paths = new Set<string>();
+  for (const header of headers) {
+    if (header.formatValue === false) continue;
+    for (let index = 0; index < header.value.length;) {
+      if (header.value[index] !== '%') {
+        index += 1;
+        continue;
+      }
+      if (header.value[index + 1] === '%') {
+        index += 2;
+        continue;
+      }
+      const end = findFormatterTokenEnd(header.value, index);
+      if (end === undefined) break;
+      const match = parseFormatterToken(header.value.slice(index + 1, end - 1));
+      if (match?.command === 'FILE_CONTENT') {
+        const filePath = (match.argument ?? '').split(':')[0];
+        if (filePath.length > 0) paths.add(filePath);
+      }
+      index = end;
+    }
+  }
+  return paths;
+}
+
+async function readUdpTunnelFileContents(filePaths: ReadonlySet<string>): Promise<ReadonlyMap<string, string>> {
+  const entries = await Promise.all([...filePaths].map(async (filePath) => {
+    try {
+      return [filePath, await readFile(filePath, 'utf8')] as const;
+    } catch {
+      return undefined;
+    }
+  }));
+  const fileContents = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry !== undefined) fileContents.set(entry[0], entry[1]);
+  }
+  return fileContents;
 }
 
 function formatterHeaderValues(
@@ -4785,29 +4858,33 @@ function formatHeaderMutationTemplateDetailed(
       index += 2;
       continue;
     }
-    const end = template.indexOf('%', index + 1);
-    if (end < 0) {
+    const end = findFormatterTokenEnd(template, index);
+    if (end === undefined) {
       if (context.unknownFormatterValuesAreEmpty !== true) output += template.slice(index);
       hasLiteralContent = true;
       break;
     }
-    const token = template.slice(index + 1, end);
-    const match = /^([A-Z_]+)(?:\(([^()]*)\))?(?::([0-9]+))?$/.exec(token);
-    if (!match) {
-      if (context.unknownFormatterValuesAreEmpty !== true) output += template.slice(index, end + 1);
+    const token = template.slice(index + 1, end - 1);
+    const match = parseFormatterToken(token);
+    if (match === undefined) {
+      if (context.unknownFormatterValuesAreEmpty !== true) output += template.slice(index, end);
       hasLiteralContent = true;
-      index = end + 1;
+      index = end;
       continue;
     }
-    const command = match[1];
+    const { command, argument, length } = match;
     let replacement = '';
     let shouldTruncate = true;
     let replacementIsMissing = false;
     let replacementTypedValue: unknown;
-    if (command === 'REQ' || command === 'REQUEST_HEADER'
+    if ((command === 'CEL' || command === 'TYPED_CEL') && context.celFormatter !== undefined) {
+      const value = context.celFormatter(argument ?? '');
+      replacementIsMissing = value === undefined;
+      replacement = value ?? '';
+    } else if (command === 'REQ' || command === 'REQUEST_HEADER'
       || command === 'RESP' || command === 'RESPONSE_HEADER'
       || command === 'TRAILER' || command === 'RESPONSE_TRAILER') {
-      const [name, fallbackName] = (match[2] ?? '').split('?');
+      const [name, fallbackName] = (argument ?? '').split('?');
       const headers = command === 'REQ' || command === 'REQUEST_HEADER'
         ? context.requestHeaders
         : command === 'RESP' || command === 'RESPONSE_HEADER'
@@ -4819,31 +4896,48 @@ function formatHeaderMutationTemplateDetailed(
       }
       if (values === undefined) replacementIsMissing = true;
       else replacement = values[0] ?? '';
+    } else if (command === 'REQ_WITHOUT_QUERY' && context.formatterCommands?.has(command) === true) {
+      const [name, fallbackName] = (argument ?? '').split('?');
+      let values = formatterHeaderValues(context.requestHeaders, name, context.request);
+      if (values === undefined && fallbackName !== undefined) {
+        values = formatterHeaderValues(context.requestHeaders, fallbackName, context.request);
+      }
+      if (values === undefined) replacementIsMissing = true;
+      else replacement = (values[0] ?? '').split('?', 1)[0];
+    } else if (command === 'FILE_CONTENT' && context.formatterCommands?.has(command) === true) {
+      const filePath = (argument ?? '').split(':')[0];
+      const fileContents = context.fileContents?.get(filePath);
+      replacementIsMissing = fileContents === undefined;
+      replacement = fileContents ?? '';
+    } else if (command === 'SECRET' && context.formatterCommands?.has(command) === true) {
+      const secretValue = context.secretValues?.get(argument ?? '');
+      replacementIsMissing = secretValue === undefined || secretValue.length === 0;
+      replacement = secretValue ?? '';
     } else if (command === 'FILTER_STATE') {
-      const value = context.filterState?.get(match[2] ?? '');
+      const value = context.filterState?.get(argument ?? '');
       replacementIsMissing = value === undefined;
       replacement = value ?? '';
     } else if (command === 'PATH') {
-      const [queryMode, source] = (match[2] ?? '').split(':');
+      const [queryMode, source] = (argument ?? '').split(':');
       const requestPath = formatterRequestPath(context, source || 'ORIG_OR_PATH');
       if (requestPath !== undefined) {
         const parts = requestTargetParts(requestPath);
         replacement = queryMode === 'NQ' ? parts.path : `${parts.path}${parts.query}`;
       } else replacementIsMissing = true;
     } else if (command === 'QUERY_PARAM') {
-      const value = formatterQueryParameter(context, match[2] ?? '');
+      const value = formatterQueryParameter(context, argument ?? '');
       replacementIsMissing = value === undefined;
       replacement = value ?? '';
     } else if (command === 'QUERY_PARAMS') {
-      replacement = formatterQueryParameters(context, match[2] === 'DECODED');
+      replacement = formatterQueryParameters(context, argument === 'DECODED');
     } else if (command === 'DYNAMIC_METADATA') {
-      const formatted = formatMetadataPath(context.dynamicMetadata, match[2] ?? '');
+      const formatted = formatMetadataPath(context.dynamicMetadata, argument ?? '');
       replacement = formatted.value;
       shouldTruncate = formatted.truncate;
       replacementIsMissing = formatted.missing;
       replacementTypedValue = formatted.typedValue;
     } else if (command === 'METADATA') {
-      const [type, ...metadataPath] = (match[2] ?? '').split(':');
+      const [type, ...metadataPath] = (argument ?? '').split(':');
       const metadata = type === 'DYNAMIC'
         ? context.dynamicMetadata
         : type === 'ROUTE'
@@ -4896,7 +4990,7 @@ function formatHeaderMutationTemplateDetailed(
     } else if (command === 'DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT') {
       replacement = formatterAddressWithoutPort(
         context.request === undefined ? context.downstreamRemote?.address : requestSocket(context.request).remoteAddress,
-        match[2],
+        argument,
       );
       replacementIsMissing = replacement === '';
     } else if (command === 'DOWNSTREAM_DIRECT_REMOTE_PORT' && context.request !== undefined) {
@@ -4917,7 +5011,7 @@ function formatHeaderMutationTemplateDetailed(
     } else if (command === 'DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT') {
       replacement = formatterAddressWithoutPort(
         context.request === undefined ? context.downstreamLocal?.address : requestSocket(context.request).localAddress,
-        match[2],
+        argument,
       );
       replacementIsMissing = replacement === '';
     } else if (command === 'DOWNSTREAM_DIRECT_LOCAL_PORT' && context.request !== undefined) {
@@ -4932,7 +5026,7 @@ function formatHeaderMutationTemplateDetailed(
       replacement = formatterSocketAddress(context.downstreamRemote?.address, context.downstreamRemote?.port);
       replacementIsMissing = replacement === '';
     } else if (command === 'DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT') {
-      replacement = formatterAddressWithoutPort(context.downstreamRemote?.address, match[2]);
+      replacement = formatterAddressWithoutPort(context.downstreamRemote?.address, argument);
       replacementIsMissing = replacement === '';
     } else if (command === 'DOWNSTREAM_REMOTE_PORT') {
       const port = context.downstreamRemote?.port;
@@ -4948,7 +5042,7 @@ function formatHeaderMutationTemplateDetailed(
     } else if (command === 'DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT') {
       replacement = formatterAddressWithoutPort(
         context.request === undefined ? undefined : requestSocket(context.request).localAddress,
-        match[2],
+        argument,
       );
       replacementIsMissing = replacement === '';
     } else if (command === 'DOWNSTREAM_LOCAL_PORT' && context.request !== undefined) {
@@ -4971,19 +5065,19 @@ function formatHeaderMutationTemplateDetailed(
     if (replacementIsMissing && context.missingValueFallback !== undefined) {
       replacement = context.missingValueFallback;
     }
-    if (match[3] !== undefined && shouldTruncate) replacement = replacement.slice(0, Number(match[3]));
+    if (length !== undefined && shouldTruncate) replacement = replacement.slice(0, Number(length));
     operatorCount += 1;
     if (operatorCount === 1) {
       singleOperator = {
         command,
-        ...(match[2] === undefined ? {} : { argument: match[2] }),
-        value: match[3] !== undefined && shouldTruncate ? operatorValue.slice(0, Number(match[3])) : operatorValue,
+        ...(argument === undefined ? {} : { argument }),
+        value: length !== undefined && shouldTruncate ? operatorValue.slice(0, Number(length)) : operatorValue,
         missing: replacementIsMissing,
-        ...(match[3] === undefined && replacementTypedValue === undefined ? {} : { typedValue: replacementTypedValue }),
+        ...(length === undefined && replacementTypedValue === undefined ? {} : { typedValue: replacementTypedValue }),
       };
     }
     output += replacement;
-    index = end + 1;
+    index = end;
   }
   return {
     value: output,
@@ -8191,7 +8285,12 @@ async function stageXRaySamplingStrategies(
 function credentialSecretReferences(listeners: readonly ProxyListener[]): SdsSecretReference[] {
   const references: SdsSecretReference[] = [];
   for (const listener of listeners) {
-    if (listener.mode === 'udp') continue;
+    if (listener.mode === 'udp') {
+      for (const reference of Object.values(listener.udpProxy.tunnelingConfig?.genericSecretConfigs ?? {})) {
+        references.push(reference);
+      }
+      continue;
+    }
     const chains: Array<HttpListener | ProxyFilterChain> = [
       ...(listener.mode === 'http' ? [listener as HttpListener] : []),
       ...(listener.filterChains ?? []),
@@ -10760,6 +10859,10 @@ export class EnvoyProxy {
   );
   private readonly retiredClusters = new Set<ClusterRuntime>();
   private readonly dnsClusterStates = new Map<string, DnsClusterState>();
+  private readonly dynamicForwardProxyDnsCaches = new Map<string, {
+    config: DynamicForwardProxyDnsCacheConfig;
+    cache: DynamicForwardProxyDnsCache;
+  }>();
   private readonly listeners: RunningListener[] = [];
   private readonly pendingAccessLogWrites = new Map<string, Promise<void>>();
   private readonly pendingHttpTraceExports = new Set<Promise<void>>();
@@ -10782,6 +10885,8 @@ export class EnvoyProxy {
   private xdsNodeSent = false;
   private readonly xdsSubscriptions = new Map<string, XdsSubscriptionState>();
   private readonly xdsDeltaResources = new Map<string, Map<string, XdsDeltaCachedResource>>();
+  private readonly udpSessionFilterDiscoveredConfigs = new Map<string, StaticUdpSessionFilterConfig>();
+  private readonly xdsEcdsWaitingResourceNames = new Set<string>();
   private readonly xdsDeltaTtls = new Map<string, XdsDeltaTtlState>();
   private readonly xdsDeltaSentResourceNames = new Map<string, Set<string>>();
   private readonly xdsDeltaSentResourceLocators = new Map<string, Map<string, XdsResourceLocator>>();
@@ -10821,10 +10926,12 @@ export class EnvoyProxy {
   }>();
   private readonly configDumpEndpoints = new Map<string, ConfigDumpResourceSnapshot>();
   private readonly configDumpSecrets = new Map<string, ConfigDumpResourceSnapshot>();
+  private readonly configDumpEcdsFilters = new Map<string, ConfigDumpResourceSnapshot>();
   private readonly onDemandRdsResourceNames = new Set<string>();
   private readonly onDemandRdsWaiters = new Map<string, Set<(routeConfiguration: ReturnType<typeof parseXdsRouteConfiguration> | undefined) => void>>();
   private readonly tlsSecrets = new Map<string, EnvoySecretConfig>();
   private readonly genericCredentialValues = new Map<string, Buffer>();
+  private readonly udpTunnelFormatterFileContents = new Map<string, string>();
   private readonly oauth2Secrets = new Map<string, OAuth2SecretValues>();
   private resolveXdsInitialFetch?: () => void;
   private starting = false;
@@ -10969,6 +11076,7 @@ export class EnvoyProxy {
     let openedAdmin: RunningListener | undefined;
     let xraySamplingStage: XRaySamplingStrategyStage | undefined;
     try {
+      await this.initializeUdpTunnelFormatterFiles();
       xraySamplingStage = await stageXRaySamplingStrategies(this.config.listeners, this.xraySamplingStrategiesByKey);
       const genericCredentialValues = await loadCredentialSecretValues(this.config.listeners, this.tlsSecrets);
       const oauth2Secrets = await loadOAuth2SecretValues(this.config.listeners, this.tlsSecrets);
@@ -11039,6 +11147,24 @@ export class EnvoyProxy {
       this.starting = false;
     }
     return this.addresses();
+  }
+
+  private async initializeUdpTunnelFormatterFiles(): Promise<void> {
+    const filePaths = new Set<string>();
+    for (const listener of this.config.listeners) {
+      if (listener.mode !== 'udp') continue;
+      const tunnelingConfig = listener.udpProxy.tunnelingConfig;
+      if (tunnelingConfig === undefined) continue;
+      for (const filePath of udpTunnelFileContentPaths(tunnelingConfig.headersToAdd)) filePaths.add(filePath);
+    }
+    const contents = await readUdpTunnelFileContents(filePaths);
+    for (const filePath of filePaths) {
+      if (!contents.has(filePath)) {
+        throw new ConfigurationError(`UDP tunnel FILE_CONTENT could not read configured file ${filePath}`);
+      }
+    }
+    this.udpTunnelFormatterFileContents.clear();
+    for (const [filePath, content] of contents) this.udpTunnelFormatterFileContents.set(filePath, content);
   }
 
   addresses(): BoundListener[] {
@@ -11128,7 +11254,7 @@ export class EnvoyProxy {
         'GET /',
         'GET /help',
         'GET /ready',
-        'GET /init_dump[?mask=cluster|listener|endpoint|route|secret|runtime]',
+        'GET /init_dump[?mask=cluster|listener|endpoint|route|secret|runtime|extension_config]',
         'GET /server_info',
         'GET /runtime',
         'GET /config_dump[?include_eds][&resource=field][&mask=fields][&name_regex=regex]',
@@ -11172,6 +11298,7 @@ export class EnvoyProxy {
           dynamicScopedRoutes: [...this.configDumpScopedRoutes.values()],
           dynamicEndpoints: [...this.configDumpEndpoints.values()],
           dynamicSecrets: [...this.configDumpSecrets.values()],
+          dynamicEcdsFilters: [...this.configDumpEcdsFilters.values()],
           cdsVersionInfo: this.xdsSubscriptions.get(CDS_RESOURCE_TYPE_URL)?.versionInfo ?? '',
           ldsVersionInfo: this.xdsSubscriptions.get(LDS_RESOURCE_TYPE_URL)?.versionInfo ?? '',
           rdsVersionInfo: this.xdsSubscriptions.get(RDS_RESOURCE_TYPE_URL)?.versionInfo ?? '',
@@ -11307,6 +11434,7 @@ export class EnvoyProxy {
       [RDS_RESOURCE_TYPE_URL, 'route'],
       [SDS_RESOURCE_TYPE_URL, 'secret'],
       [RTDS_RESOURCE_TYPE_URL, 'runtime'],
+      [ECDS_RESOURCE_TYPE_URL, 'extension_config'],
     ]);
     const requestedComponents = mask === undefined || mask.trim() === ''
       ? undefined
@@ -11592,6 +11720,8 @@ export class EnvoyProxy {
     if (this.adminListener !== undefined) listeners.push(this.adminListener);
     this.adminListener = undefined;
     await Promise.all(listeners.map((listener) => beginListenerDrain(listener, true)));
+    for (const { cache } of this.dynamicForwardProxyDnsCaches.values()) cache.dispose();
+    this.dynamicForwardProxyDnsCaches.clear();
     await this.flushAccessLogs();
     await this.flushHttpTraceExports();
     await Promise.all([...this.xrayDaemonSockets.values()].map((socket) => close(socket)));
@@ -11709,6 +11839,14 @@ export class EnvoyProxy {
     return runtime;
   }
 
+  private getDynamicForwardProxyDnsCache(config: DynamicForwardProxyDnsCacheConfig): DynamicForwardProxyDnsCache {
+    const existing = this.dynamicForwardProxyDnsCaches.get(config.name);
+    if (existing !== undefined && isDeepStrictEqual(existing.config, config)) return existing.cache;
+    const cache = new DynamicForwardProxyDnsCache(config);
+    this.dynamicForwardProxyDnsCaches.set(config.name, { config: { ...config }, cache });
+    return cache;
+  }
+
   private updateUpstreamHttp1AgentConnectionCapacities(runtime: ClusterRuntime): void {
     for (const priority of ['DEFAULT', 'HIGH'] as const) {
       const maxTotalSockets = Math.max(
@@ -11754,6 +11892,7 @@ export class EnvoyProxy {
       throw new ConfigurationError('bootstrap stats settings must remain unchanged while serving traffic');
     }
     validateConfigUpdate(this.config, nextConfig, allowListenerChanges);
+    this.validateUdpProxyClusterReferences(nextConfig);
     validateJwtRemoteJwksClusterReferences(
       nextConfig.listeners,
       nextConfig.clusters,
@@ -11842,6 +11981,7 @@ export class EnvoyProxy {
     await this.syncDnsSubscriptions();
     this.refreshEdsSubscription();
     this.refreshRdsSubscription();
+    this.refreshEcdsSubscription();
     this.refreshVhdsSubscription();
     this.refreshSrdsSubscription();
     await this.refreshSdsSubscription();
@@ -11851,6 +11991,29 @@ export class EnvoyProxy {
       this.syncOutlierDetectionTimers();
       this.syncOrcaOobReporting();
     }
+  }
+
+  private validateUdpProxyClusterReferences(
+    config: ProxyConfig,
+    discoveredConfigs: ReadonlyMap<string, StaticUdpSessionFilterConfig> = this.udpSessionFilterDiscoveredConfigs,
+  ): void {
+    const listeners = config.listeners.map((listener): ProxyListener => {
+      if (listener.mode !== 'udp') return listener;
+      return {
+        ...listener,
+        udpProxy: {
+          ...listener.udpProxy,
+          sessionFilters: listener.udpProxy.sessionFilters.map((filter) => filter.kind === 'discovery'
+            ? discoveredConfigs.get(filter.resourceName) ?? filter
+            : filter),
+        },
+      };
+    });
+    validateUdpProxyClusters(
+      config.clusters,
+      listeners,
+      config.xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
+    );
   }
 
   private createRemoteJwtJwksCacheEntry(
@@ -12567,6 +12730,60 @@ export class EnvoyProxy {
     return [...resourceLocatorsByKey.values()];
   }
 
+  private refreshEcdsSubscription(): void {
+    if (this.config.xdsAds === undefined) return;
+    const nextTimeouts = new Map<string, number>();
+    const nextNames = new Set<string>();
+    for (const listener of this.config.listeners) {
+      if (listener.mode !== 'udp') continue;
+      for (const filter of listener.udpProxy.sessionFilters) {
+        if (filter.kind !== 'discovery') continue;
+        nextNames.add(filter.resourceName);
+        if (!filter.applyDefaultConfigWithoutWarming) {
+          nextTimeouts.set(
+            filter.resourceName,
+            Math.max(nextTimeouts.get(filter.resourceName) ?? 0, filter.initialFetchTimeoutMs),
+          );
+        }
+      }
+    }
+    let subscription = this.xdsSubscriptions.get(ECDS_RESOURCE_TYPE_URL);
+    if (subscription === undefined) {
+      if (nextNames.size === 0) return;
+      subscription = { resourceNames: [], versionInfo: '' };
+      this.xdsSubscriptions.set(ECDS_RESOURCE_TYPE_URL, subscription);
+    }
+    const previousNames = new Set(subscription.resourceNames);
+    for (const resourceName of previousNames) {
+      if (nextNames.has(resourceName)) continue;
+      this.markXdsInitialResourceReady(ECDS_RESOURCE_TYPE_URL, resourceName);
+      this.udpSessionFilterDiscoveredConfigs.delete(resourceName);
+      this.configDumpEcdsFilters.delete(resourceName);
+      this.xdsEcdsWaitingResourceNames.delete(resourceName);
+    }
+    for (const [resourceName, timeout] of nextTimeouts) {
+      if (this.xdsEcdsWaitingResourceNames.has(resourceName)) continue;
+      this.xdsEcdsWaitingResourceNames.add(resourceName);
+      if (!this.udpSessionFilterDiscoveredConfigs.has(resourceName)) {
+        this.trackXdsInitialResource(ECDS_RESOURCE_TYPE_URL, resourceName, timeout);
+      }
+    }
+    for (const resourceName of [...this.xdsEcdsWaitingResourceNames]) {
+      if (nextTimeouts.has(resourceName)) continue;
+      this.xdsEcdsWaitingResourceNames.delete(resourceName);
+      this.markXdsInitialResourceReady(ECDS_RESOURCE_TYPE_URL, resourceName);
+    }
+    const resourceNames = [...nextNames].sort();
+    const changed = subscription.resourceNames.length !== resourceNames.length
+      || subscription.resourceNames.some((name, index) => name !== resourceNames[index]);
+    if (!changed) return;
+    subscription.resourceNames = resourceNames;
+    if (this.config.xdsAds.apiType === 'DELTA_GRPC') {
+      this.dropUnsubscribedXdsDeltaResources(ECDS_RESOURCE_TYPE_URL, nextNames);
+    }
+    if (this.xdsStream !== undefined) this.sendXdsDiscoveryRequest(this.xdsStream, ECDS_RESOURCE_TYPE_URL);
+  }
+
   private async refreshSdsSubscription(): Promise<void> {
     const resourceTimeouts = this.dynamicSdsSecretResourceTimeouts();
     const nextNames = new Set(resourceTimeouts.keys());
@@ -12943,11 +13160,19 @@ export class EnvoyProxy {
   private startXdsSubscriptions(): Promise<void> {
     const adsConfig = this.config.xdsAds;
     const resourceTimeoutsByType = new Map<string, Map<string, number>>();
+    const resourceNamesByType = new Map<string, Set<string>>();
+    const addResourceName = (typeUrl: string, resourceName: string): void => {
+      const resourceNames = resourceNamesByType.get(typeUrl) ?? new Set<string>();
+      resourceNames.add(resourceName);
+      resourceNamesByType.set(typeUrl, resourceNames);
+    };
     const addResource = (typeUrl: string, resourceName: string, timeout: number): void => {
+      addResourceName(typeUrl, resourceName);
       const resourceTimeouts = resourceTimeoutsByType.get(typeUrl) ?? new Map<string, number>();
       resourceTimeouts.set(resourceName, Math.max(resourceTimeouts.get(resourceName) ?? 0, timeout));
       resourceTimeoutsByType.set(typeUrl, resourceTimeouts);
     };
+    this.xdsEcdsWaitingResourceNames.clear();
     if (adsConfig?.cdsInitialFetchTimeoutMs !== undefined) {
       addResource(CDS_RESOURCE_TYPE_URL, '', adsConfig.cdsInitialFetchTimeoutMs);
     }
@@ -12956,6 +13181,17 @@ export class EnvoyProxy {
       addResource(EDS_RESOURCE_TYPE_URL, cluster.edsResourceName, cluster.edsInitialFetchTimeoutMs ?? 15_000);
     }
     for (const listener of this.config.listeners) {
+      if (listener.mode === 'udp') {
+        for (const filter of listener.udpProxy.sessionFilters) {
+          if (filter.kind !== 'discovery') continue;
+          addResourceName(ECDS_RESOURCE_TYPE_URL, filter.resourceName);
+          if (!filter.applyDefaultConfigWithoutWarming) {
+            this.xdsEcdsWaitingResourceNames.add(filter.resourceName);
+            addResource(ECDS_RESOURCE_TYPE_URL, filter.resourceName, filter.initialFetchTimeoutMs);
+          }
+        }
+        continue;
+      }
       if (listener.mode !== 'http') continue;
       const routeListeners = [listener, ...listenerFilterChains(listener),
         ...(listener.defaultFilterChain === undefined ? [] : [listener.defaultFilterChain])];
@@ -12987,7 +13223,7 @@ export class EnvoyProxy {
       if (layer.kind !== 'rtds' || layer.resourceName === undefined) continue;
       addResource(RTDS_RESOURCE_TYPE_URL, layer.resourceName, layer.initialFetchTimeoutMs ?? 15_000);
     }
-    if (adsConfig === undefined || resourceTimeoutsByType.size === 0) return Promise.resolve();
+    if (adsConfig === undefined || resourceNamesByType.size === 0) return Promise.resolve();
 
     this.xdsStopped = false;
     this.xdsSubscriptions.clear();
@@ -12997,10 +13233,10 @@ export class EnvoyProxy {
     this.xdsFrameChain = Promise.resolve();
     this.xdsReceiveBuffer = Buffer.alloc(0);
     this.xdsNodeSent = false;
-    for (const [typeUrl, resourceTimeouts] of resourceTimeoutsByType) {
+    for (const [typeUrl, subscribedNames] of resourceNamesByType) {
       const resourceNames = typeUrl === CDS_RESOURCE_TYPE_URL || typeUrl === LDS_RESOURCE_TYPE_URL || typeUrl === SRDS_RESOURCE_TYPE_URL
         ? []
-        : [...resourceTimeouts.keys()].sort();
+        : [...subscribedNames].sort();
       const resourceLocators = typeUrl === CDS_RESOURCE_TYPE_URL
         ? adsConfig.cdsResourcesLocator === undefined ? [] : [adsConfig.cdsResourcesLocator]
         : typeUrl === LDS_RESOURCE_TYPE_URL
@@ -13013,11 +13249,17 @@ export class EnvoyProxy {
         ...(resourceLocators.length === 0 ? {} : { resourceLocators }),
         versionInfo: '',
       });
+    }
+    for (const [typeUrl, resourceTimeouts] of resourceTimeoutsByType) {
       for (const [resourceName, timeout] of resourceTimeouts) {
         this.trackXdsInitialResource(typeUrl, resourceName, timeout);
       }
     }
     this.openXdsStream();
+    if (this.xdsInitialResources.size === 0) {
+      this.resolveXdsInitialFetch?.();
+      this.resolveXdsInitialFetch = undefined;
+    }
     return this.xdsInitialFetch;
   }
 
@@ -13036,7 +13278,12 @@ export class EnvoyProxy {
       addReference(cluster.upstreamTls?.validationSecret);
     }
     for (const listener of this.config.listeners) {
-      if (listener.mode === 'udp') continue;
+      if (listener.mode === 'udp') {
+        for (const reference of Object.values(listener.udpProxy.tunnelingConfig?.genericSecretConfigs ?? {})) {
+          addReference(reference);
+        }
+        continue;
+      }
       const chains = [listener, ...listenerFilterChains(listener),
         ...(listener.defaultFilterChain === undefined ? [] : [listener.defaultFilterChain])];
       for (const chain of chains) {
@@ -13076,6 +13323,9 @@ export class EnvoyProxy {
     for (const timer of this.xdsInitialTimers.values()) clearTimeout(timer);
     this.xdsInitialTimers.clear();
     this.xdsInitialResources.clear();
+    this.udpSessionFilterDiscoveredConfigs.clear();
+    this.configDumpEcdsFilters.clear();
+    this.xdsEcdsWaitingResourceNames.clear();
     for (const ttlState of this.xdsDeltaTtls.values()) clearTimeout(ttlState.timer);
     this.xdsDeltaTtls.clear();
     this.xdsDeltaResources.clear();
@@ -13542,6 +13792,8 @@ export class EnvoyProxy {
         await this.applyLdsDiscoveryResponse(response);
       } else if (response.typeUrl === SDS_RESOURCE_TYPE_URL) {
         await this.applySdsDiscoveryResponse(response, subscription);
+      } else if (response.typeUrl === ECDS_RESOURCE_TYPE_URL) {
+        this.applyEcdsDiscoveryResponse(response, subscription);
       } else if (response.typeUrl === RTDS_RESOURCE_TYPE_URL) {
         await this.applyRuntimeDiscoveryResponse(response, subscription);
       } else {
@@ -13712,6 +13964,8 @@ export class EnvoyProxy {
         await this.applyLdsDiscoveryResponse(snapshot);
       } else if (response.typeUrl === SDS_RESOURCE_TYPE_URL) {
         await this.applySdsDiscoveryResponse(snapshot, effectiveSubscription);
+      } else if (response.typeUrl === ECDS_RESOURCE_TYPE_URL) {
+        this.applyEcdsDiscoveryResponse(snapshot, effectiveSubscription);
       } else if (response.typeUrl === RTDS_RESOURCE_TYPE_URL) {
         await this.applyRuntimeDiscoveryResponse(snapshot, effectiveSubscription, true);
       } else if (response.typeUrl !== VHDS_RESOURCE_TYPE_URL) {
@@ -13767,6 +14021,11 @@ export class EnvoyProxy {
     }
     if (typeUrl === SRDS_RESOURCE_TYPE_URL) return parseXdsScopedRouteConfiguration(decodeScopedRouteConfiguration(value)).name;
     if (typeUrl === SDS_RESOURCE_TYPE_URL) return parseXdsSecret(decodeSecret(value), 0).name;
+    if (typeUrl === ECDS_RESOURCE_TYPE_URL) {
+      const name = decodeTypedExtensionConfig(value).name;
+      if (typeof name !== 'string') throw new ConfigurationError('TypedExtensionConfig.name is required');
+      return name;
+    }
     if (typeUrl === RTDS_RESOURCE_TYPE_URL) return decodeRuntime(value).name;
     throw new ConfigurationError(`DeltaDiscoveryResponse.type_url ${typeUrl} has no supported handler`);
   }
@@ -13808,6 +14067,76 @@ export class EnvoyProxy {
       nonce: '',
     };
     await this.applyXdsDeltaDiscoveryResponse(response, subscription);
+  }
+
+  private applyEcdsDiscoveryResponse(
+    response: ReturnType<typeof decodeDiscoveryResponse>,
+    subscription: XdsSubscriptionState,
+  ): void {
+    const requestedNames = new Set(subscription.resourceNames);
+    const seenNames = new Set<string>();
+    const discoveredConfigs = new Map<string, StaticUdpSessionFilterConfig>();
+    const configDumpSnapshots = new Map<string, ConfigDumpResourceSnapshot>();
+    const lastUpdated = new Date().toISOString();
+    for (const resource of response.resources) {
+      if (resource.typeUrl !== ECDS_RESOURCE_TYPE_URL) {
+        throw new ConfigurationError(`xDS resource type_url must be ${ECDS_RESOURCE_TYPE_URL}`);
+      }
+      const extension = decodeTypedExtensionConfig(resource.value);
+      const resourceName = extension.name as string;
+      const resourceAliases = resource.aliases ?? [];
+      if (seenNames.has(resourceName) || resourceAliases.some((alias) => seenNames.has(alias))) {
+        throw new ConfigurationError(`DiscoveryResponse contains duplicate ECDS resource ${resourceName}`);
+      }
+      seenNames.add(resourceName);
+      for (const alias of resourceAliases) seenNames.add(alias);
+      const matchedNames = new Set([resourceName, ...resourceAliases].filter((name) => requestedNames.has(name)));
+      if (matchedNames.size === 0) continue;
+
+      const configuredFilters = this.config.listeners.flatMap((listener) => listener.mode !== 'udp'
+        ? []
+        : listener.udpProxy.sessionFilters.filter((filter) =>
+          filter.kind === 'discovery' && matchedNames.has(filter.resourceName)));
+      if (configuredFilters.length === 0) continue;
+      const typedConfig = extension.typed_config as Record<string, unknown>;
+      const configTypeUrl = typedConfig['@type'] ?? typedConfig.type_url;
+      if (typeof configTypeUrl !== 'string' || configTypeUrl.length === 0) {
+        throw new ConfigurationError(`ECDS resource ${resourceName}.typed_config.type_url is required`);
+      }
+      if (configuredFilters.some((filter) =>
+        filter.kind === 'discovery' && !filter.typeUrls.includes(configTypeUrl))) {
+        throw new ConfigurationError(`ECDS resource ${resourceName} uses disallowed type URL ${configTypeUrl}`);
+      }
+      for (const filter of configuredFilters) {
+        if (filter.kind !== 'discovery') continue;
+        const parsedConfig = parseUdpSessionFilter({
+          name: filter.resourceName,
+          typed_config: extension.typed_config,
+        }, `ECDS resource ${resourceName}`);
+        if (parsedConfig.kind === 'discovery') {
+          throw new ConfigurationError(`ECDS resource ${resourceName} must contain a static UDP session-filter config`);
+        }
+        discoveredConfigs.set(filter.resourceName, parsedConfig);
+        configDumpSnapshots.set(filter.resourceName, {
+          resource: extension,
+          versionInfo: resource.versionInfo ?? response.versionInfo,
+          lastUpdated,
+        });
+      }
+    }
+
+    this.validateUdpProxyClusterReferences(this.config, discoveredConfigs);
+    this.udpSessionFilterDiscoveredConfigs.clear();
+    for (const [resourceName, config] of discoveredConfigs) {
+      this.udpSessionFilterDiscoveredConfigs.set(resourceName, config);
+    }
+    this.configDumpEcdsFilters.clear();
+    for (const [resourceName, snapshot] of configDumpSnapshots) {
+      this.configDumpEcdsFilters.set(resourceName, snapshot);
+    }
+    for (const resourceName of subscription.resourceNames) {
+      this.markXdsInitialResourceReady(ECDS_RESOURCE_TYPE_URL, resourceName);
+    }
   }
 
   private async applySdsDiscoveryResponse(
@@ -13956,11 +14285,7 @@ export class EnvoyProxy {
     const nextConfig = cloneConfigValue(this.config);
     nextConfig.clusters = [...staticClusters, ...dynamicClusters];
     validateClusterReferences(nextConfig.clusters, false, nextConfig.localClusterName);
-    validateUdpProxyClusters(
-      nextConfig.clusters,
-      nextConfig.listeners,
-      nextConfig.xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
-    );
+    this.validateUdpProxyClusterReferences(nextConfig);
     const clusterNames = new Set(nextConfig.clusters.map((cluster) => cluster.name));
     for (const listener of nextConfig.listeners) {
       if (listener.mode === 'tcp') {
@@ -14049,11 +14374,7 @@ export class EnvoyProxy {
         throw new ConfigurationError(`LDS resource ${listener.name} duplicates a static listener name`);
       }
     }
-    validateUdpProxyClusters(
-      this.config.clusters,
-      listeners,
-      this.config.xdsAds?.cdsInitialFetchTimeoutMs !== undefined,
-    );
+    this.validateUdpProxyClusterReferences({ ...this.config, listeners });
     const clusterNames = new Set(this.config.clusters.map((cluster) => cluster.name));
     for (const listener of listeners) {
       if (listener.mode === 'tcp') {
@@ -20143,12 +20464,17 @@ export class EnvoyProxy {
     };
     try {
       if (runtime.config.upstreamProtocol === 'HTTP1') {
+        // Node omits automatic chunking for some methods. Frame streamed bodies before headers flush.
+        const needsChunking = ['GET', 'HEAD', 'DELETE', 'OPTIONS', 'TRACE'].includes(method)
+          && traceOptions !== undefined && !traceOptions.tunnel
+          && firstHeaderValue(headers, 'content-length') === undefined
+          && requestHasBody(traceOptions.request, traceOptions.request.headers);
         const request = this.createHttp1UpstreamRequest(
           runtime,
           endpointIndex,
           method,
           path,
-          headers,
+          needsChunking ? { ...headers, 'transfer-encoding': 'chunked' } : headers,
           priority,
           false,
           proxyProtocolAddresses,
@@ -20439,10 +20765,23 @@ export class EnvoyProxy {
       session = undefined;
     }
     if (session === undefined) {
+      const sessionFilters: StaticUdpSessionFilterConfig[] = [];
+      for (const filter of config.sessionFilters) {
+        if (filter.kind !== 'discovery') {
+          sessionFilters.push(filter);
+          continue;
+        }
+        const discoveredConfig = this.udpSessionFilterDiscoveredConfigs.get(filter.resourceName);
+        if (discoveredConfig === undefined
+          && !filter.applyDefaultConfigWithoutWarming
+          && this.xdsInitialResources.has(this.xdsResourceKey(ECDS_RESOURCE_TYPE_URL, filter.resourceName))) {
+          return;
+        }
+        const resolvedConfig = discoveredConfig ?? filter.defaultConfig;
+        if (resolvedConfig === undefined) return;
+        sessionFilters.push(resolvedConfig);
+      }
       const downstreamAddress = downstream.address();
-      const extAuthzFilterEntries = config.sessionFilters.flatMap((filter, filterIndex) =>
-        filter.kind === 'ext_authz' ? [{ filter, filterIndex }] : [],
-      );
       const boundIp = typeof downstreamAddress === 'string' ? '' : downstreamAddress.address;
       const boundIsWildcard = ipAddressesEqual(boundIp, '0.0.0.0') || ipAddressesEqual(boundIp, '::');
       session = {
@@ -20463,35 +20802,33 @@ export class EnvoyProxy {
             downstreamLocalPort: downstreamAddress.port,
           }),
         upstreamSockets: new Map(),
-        sessionFilterChain: new UdpSessionFilterChain(config.sessionFilters),
-        ...(extAuthzFilterEntries.length === 0 ? {} : {
-          authorization: {
-            filters: extAuthzFilterEntries.map(({ filter }) => filter),
-            filterIndices: extAuthzFilterEntries.map(({ filterIndex }) => filterIndex),
+        sessionFilterChain: new UdpSessionFilterChain(sessionFilters),
+        ...(sessionFilters.length === 0 ? {} : {
+          initialization: {
+            filters: sessionFilters,
             nextFilterIndex: 0,
-            activeFilter: extAuthzFilterEntries[0]!.filter,
-            activeFilterIndex: extAuthzFilterEntries[0]!.filterIndex,
-            status: 'pending',
+            activeFilterIndex: -1,
+            status: 'allowed',
             bufferedDatagrams: [],
             bufferedBytes: 0,
-          } satisfies UdpSessionAuthorization,
+          } satisfies UdpSessionInitialization,
         }),
         lastActivityAt: now,
       };
       sessions.set(key, session);
       this.incrementCounter(`${statsPrefix}.downstream_sess_total`);
       this.scheduleUdpAccessLogFlush(listener, sessions, session);
-      if (session.authorization !== undefined) {
-        void this.runUdpSessionAuthorization(listener, downstream, sessions, session);
+      if (session.initialization !== undefined) {
+        void this.runUdpSessionInitialization(listener, downstream, sessions, session);
       }
     }
     session.downstreamBytesReceived += message.length;
     this.touchUdpProxySession(listener, sessions, session);
-    if (session.authorization?.status === 'pending') {
-      this.bufferUdpSessionAuthorizationDatagram(listener, session, message);
+    if (session.initialization?.status === 'pending') {
+      this.bufferUdpSessionInitializationDatagram(listener, session, message);
       return;
     }
-    if (session.authorization?.status === 'denied') return;
+    if (session.initialization?.status === 'denied') return;
     const outgoingDatagrams = session.sessionFilterChain.onDownstreamDatagram(message);
     this.forwardUdpSessionDatagrams(listener, downstream, sessions, session, outgoingDatagrams);
   }
@@ -20556,17 +20893,39 @@ export class EnvoyProxy {
 
     let selected = config.usePerPacketLoadBalancing ? undefined : session.selectedEndpoint;
     if (selected === undefined) {
-      selected = this.selectUdpUpstream(clusterName, listener, remote, config.tunnelingConfig !== undefined);
-      if (selected === undefined) {
-        this.incrementCounter(`cluster.${clusterName}.upstream_cx_none_healthy`);
-        return;
+      const routeRuntime = this.clusters.get(clusterName);
+      if (routeRuntime?.sourceConfig.discoveryType === 'DYNAMIC_FORWARD_PROXY') {
+        const target = session.dynamicForwardProxyTarget;
+        if (target !== undefined && target.address === undefined
+          && routeRuntime.config.dynamicForwardProxyDnsCache !== undefined) {
+          const refreshedAddress = this.getDynamicForwardProxyDnsCache(
+            routeRuntime.config.dynamicForwardProxyDnsCache,
+          ).resolveAddress(target.hostname, target.port);
+          if (typeof refreshedAddress === 'string') target.address = refreshedAddress;
+        }
+        if (target?.address === undefined) {
+          this.incrementCounter(`cluster.${clusterName}.upstream_cx_none_healthy`);
+          this.expireUdpProxySession(listener, sessions, session, false);
+          return;
+        }
+        selected = {
+          runtime: routeRuntime,
+          endpointIndex: 0,
+          endpoint: { kind: 'socket_address', host: target.address, port: target.port },
+        };
+      } else {
+        selected = this.selectUdpUpstream(clusterName, listener, remote, config.tunnelingConfig !== undefined);
+        if (selected === undefined) {
+          this.incrementCounter(`cluster.${clusterName}.upstream_cx_none_healthy`);
+          return;
+        }
+        const endpoint = selected.runtime.config.endpoints[selected.endpointIndex];
+        if (endpoint === undefined || (config.tunnelingConfig === undefined && endpoint.kind !== 'socket_address')) {
+          this.incrementCounter(`${statsPrefix}.downstream_sess_no_route`);
+          return;
+        }
+        selected = { ...selected, endpoint: { ...endpoint } };
       }
-      const endpoint = selected.runtime.config.endpoints[selected.endpointIndex];
-      if (endpoint === undefined || (config.tunnelingConfig === undefined && endpoint.kind !== 'socket_address')) {
-        this.incrementCounter(`${statsPrefix}.downstream_sess_no_route`);
-        return;
-      }
-      selected = { ...selected, endpoint: { ...endpoint } };
       if (!config.usePerPacketLoadBalancing) session.selectedEndpoint = selected;
     }
     const endpoint = selected.endpoint;
@@ -20602,122 +20961,167 @@ export class EnvoyProxy {
     }
   }
 
-  private bufferUdpSessionAuthorizationDatagram(
+  private bufferUdpSessionInitializationDatagram(
     listener: UdpListener,
     session: UdpProxySession,
     datagram: Buffer,
   ): void {
-    const authorization = session.authorization;
-    if (authorization === undefined || authorization.status !== 'pending') return;
-    const config = authorization.activeFilter;
+    const initialization = session.initialization;
+    const config = initialization?.activeFilter;
+    if (initialization === undefined || initialization.status !== 'pending' || config === undefined) return;
     if (!config.bufferEnabled) return;
     const datagramSize = session.sessionFilterChain.downstreamDatagramSizeBeforeFilter(
       datagram,
-      authorization.activeFilterIndex,
+      initialization.activeFilterIndex,
     );
-    if (authorization.bufferedDatagrams.length >= config.maxBufferedDatagrams
-      || authorization.bufferedBytes + datagramSize > config.maxBufferedBytes) {
-      this.incrementCounter(`udp.session.ext_authz.${config.statPrefix}.buffer_overflow`);
+    if (initialization.bufferedDatagrams.length >= config.maxBufferedDatagrams
+      || initialization.bufferedBytes + datagramSize > config.maxBufferedBytes) {
+      this.incrementCounter(this.udpSessionBufferOverflowStat(config));
       return;
     }
-    authorization.bufferedDatagrams.push(Buffer.from(datagram));
-    authorization.bufferedBytes += datagramSize;
+    initialization.bufferedDatagrams.push(Buffer.from(datagram));
+    initialization.bufferedBytes += datagramSize;
   }
 
-  private retainUdpAuthorizationBuffer(
-    authorization: UdpSessionAuthorization,
-    config: UdpExtAuthzFilterConfig,
+  private udpSessionBufferOverflowStat(
+    config: UdpExtAuthzFilterConfig | UdpDynamicForwardProxyFilterConfig,
+  ): string {
+    return config.kind === 'ext_authz'
+      ? `udp.session.ext_authz.${config.statPrefix}.buffer_overflow`
+      : `udp.session.dynamic_forward_proxy.${config.statPrefix}.buffer_overflow`;
+  }
+
+  private retainUdpSessionInitializationBuffer(
+    initialization: UdpSessionInitialization,
+    config: UdpExtAuthzFilterConfig | UdpDynamicForwardProxyFilterConfig,
     sessionFilterChain: UdpSessionFilterChain,
     filterIndex: number,
   ): void {
     if (!config.bufferEnabled) {
-      authorization.bufferedDatagrams = [];
-      authorization.bufferedBytes = 0;
+      initialization.bufferedDatagrams = [];
+      initialization.bufferedBytes = 0;
       return;
     }
     const retained: Buffer[] = [];
     let retainedBytes = 0;
-    for (const datagram of authorization.bufferedDatagrams) {
+    for (const datagram of initialization.bufferedDatagrams) {
       const datagramSize = sessionFilterChain.downstreamDatagramSizeBeforeFilter(datagram, filterIndex);
       if (retained.length >= config.maxBufferedDatagrams
         || retainedBytes + datagramSize > config.maxBufferedBytes) {
-        this.incrementCounter(`udp.session.ext_authz.${config.statPrefix}.buffer_overflow`);
+        this.incrementCounter(this.udpSessionBufferOverflowStat(config));
         continue;
       }
       retained.push(datagram);
       retainedBytes += datagramSize;
     }
-    authorization.bufferedDatagrams = retained;
-    authorization.bufferedBytes = retainedBytes;
+    initialization.bufferedDatagrams = retained;
+    initialization.bufferedBytes = retainedBytes;
   }
 
-  private async runUdpSessionAuthorization(
+  private async runUdpSessionInitialization(
     listener: UdpListener,
     downstream: DgramSocket,
     sessions: Map<string, UdpProxySession>,
     session: UdpProxySession,
   ): Promise<void> {
-    const authorization = session.authorization;
-    if (authorization === undefined) return;
-    while (authorization.nextFilterIndex < authorization.filters.length) {
-      const config = authorization.filters[authorization.nextFilterIndex]!;
-      authorization.activeFilter = config;
-      const statsPrefix = `udp.session.ext_authz.${config.statPrefix}`;
-      this.incrementCounter(`${statsPrefix}.total`);
-      this.incrementCounter(`${statsPrefix}.active`);
-      let response: ExtAuthzCheckResponse | undefined;
-      let failed = false;
-      try {
-        response = await this.sendUdpExtAuthzCheck(config, session);
-      } catch {
-        failed = true;
-      } finally {
-        this.incrementCounter(`${statsPrefix}.active`, -1);
-      }
-      if (sessions.get(session.key) !== session) return;
+    const initialization = session.initialization;
+    if (initialization === undefined) return;
+    while (initialization.nextFilterIndex < initialization.filters.length) {
+      const filterIndex = initialization.nextFilterIndex;
+      const config = initialization.filters[filterIndex]!;
+      initialization.nextFilterIndex += 1;
+      session.sessionFilterChain.onNewSession(filterIndex);
 
-      if (failed || response?.error === true) {
-        this.incrementCounter(`${statsPrefix}.error`);
-        if (!config.failureModeAllow) {
-          authorization.status = 'denied';
-          authorization.bufferedDatagrams = [];
-          authorization.bufferedBytes = 0;
+      if (config.kind === 'ext_authz') {
+        initialization.activeFilter = config;
+        initialization.activeFilterIndex = filterIndex;
+        this.retainUdpSessionInitializationBuffer(initialization, config, session.sessionFilterChain, filterIndex);
+        initialization.status = 'pending';
+        const statsPrefix = `udp.session.ext_authz.${config.statPrefix}`;
+        this.incrementCounter(`${statsPrefix}.total`);
+        this.incrementCounter(`${statsPrefix}.active`);
+        let response: ExtAuthzCheckResponse | undefined;
+        let failed = false;
+        try {
+          response = await this.sendUdpExtAuthzCheck(config, session);
+        } catch {
+          failed = true;
+        } finally {
+          this.incrementCounter(`${statsPrefix}.active`, -1);
+        }
+        if (sessions.get(session.key) !== session) return;
+
+        if (failed || response?.error === true) {
+          this.incrementCounter(`${statsPrefix}.error`);
+          if (!config.failureModeAllow) {
+            initialization.status = 'denied';
+            initialization.bufferedDatagrams = [];
+            initialization.bufferedBytes = 0;
+            this.expireUdpProxySession(listener, sessions, session, false);
+            return;
+          }
+          this.incrementCounter(`${statsPrefix}.failure_mode_allowed`);
+        } else if (response?.allowed !== true) {
+          this.incrementCounter(`${statsPrefix}.denied`);
+          initialization.status = 'denied';
+          initialization.bufferedDatagrams = [];
+          initialization.bufferedBytes = 0;
           this.expireUdpProxySession(listener, sessions, session, false);
           return;
+        } else {
+          this.incrementCounter(`${statsPrefix}.ok`);
         }
-        this.incrementCounter(`${statsPrefix}.failure_mode_allowed`);
-      } else if (response?.allowed !== true) {
-        this.incrementCounter(`${statsPrefix}.denied`);
-        authorization.status = 'denied';
-        authorization.bufferedDatagrams = [];
-        authorization.bufferedBytes = 0;
-        this.expireUdpProxySession(listener, sessions, session, false);
-        return;
-      } else {
-        this.incrementCounter(`${statsPrefix}.ok`);
-      }
-
-      authorization.nextFilterIndex += 1;
-      const nextFilter = authorization.filters[authorization.nextFilterIndex];
-      const nextFilterIndex = authorization.filterIndices[authorization.nextFilterIndex];
-      if (nextFilter !== undefined) {
-        if (nextFilterIndex === undefined) throw new Error('UDP authorization filter order is inconsistent');
-        authorization.activeFilter = nextFilter;
-        authorization.activeFilterIndex = nextFilterIndex;
-        this.retainUdpAuthorizationBuffer(authorization, nextFilter, session.sessionFilterChain, nextFilterIndex);
+        initialization.status = 'allowed';
         continue;
       }
 
-      authorization.status = 'allowed';
-      authorization.bufferedBytes = 0;
-      for (const datagram of authorization.bufferedDatagrams.splice(0)) {
-        if (sessions.get(session.key) !== session) return;
-        const outgoing = session.sessionFilterChain.onDownstreamDatagram(datagram);
-        this.forwardUdpSessionDatagrams(listener, downstream, sessions, session, outgoing);
+      if (config.kind !== 'dynamic_forward_proxy') continue;
+      const hostValue = session.sessionFilterChain.getFilterState('envoy.upstream.dynamic_host');
+      if (typeof hostValue !== 'string' || hostValue.trim() === '') continue;
+      const rawPort = session.sessionFilterChain.getFilterState('envoy.upstream.dynamic_port');
+      if (typeof rawPort !== 'number' || !Number.isInteger(rawPort)) {
+        initialization.status = 'denied';
+        initialization.bufferedDatagrams = [];
+        initialization.bufferedBytes = 0;
+        this.expireUdpProxySession(listener, sessions, session, false);
+        return;
       }
-      return;
+      const port = rawPort;
+      if (port < 1 || port > 65_535) {
+        initialization.status = 'denied';
+        initialization.bufferedDatagrams = [];
+        initialization.bufferedBytes = 0;
+        this.expireUdpProxySession(listener, sessions, session, false);
+        return;
+      }
+      initialization.activeFilter = config;
+      initialization.activeFilterIndex = filterIndex;
+      const cache = this.getDynamicForwardProxyDnsCache(config.dnsCacheConfig);
+      let address: string | undefined;
+      const resolution = cache.resolveAddress(hostValue, port);
+      if (resolution instanceof Promise) {
+        this.retainUdpSessionInitializationBuffer(initialization, config, session.sessionFilterChain, filterIndex);
+        initialization.status = 'pending';
+        try {
+          address = await resolution;
+        } catch {
+          address = undefined;
+        }
+      } else {
+        address = resolution;
+      }
+      if (sessions.get(session.key) !== session) return;
+      session.dynamicForwardProxyTarget = { hostname: hostValue, port, ...(address === undefined ? {} : { address }) };
+      initialization.status = 'allowed';
     }
-    authorization.status = 'allowed';
+    initialization.activeFilter = undefined;
+    initialization.status = 'allowed';
+    initialization.bufferedBytes = 0;
+    for (const datagram of initialization.bufferedDatagrams.splice(0)) {
+      if (sessions.get(session.key) !== session) return;
+      const outgoing = session.sessionFilterChain.onDownstreamDatagram(datagram);
+      this.forwardUdpSessionDatagrams(listener, downstream, sessions, session, outgoing);
+    }
   }
 
   private sendUdpExtAuthzCheck(
@@ -20935,10 +21339,56 @@ export class EnvoyProxy {
     sessions: Map<string, UdpProxySession>,
     session: UdpProxySession,
     tunnel: UdpHttp2Tunnel,
+    prepared?: { attemptId: number; fileContents: ReadonlyMap<string, string> },
   ): void {
     if (tunnel.released || sessions.get(session.key) !== session) return;
-    const attemptId = ++tunnel.attemptId;
-    tunnel.attempts += 1;
+    const attemptId = prepared?.attemptId ?? ++tunnel.attemptId;
+    if (prepared !== undefined && tunnel.attemptId !== prepared.attemptId) return;
+    if (prepared === undefined) tunnel.attempts += 1;
+    const config = listener.udpProxy.tunnelingConfig;
+    if (config === undefined) {
+      this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId);
+      return;
+    }
+    const formatterCommands = new Set<string>();
+    if (config.formatters.includes('envoy.formatter.file_content')) formatterCommands.add('FILE_CONTENT');
+    if (config.formatters.includes('envoy.formatter.req_without_query')) formatterCommands.add('REQ_WITHOUT_QUERY');
+    if (config.formatters.includes('envoy.formatter.metadata')) formatterCommands.add('METADATA');
+    if (config.formatters.includes('envoy.formatter.generic_secret')) formatterCommands.add('SECRET');
+    formatterCommands.add('CEL');
+    formatterCommands.add('TYPED_CEL');
+    if (prepared === undefined) {
+      const filePaths = udpTunnelFileContentPaths(config.headersToAdd);
+      if (filePaths.size > 0) {
+        void readUdpTunnelFileContents(filePaths).then((loadedFileContents) => {
+          for (const [filePath, content] of loadedFileContents) {
+            this.udpTunnelFormatterFileContents.set(filePath, content);
+          }
+          const fileContents = new Map<string, string>();
+          for (const filePath of filePaths) {
+            if (this.udpTunnelFormatterFileContents.has(filePath)) {
+              fileContents.set(filePath, this.udpTunnelFormatterFileContents.get(filePath)!);
+            }
+          }
+          if (fileContents.size !== filePaths.size) {
+            this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId);
+            return;
+          }
+          this.openUdpHttp2TunnelAttempt(
+            listener,
+            downstream,
+            sessions,
+            session,
+            tunnel,
+            { attemptId, fileContents },
+          );
+        }).catch(() => {
+          this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId);
+        });
+        return;
+      }
+    }
+    const fileContents = prepared?.fileContents ?? new Map<string, string>();
     const managedSession = this.upstreamHttp2Session(
       tunnel.runtime,
       tunnel.endpointIndex,
@@ -20963,11 +21413,21 @@ export class EnvoyProxy {
     tunnel.ready = false;
     tunnel.canSend = true;
 
-    const config = listener.udpProxy.tunnelingConfig;
-    if (config === undefined) {
-      this.failUdpHttp2TunnelAttempt(listener, downstream, sessions, session, tunnel, attemptId);
-      return;
+    const filterStateValues = session.sessionFilterChain.getFilterStateSnapshot();
+    const celAttributeValues = new Map<string, unknown>([
+      ['source', { address: session.remoteAddress, port: BigInt(session.remotePort) }],
+      ['connection', { mtls: false }],
+      ['metadata', {}],
+      ['filter_state', filterStateValues],
+    ]);
+    if (session.downstreamLocalAddress !== undefined && session.downstreamLocalPort !== undefined) {
+      celAttributeValues.set('destination', {
+        address: session.downstreamLocalAddress,
+        port: BigInt(session.downstreamLocalPort),
+      });
     }
+    const celAttributes = toCelFormatterAttributes(celAttributeValues);
+    const celRuntimes = udpTunnelCelFormatterRuntimes(config);
     const formatterContext: HeaderMutationFormatterContext = {
       downstreamRemote: { address: session.remoteAddress, port: session.remotePort },
       ...(session.downstreamLocalAddress === undefined && session.downstreamLocalPort === undefined
@@ -20975,6 +21435,14 @@ export class EnvoyProxy {
         : { downstreamLocal: { address: session.downstreamLocalAddress, port: session.downstreamLocalPort } }),
       missingValueFallback: '-',
       unknownFormatterValuesAreEmpty: true,
+      formatterCommands,
+      fileContents,
+      filterState: new Map([...filterStateValues].map(([key, value]) => [key, String(value)])),
+      celFormatter: (expression) => celRuntimes.defaultRuntime.evaluate(expression, celAttributes),
+      secretValues: new Map(Object.entries(config.genericSecretConfigs).flatMap(([lookupName, reference]) => {
+        const value = this.genericCredentialValues.get(reference.name)?.toString('utf8');
+        return value === undefined ? [] : [[lookupName, value]];
+      })),
     };
     const proxyHost = formatHeaderMutationTemplate(config.proxyHost, formatterContext);
     const authority = config.proxyPort === undefined ? proxyHost : `${proxyHost}:${config.proxyPort}`;
@@ -20989,9 +21457,14 @@ export class EnvoyProxy {
       ':authority': authority,
       ...(config.usePost ? {} : { ':protocol': 'connect-udp', 'capsule-protocol': '?1' }),
     };
+    const headerFormatterContext: HeaderMutationFormatterContext = {
+      ...formatterContext,
+      requestHeaders: headers,
+      celFormatter: (expression) => celRuntimes.configuredRuntime.evaluate(expression, celAttributes),
+    };
     for (const addition of config.headersToAdd) {
       const value = addition.formatValue
-        ? formatHeaderMutationTemplate(addition.value, formatterContext)
+        ? formatHeaderMutationTemplate(addition.value, headerFormatterContext)
         : addition.value;
       applyOrderedHeaderAddition(headers, { ...addition, value });
     }
@@ -21170,7 +21643,9 @@ export class EnvoyProxy {
   ): UdpUpstreamSocket | undefined {
     const config = listener.udpProxy;
     const statsPrefix = `udp.${config.statPrefix}`;
-    const hostConnectionKey = endpointHostConnectionKey(runtime, endpointIndex);
+    const hostConnectionKey = runtime.sourceConfig.discoveryType === 'DYNAMIC_FORWARD_PROXY'
+      ? `dynamic-forward-proxy\u0000${endpoint.host}\u0000${endpoint.port}`
+      : endpointHostConnectionKey(runtime, endpointIndex);
     const activeConnections = runtime.tcpActiveConnectionsByPriority.DEFAULT
       + totalAgentSocketCount(runtimeHttp1Agent(runtime, 'DEFAULT'))
       + totalHttp2SessionCount(runtime.http2Sessions, 'DEFAULT');

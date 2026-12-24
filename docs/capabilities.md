@@ -293,12 +293,17 @@
   supported. File access logs support text and JSON formats with final and
   periodic session records. Sessions use the remote source address and port
   within their listener socket. Linux transparent source binding is available
-  with `use_original_src_ip` when the process has `CAP_NET_ADMIN`. Static HTTP
-  capsule session filters transform UDP datagrams in both directions. UDP
-  session external authorization checks source and destination addresses with
-  gRPC before forwarding and can retain bounded pending datagrams. UDP tunneling
-  uses pooled HTTP/2 CONNECT-UDP or POST streams with retry settings, bounded
-  buffering, request headers, and tunnel-connected access-log flushing.
+  with `use_original_src_ip` when the process has `CAP_NET_ADMIN`. HTTP capsule
+  session filters transform UDP datagrams in both directions. UDP session
+  filters support ECDS updates over shared ADS SotW and Delta streams, with
+  defaults and per-session update snapshots. UDP session external authorization
+  checks source and destination addresses with gRPC before forwarding and can
+  retain bounded pending datagrams. UDP Dynamic Forward Proxy uses typed host
+  and port filter state, shared named DNS caches, address-family selection,
+  cached refresh, and bounded DNS-pending buffers. UDP tunneling uses pooled
+  HTTP/2 CONNECT-UDP or POST streams with retry settings, bounded buffering,
+  request headers with CEL, file-content, query-free request-header, metadata,
+  and generic-secret formatters, and tunnel-connected access-log flushing.
 - Envoy `pipe` addresses for listeners, admin endpoints, and static or EDS
   upstreams, including filesystem permissions, Linux abstract paths, TLS,
   HTTP/1, HTTP/2, TCP proxying, and active health checks.

@@ -2,10 +2,11 @@
 
 The proxy supports Envoy v1.40.2 CDS clusters, LDS listeners, RDS route
 configurations with on-demand VHDS virtual hosts, EDS endpoint assignments, TLS
-secrets, and RTDS runtime layers delivered through State-of-the-World and Delta
-updates over the Aggregated Discovery Service. Global load reporting uses a
-bootstrap LRS gRPC source, and a static HTTP/2 cluster connects to the management
-server.
+secrets, RTDS runtime layers, and UDP session-filter ECDS resources delivered
+through State-of-the-World and Delta updates over the Aggregated Discovery
+Service. UDP ECDS supports HTTP capsule, external authorization, and Dynamic
+Forward Proxy filters. Global load reporting uses a bootstrap LRS gRPC source,
+and a static HTTP/2 cluster connects to the management server.
 
 ## Bootstrap configuration
 

@@ -108,6 +108,8 @@ The static `envoy.filters.udp.session.http_capsule` filter encodes downstream UD
 
 Configure `tunneling_config` to send UDP sessions through an HTTP/2 proxy using the CONNECT-UDP protocol. The selected upstream cluster uses HTTP/2, and each UDP session receives its own extended CONNECT stream on the shared upstream HTTP/2 connection.
 
+Tunnel request headers support Envoy's CEL, file-content, query-free request-header, metadata, and generic-secret formatter extensions. Use `%CEL(expression)%` or `%TYPED_CEL(expression)%` for source and destination addresses, connection state, metadata, and filter state. The CEL runtime provides standard expressions and string predicates, while string conversion, concatenation, and additional string functions can be enabled in `cel_config`. Use `%FILE_CONTENT(path)%`, `%REQ_WITHOUT_QUERY(header?fallback)%`, `%METADATA(...)%`, or `%SECRET(name)%` for the other formatter extensions. A configured file is loaded during startup and refreshed asynchronously as each tunnel opens, so updates are reflected in subsequent UDP sessions. Its latest successful contents remain available when a later refresh cannot read the file. Generic secrets can come from static bootstrap secrets or rotate through ADS/SDS.
+
 ```yaml
 session_filters:
   - name: envoy.filters.udp.session.http_capsule
@@ -126,13 +128,48 @@ tunneling_config:
   buffer_options:
     max_buffered_datagrams: 512
     max_buffered_bytes: 65536
+  formatters:
+    - name: envoy.formatter.cel
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.formatter.cel.v3.Cel
+        cel_config:
+          enable_string_conversion: true
+          enable_string_concat: true
+          enable_string_functions: true
+    - name: envoy.formatter.file_content
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.formatter.file_content.v3.FileContent
+    - name: envoy.formatter.req_without_query
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery
+    - name: envoy.formatter.generic_secret
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.formatter.generic_secret.v3.GenericSecret
+        secret_configs:
+          workload-token:
+            name: workload-token
+            sds_config:
+              ads: {}
   headers_to_add:
     - header:
         key: x-downstream-address
         value: '%DOWNSTREAM_REMOTE_ADDRESS%'
+    - header:
+        key: x-session-address
+        value: '%CEL(source.address + ":" + string(source.port))%'
+    - header:
+        key: x-request-path
+        value: '%REQ_WITHOUT_QUERY(:path)%'
+    - header:
+        key: x-workload-token
+        value: '%SECRET(workload-token)%'
 access_log_options:
   flush_access_log_on_tunnel_connected: true
 ```
+
+For a static generic secret, set `secret_configs.<lookup>.name` to a
+`static_resources.secrets[].name` value with a `generic_secret.secret` data source.
+An ADS-backed `sds_config` enables secret rotation for new UDP tunnel sessions.
 
 Enable HTTP/2 on the selected cluster with the common HTTP protocol extension.
 
@@ -180,6 +217,107 @@ session_filters:
 Add an `authz` cluster with `http2_protocol_options` and the authorization service endpoint. When the service allows a session, buffered datagrams are replayed in order. A denied check closes the session. Set `failure_mode_allow: true` to forward traffic after an authorization service error.
 
 `buffer_options` keeps datagrams received while a check is pending. Its limits apply to each session. Without this block, datagrams received during the check are not retained. Each configured authorization filter runs in order before the session forwards traffic. The filter records `total`, `active`, `ok`, `denied`, `error`, `failure_mode_allowed`, and `buffer_overflow` counters under `udp.session.ext_authz.<stat_prefix>`.
+
+## UDP Dynamic Forward Proxy
+
+Dynamic Forward Proxy routes UDP sessions to a host and port in filter state.
+The `envoy.filters.udp.session.dynamic_forward_proxy` filter reads the string
+`envoy.upstream.dynamic_host` and the uint32 `envoy.upstream.dynamic_port`
+values. Place a filter-state producer before it in the session-filter chain.
+The included `envoy.typescript.filters.udp.session.set_filter_state` extension
+sets constant string and uint32 values when a session starts.
+
+Configure the same named `dns_cache_config` on the DFP filter and cluster. This
+shares DNS results and applies one cache policy to the filter and upstream
+cluster.
+
+```yaml
+session_filters:
+  - name: envoy.typescript.filters.udp.session.set_filter_state
+    typed_config:
+      "@type": type.googleapis.com/envoy.typescript.extensions.filters.udp.session.set_filter_state.v1.Config
+      values:
+        - key: envoy.upstream.dynamic_host
+          string_value: service.example.test
+        - key: envoy.upstream.dynamic_port
+          uint32_value: 9000
+  - name: envoy.filters.udp.session.dynamic_forward_proxy
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig
+      stat_prefix: service
+      dns_cache_config:
+        name: udp_service_cache
+        dns_lookup_family: V4_PREFERRED
+        dns_refresh_rate: 60s
+        dns_min_refresh_rate: 5s
+        host_ttl: 5m
+        max_hosts: { value: 1024 }
+      buffer_options:
+        max_buffered_datagrams: { value: 1024 }
+        max_buffered_bytes: { value: 16384 }
+clusters:
+  - name: dynamic_udp
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.dynamic_forward_proxy
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+        dns_cache_config:
+          name: udp_service_cache
+          dns_lookup_family: V4_PREFERRED
+          dns_refresh_rate: 60s
+          dns_min_refresh_rate: 5s
+          host_ttl: 5m
+          max_hosts: { value: 1024 }
+```
+
+Set the UDP listener `cluster` or matcher route to `dynamic_udp`. A DNS cache
+lookup follows `dns_lookup_family`, `dns_refresh_rate`, `dns_min_refresh_rate`,
+`host_ttl`, `max_hosts`, `dns_query_timeout`, and the pending-request circuit
+breaker. The system resolver provides the address list. `AUTO` follows system
+resolver ordering, while family-specific settings select matching addresses.
+The proxy selects resolved addresses across new sessions and keeps an
+established session on its selected target.
+
+`buffer_options` retains datagrams while a new DNS lookup is pending. When the
+block is present, its defaults are 1024 datagrams and 16 KiB per session. The
+`buffer_overflow` counter is available under
+`udp.session.dynamic_forward_proxy.<stat_prefix>`.
+
+## UDP session-filter discovery
+
+HTTP capsule, external authorization, and Dynamic Forward Proxy session filters
+can receive their filter configuration through ECDS on the bootstrap ADS
+stream. The filter `name` is the ECDS resource name, and `type_urls` lists the
+filter configuration type.
+
+```yaml
+session_filters:
+  - name: envoy.filters.udp.session.ext_authz
+    config_discovery:
+      config_source:
+        ads: {}
+        resource_api_version: V3
+        initial_fetch_timeout: 15s
+      default_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig
+        stat_prefix: dns_policy
+        grpc_service:
+          envoy_grpc:
+            cluster_name: authz
+          timeout: 500ms
+        buffer_options: {}
+      apply_default_config_without_warming: true
+      type_urls:
+        - type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig
+```
+
+`default_config` supplies the initial filter behavior after an unsuccessful
+initial delivery or timeout. Setting
+`apply_default_config_without_warming: true` makes it available immediately
+while the ECDS response is pending. SotW and Delta ADS updates are supported.
+A delivered configuration applies to newly created UDP sessions, and existing
+sessions keep their filter chain configuration.
 
 ## Original source address
 

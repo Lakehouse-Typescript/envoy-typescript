@@ -344,6 +344,62 @@ test('applies terminal field masks and resource name filters to configuration en
   });
 });
 
+test('includes loaded ECDS filters in the Envoy ECDS config dump shape', () => {
+  const dynamicEcdsFilters = [{
+    resource: {
+      name: 'envoy.filters.udp.session.ext_authz',
+      typed_config: {
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.session.ext_authz.v3.ExtAuthz',
+        fail_open: true,
+      },
+    },
+    versionInfo: 'ecds-v3',
+    lastUpdated: '2026-12-20T00:00:03.000Z',
+  }];
+  const state = {
+    bootstrap: { static_resources: { clusters: [], listeners: [] } },
+    bootstrapLastUpdated: '2026-12-20T00:00:00.000Z',
+    dynamicClusters: [],
+    dynamicListeners: [],
+    dynamicRoutes: [],
+    dynamicEndpoints: [],
+    dynamicEcdsFilters,
+    cdsVersionInfo: '',
+    ldsVersionInfo: '',
+    rdsVersionInfo: '',
+  };
+
+  const dump = createConfigDump(state, new URLSearchParams());
+  const ecds = dump.configs.find((config) =>
+    config['@type'] === 'type.googleapis.com/envoy.admin.v3.EcdsConfigDump');
+  assert.deepEqual(ecds, {
+    '@type': 'type.googleapis.com/envoy.admin.v3.EcdsConfigDump',
+    ecds_filters: [{
+      version_info: 'ecds-v3',
+      ecds_filter: {
+        name: 'envoy.filters.udp.session.ext_authz',
+        typed_config: {
+          '@type': 'type.googleapis.com/envoy.extensions.filters.udp.session.ext_authz.v3.ExtAuthz',
+          fail_open: true,
+        },
+        '@type': 'type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig',
+      },
+      last_updated: '2026-12-20T00:00:03.000Z',
+    }],
+  });
+
+  const filtered = createConfigDump(state, new URLSearchParams(
+    'resource=ecds_filters&mask=ecds_filter.name&name_regex=^envoy\\.filters\\.udp\\.session\\.ext_authz$',
+  ));
+  assert.deepEqual(filtered.configs, [{
+    '@type': 'type.googleapis.com/envoy.admin.v3.EcdsConfigDump.EcdsFilterConfig',
+    ecds_filter: {
+      '@type': 'type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig',
+      name: 'envoy.filters.udp.session.ext_authz',
+    },
+  }]);
+});
+
 test('returns typed resource entries directly and preserves empty resource results', () => {
   const emptyDump = createConfigDump({
     bootstrap: { static_resources: { clusters: [], listeners: [] } },

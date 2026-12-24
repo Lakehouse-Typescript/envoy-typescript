@@ -22,6 +22,7 @@ export interface ConfigDumpState {
   dynamicScopedRoutes?: readonly ConfigDumpScopedRoutesSnapshot[];
   dynamicEndpoints: readonly ConfigDumpResourceSnapshot[];
   dynamicSecrets?: readonly ConfigDumpResourceSnapshot[];
+  dynamicEcdsFilters?: readonly ConfigDumpResourceSnapshot[];
   cdsVersionInfo: string;
   ldsVersionInfo: string;
   rdsVersionInfo: string;
@@ -33,6 +34,8 @@ const typeUrls = {
   clusters: 'type.googleapis.com/envoy.admin.v3.ClustersConfigDump',
   endpoint: 'type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment',
   endpoints: 'type.googleapis.com/envoy.admin.v3.EndpointsConfigDump',
+  ecds: 'type.googleapis.com/envoy.admin.v3.EcdsConfigDump',
+  extensionConfig: 'type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig',
   listener: 'type.googleapis.com/envoy.config.listener.v3.Listener',
   listeners: 'type.googleapis.com/envoy.admin.v3.ListenersConfigDump',
   routes: 'type.googleapis.com/envoy.admin.v3.RoutesConfigDump',
@@ -57,6 +60,7 @@ const resourceTypeUrls = new Map<string, string>([
   ['static_secrets', 'type.googleapis.com/envoy.admin.v3.SecretsConfigDump.StaticSecret'],
   ['dynamic_active_secrets', 'type.googleapis.com/envoy.admin.v3.SecretsConfigDump.DynamicSecret'],
   ['dynamic_warming_secrets', 'type.googleapis.com/envoy.admin.v3.SecretsConfigDump.DynamicSecret'],
+  ['ecds_filters', 'type.googleapis.com/envoy.admin.v3.EcdsConfigDump.EcdsFilterConfig'],
 ]);
 
 const resourceFields = new Set(resourceTypeUrls.keys());
@@ -68,6 +72,7 @@ const resourceFieldsByType = new Map<unknown, readonly string[]>([
   [typeUrls.routes, ['static_route_configs', 'dynamic_route_configs']],
   [typeUrls.scopedRoutes, ['inline_scoped_route_configs', 'dynamic_scoped_route_configs']],
   [typeUrls.secrets, ['static_secrets', 'dynamic_active_secrets', 'dynamic_warming_secrets']],
+  [typeUrls.ecds, ['ecds_filters']],
 ]);
 
 type JsonObject = Record<string, unknown>;
@@ -373,6 +378,11 @@ function createConfigs(state: ConfigDumpState): JsonObject[] {
     dynamic_active_clusters: resourceSnapshot('cluster', typeUrls.cluster, state.dynamicClusters),
     dynamic_warming_clusters: [],
   }));
+  if ((state.dynamicEcdsFilters?.length ?? 0) > 0) {
+    configs.push(asAny(typeUrls.ecds, {
+      ecds_filters: resourceSnapshot('ecds_filter', typeUrls.extensionConfig, state.dynamicEcdsFilters ?? []),
+    }));
+  }
   configs.push(asAny(typeUrls.listeners, {
     version_info: state.ldsVersionInfo,
     static_listeners: listeners,
@@ -449,7 +459,7 @@ function resourceName(value: unknown): string | undefined {
   if (entry === undefined) return undefined;
   const directName = field(entry, 'name');
   if (typeof directName === 'string') return directName;
-  for (const fieldName of ['cluster', 'listener', 'route_config', 'endpoint_config', 'secret']) {
+  for (const fieldName of ['cluster', 'listener', 'route_config', 'endpoint_config', 'secret', 'ecds_filter']) {
     const config = object(field(entry, fieldName));
     const name = field(config, fieldName === 'endpoint_config' ? 'cluster_name' : 'name');
     if (typeof name === 'string') return name;

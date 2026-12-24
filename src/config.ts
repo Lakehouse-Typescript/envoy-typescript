@@ -13,6 +13,8 @@ import {
 import { envoyFieldError } from './proto-fields.js';
 import { ConfigurationError } from './error-definitions.js';
 import { parseBasicAuthUsers } from './basic-auth.js';
+import { findFormatterTokenEnd, parseFormatterToken } from './formatter-token.js';
+import { parseEnvoyCelExpression, type CelFormatterConfig } from './cel-formatter.js';
 
 
 export { ConfigurationError } from './error-definitions.js';
@@ -1402,13 +1404,59 @@ export interface UdpExtAuthzFilterConfig {
   maxBufferedBytes: number;
 }
 
-export type UdpSessionFilterConfig = { kind: 'http_capsule' } | UdpExtAuthzFilterConfig;
+export interface DynamicForwardProxyDnsCacheConfig {
+  name: string;
+  dnsLookupFamily: 'AUTO' | 'V4_ONLY' | 'V6_ONLY' | 'V4_PREFERRED' | 'ALL';
+  dnsRefreshRateMs: number;
+  dnsMinRefreshRateMs: number;
+  hostTtlMs: number;
+  maxHosts: number;
+  disableDnsRefreshOnFailure: boolean;
+  dnsFailureRefreshBaseIntervalMs: number;
+  dnsFailureRefreshMaxIntervalMs: number;
+  dnsQueryTimeoutMs: number;
+  maxPendingRequests: number;
+}
+
+export interface UdpDynamicForwardProxyFilterConfig {
+  kind: 'dynamic_forward_proxy';
+  statPrefix: string;
+  dnsCacheConfig: DynamicForwardProxyDnsCacheConfig;
+  bufferEnabled: boolean;
+  maxBufferedDatagrams: number;
+  maxBufferedBytes: number;
+}
+
+export interface UdpSetFilterStateConfig {
+  kind: 'set_filter_state';
+  values: Array<{ key: string; stringValue: string } | { key: string; uint32Value: number }>;
+}
+
+export type StaticUdpSessionFilterConfig =
+  | { kind: 'http_capsule' }
+  | UdpExtAuthzFilterConfig
+  | UdpDynamicForwardProxyFilterConfig
+  | UdpSetFilterStateConfig;
+
+export interface UdpSessionFilterDiscoveryConfig {
+  kind: 'discovery';
+  resourceName: string;
+  typeUrls: string[];
+  initialFetchTimeoutMs: number;
+  applyDefaultConfigWithoutWarming: boolean;
+  defaultConfig?: StaticUdpSessionFilterConfig;
+}
+
+export type UdpSessionFilterConfig = StaticUdpSessionFilterConfig | UdpSessionFilterDiscoveryConfig;
 
 export interface UdpTunnelingConfig {
   proxyHost: string;
   proxyPort?: number;
   targetHost: string;
   defaultTargetPort: number;
+  formatters: string[];
+  celFormatterConfig: CelFormatterConfig;
+  genericSecretConfigs: Record<string, SdsSecretReference>;
   usePost: boolean;
   postPath: string;
   maxConnectAttempts: number;
@@ -1771,9 +1819,10 @@ export type ProxyListener = (HttpListener | TcpListener | UdpListener) & {
 export interface Cluster {
   name: string;
   metadata?: FilterMetadata;
-  discoveryType: 'STATIC' | 'STRICT_DNS' | 'LOGICAL_DNS' | 'EDS' | 'ORIGINAL_DST' | 'AGGREGATE';
+  discoveryType: 'STATIC' | 'STRICT_DNS' | 'LOGICAL_DNS' | 'EDS' | 'ORIGINAL_DST' | 'AGGREGATE' | 'DYNAMIC_FORWARD_PROXY';
   endpoints: Endpoint[];
   aggregateChildren?: string[];
+  dynamicForwardProxyDnsCache?: DynamicForwardProxyDnsCacheConfig;
   originalDestination?: OriginalDestinationClusterConfig;
   cleanupIntervalMs?: number;
   dnsRefreshRateMs?: number;
@@ -6787,6 +6836,7 @@ function validateHeaderMutationFormatter(
   path: string,
   additionalNoArgumentCommands: ReadonlySet<string> = new Set(),
   allowUnknownCommands = false,
+  additionalFormatterCommands: ReadonlySet<string> = new Set(),
 ): void {
   for (let index = 0; index < value.length;) {
     if (value[index] !== '%') {
@@ -6797,29 +6847,54 @@ function validateHeaderMutationFormatter(
       index += 2;
       continue;
     }
-    const end = value.indexOf('%', index + 1);
-    if (end < 0) {
+    const end = findFormatterTokenEnd(value, index);
+    if (end === undefined) {
       if (allowUnknownCommands) break;
       throw new ConfigurationError(`${path} has an unterminated formatter operator`);
     }
-    const token = value.slice(index + 1, end);
-    const match = /^([A-Z_]+)(?:\(([^()]*)\))?(?::([0-9]+))?$/.exec(token);
-    if (!match) {
+    const token = value.slice(index + 1, end - 1);
+    const match = parseFormatterToken(token);
+    if (match === undefined) {
       if (allowUnknownCommands) {
-        index = end + 1;
+        index = end;
         continue;
       }
       throw new ConfigurationError(`${path} uses an unsupported HTTP header formatter operator`);
     }
-    const command = match[1];
-    const argument = match[2];
-    if (headerMutationFormatterHeaderCommands.has(command)) {
+    const { command, argument, length } = match;
+    if (command === 'CEL' || command === 'TYPED_CEL') {
+      if (!additionalFormatterCommands.has(command)) {
+        throw new ConfigurationError(`${path} uses an unsupported HTTP header formatter operator`);
+      }
+      if (argument === undefined || argument.trim().length === 0) {
+        throw new ConfigurationError(`${path} ${command} requires a CEL expression`);
+      }
+      try {
+        parseEnvoyCelExpression(argument);
+      } catch {
+        throw new ConfigurationError(`${path} contains an invalid ${command} expression`);
+      }
+    }
+    if (headerMutationFormatterHeaderCommands.has(command)
+      || command === 'REQ_WITHOUT_QUERY' && additionalFormatterCommands.has(command)) {
       const [headerName, fallbackName, extraFallback] = (argument ?? '').split('?');
       if (argument === undefined || headerName === '' || extraFallback !== undefined
         || !isFormatterHeaderName(headerName)
         || (fallbackName !== undefined && !isFormatterHeaderName(fallbackName))) {
         throw new ConfigurationError(`${path} header formatter operators require valid header names`);
       }
+    } else if (command === 'FILE_CONTENT' && additionalFormatterCommands.has(command)) {
+      const filePathParts = argument?.split(':') ?? [];
+      if (filePathParts.length < 1 || filePathParts.length > 2
+        || filePathParts.some((part) => part.length === 0)) {
+        throw new ConfigurationError(`${path} FILE_CONTENT requires a file path and optional watch directory`);
+      }
+    } else if (command === 'SECRET' && additionalFormatterCommands.has(command)) {
+      if (argument === undefined) {
+        throw new ConfigurationError(`${path} SECRET requires a configured secret lookup name`);
+      }
+    } else if ((command === 'CEL' || command === 'TYPED_CEL') && additionalFormatterCommands.has(command)) {
+      // CEL syntax and the required expression were validated above.
     } else if (command === 'PATH') {
       const parameters = argument?.split(':') ?? [];
       if (parameters.length > 2
@@ -6864,10 +6939,10 @@ function validateHeaderMutationFormatter(
     } else if (!allowUnknownCommands) {
       throw new ConfigurationError(`${path} uses an unsupported HTTP header formatter operator`);
     }
-    if (match[3] !== undefined && !Number.isSafeInteger(Number(match[3]))) {
+    if (length !== undefined && !Number.isSafeInteger(Number(length))) {
       throw new ConfigurationError(`${path} formatter truncation length must be a safe integer`);
     }
-    index = end + 1;
+    index = end;
   }
 }
 
@@ -8576,7 +8651,12 @@ function parseQueryParameterMatches(value: unknown, path: string): QueryParamete
   });
 }
 
-function parseHeaderAdditions(value: unknown, path: string, formatValues = false): HeaderAddition[] {
+function parseHeaderAdditions(
+  value: unknown,
+  path: string,
+  formatValues = false,
+  additionalFormatterCommands: ReadonlySet<string> = new Set(),
+): HeaderAddition[] {
   if (value === undefined) return [];
   return array(value, path).map((entry, index) => {
     const itemPath = `${path}[${index}]`;
@@ -8599,7 +8679,13 @@ function parseHeaderAdditions(value: unknown, path: string, formatValues = false
         : decodeBase64(rawValue, `${itemPath}.header.raw_value`).toString('latin1')
       : stringValue(textValue, `${itemPath}.header.value`);
     if (formatValues) {
-      validateHeaderMutationFormatter(valueText, `${itemPath}.header.value`);
+      validateHeaderMutationFormatter(
+        valueText,
+        `${itemPath}.header.value`,
+        new Set(),
+        false,
+        additionalFormatterCommands,
+      );
     } else if (valueText.includes('%')) {
       throw new ConfigurationError(`${itemPath}.header.value format operators require the formatter runtime`);
     }
@@ -12789,16 +12875,80 @@ function parseUdpMatcherPredicate(value: unknown, path: string): UdpMatcherPredi
   return { kind: selected === 'or_matcher' ? 'or' : 'and', predicates };
 }
 
-function parseUdpSessionFilter(value: unknown, path: string): UdpSessionFilterConfig {
+export function parseUdpSessionFilter(value: unknown, path: string): UdpSessionFilterConfig {
   const filter = object(value, path);
   validateProtoFields(filter, path, 'udpSessionFilter');
   const name = requiredString(field(filter, 'name'), `${path}.name`);
-  if (name !== 'envoy.filters.udp.session.http_capsule' && name !== 'envoy.filters.udp.session.ext_authz') {
+  if (![
+    'envoy.filters.udp.session.http_capsule',
+    'envoy.filters.udp.session.ext_authz',
+    'envoy.filters.udp.session.dynamic_forward_proxy',
+    'envoy.typescript.filters.udp.session.set_filter_state',
+  ].includes(name)) {
     throw new ConfigurationError(`${path}.name uses an unsupported UDP session filter ${name}`);
   }
   const configType = oneof(filter, path, ['typed_config', 'config_discovery']);
   if (configType === 'config_discovery') {
-    throw new ConfigurationError(`${path}.config_discovery requires UDP session-filter discovery`);
+    const discoveryPath = `${path}.config_discovery`;
+    const discovery = object(field(filter, configType), discoveryPath);
+    validateProtoFields(discovery, discoveryPath, 'extensionConfigSource');
+    const configSourcePath = `${discoveryPath}.config_source`;
+    const initialFetchTimeoutMs = parseAdsConfigSourceInitialFetchTimeout(
+      field(discovery, 'config_source'),
+      configSourcePath,
+    );
+    const typeUrls = array(field(discovery, 'type_urls'), `${discoveryPath}.type_urls`)
+      .map((typeUrl, index) => requiredString(typeUrl, `${discoveryPath}.type_urls[${index}]`));
+    if (typeUrls.length === 0 || typeUrls.some((typeUrl) => typeUrl.length === 0)) {
+      throw new ConfigurationError(`${discoveryPath}.type_urls must contain at least one non-empty type URL`);
+    }
+    if (new Set(typeUrls).size !== typeUrls.length) {
+      throw new ConfigurationError(`${discoveryPath}.type_urls must not contain duplicates`);
+    }
+    const expectedTypeUrlByName: Record<string, string> = {
+      'envoy.filters.udp.session.http_capsule': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.http_capsule.v3.FilterConfig',
+      'envoy.filters.udp.session.ext_authz': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig',
+      'envoy.filters.udp.session.dynamic_forward_proxy': 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig',
+      'envoy.typescript.filters.udp.session.set_filter_state': 'type.googleapis.com/envoy.typescript.extensions.filters.udp.session.set_filter_state.v1.Config',
+    };
+    const expectedTypeUrl = expectedTypeUrlByName[name]!;
+    if (!typeUrls.includes(expectedTypeUrl)) {
+      throw new ConfigurationError(`${discoveryPath}.type_urls must include ${expectedTypeUrl}`);
+    }
+    if (typeUrls.some((typeUrl) => typeUrl !== expectedTypeUrl)) {
+      throw new ConfigurationError(`${discoveryPath}.type_urls contains an unsupported UDP session-filter type URL`);
+    }
+    const defaultConfigValue = field(discovery, 'default_config');
+    let defaultConfig: StaticUdpSessionFilterConfig | undefined;
+    if (defaultConfigValue !== undefined) {
+      const defaultPath = `${discoveryPath}.default_config`;
+      const parsedDefault = parseUdpSessionFilter({ name, typed_config: defaultConfigValue }, defaultPath);
+      if (parsedDefault.kind === 'discovery') {
+        throw new ConfigurationError(`${defaultPath} must contain a static UDP session-filter config`);
+      }
+      defaultConfig = parsedDefault;
+      const defaultTypeUrl = field(object(defaultConfigValue, defaultPath), '@type')
+        ?? field(object(defaultConfigValue, defaultPath), 'type_url');
+      if (typeof defaultTypeUrl !== 'string' || !typeUrls.includes(defaultTypeUrl)) {
+        throw new ConfigurationError(`${defaultPath} type URL must be allowed by ${discoveryPath}.type_urls`);
+      }
+    }
+    const applyDefaultConfigWithoutWarming = booleanValue(
+      field(discovery, 'apply_default_config_without_warming'),
+      `${discoveryPath}.apply_default_config_without_warming`,
+      false,
+    );
+    if (applyDefaultConfigWithoutWarming && defaultConfig === undefined) {
+      throw new ConfigurationError(`${discoveryPath}.apply_default_config_without_warming requires default_config`);
+    }
+    return {
+      kind: 'discovery',
+      resourceName: name,
+      typeUrls,
+      initialFetchTimeoutMs,
+      applyDefaultConfigWithoutWarming,
+      ...(defaultConfig === undefined ? {} : { defaultConfig }),
+    };
   }
   const typedPath = `${path}.typed_config`;
   const typed = object(field(filter, configType), typedPath);
@@ -12810,6 +12960,69 @@ function parseUdpSessionFilter(value: unknown, path: string): UdpSessionFilterCo
     }
     validateProtoFields(typed, typedPath, 'udpHttpCapsuleFilterConfig');
     return { kind: 'http_capsule' };
+  }
+  if (name === 'envoy.filters.udp.session.dynamic_forward_proxy') {
+    if (typeof typeUrl !== 'string'
+      || typeUrl !== 'type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig') {
+      throw new ConfigurationError(`${typedPath} must identify the UDP dynamic forward proxy filter configuration`);
+    }
+    validateProtoFields(typed, typedPath, 'udpDynamicForwardProxyFilterConfig');
+    const statPrefix = requiredString(field(typed, 'stat_prefix'), `${typedPath}.stat_prefix`);
+    if (statPrefix === '') throw new ConfigurationError(`${typedPath}.stat_prefix must be non-empty`);
+    const dnsCacheConfig = parseDynamicForwardProxyDnsCacheConfig(
+      field(typed, 'dns_cache_config'),
+      `${typedPath}.dns_cache_config`,
+    );
+    const bufferOptionsValue = field(typed, 'buffer_options');
+    const bufferEnabled = bufferOptionsValue !== undefined;
+    let maxBufferedDatagrams = 1_024;
+    let maxBufferedBytes = 16_384;
+    if (bufferOptionsValue !== undefined) {
+      const bufferPath = `${typedPath}.buffer_options`;
+      const bufferOptions = object(bufferOptionsValue, bufferPath);
+      validateProtoFields(bufferOptions, bufferPath, 'udpDynamicForwardProxyBufferOptions');
+      const maxDatagramsValue = field(bufferOptions, 'max_buffered_datagrams');
+      if (maxDatagramsValue !== undefined) {
+        maxBufferedDatagrams = parseUInt32Wrapper(maxDatagramsValue, `${bufferPath}.max_buffered_datagrams`);
+      }
+      const maxBytesValue = field(bufferOptions, 'max_buffered_bytes');
+      if (maxBytesValue !== undefined) {
+        const parsed = BigInt(parseUInt64Wrapper(maxBytesValue, `${bufferPath}.max_buffered_bytes`));
+        maxBufferedBytes = parsed > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(parsed);
+      }
+    }
+    return {
+      kind: 'dynamic_forward_proxy',
+      statPrefix,
+      dnsCacheConfig,
+      bufferEnabled,
+      maxBufferedDatagrams,
+      maxBufferedBytes,
+    };
+  }
+  if (name === 'envoy.typescript.filters.udp.session.set_filter_state') {
+    if (typeof typeUrl !== 'string'
+      || typeUrl !== 'type.googleapis.com/envoy.typescript.extensions.filters.udp.session.set_filter_state.v1.Config') {
+      throw new ConfigurationError(`${typedPath} must identify the UDP session filter-state producer configuration`);
+    }
+    validateProtoFields(typed, typedPath, 'udpSetFilterStateConfig');
+    const values = array(field(typed, 'values'), `${typedPath}.values`).map((value, index) => {
+      const valuePath = `${typedPath}.values[${index}]`;
+      const entry = object(value, valuePath);
+      validateProtoFields(entry, valuePath, 'udpSetFilterStateValue');
+      const key = requiredString(field(entry, 'key'), `${valuePath}.key`);
+      if (key === '') throw new ConfigurationError(`${valuePath}.key must be non-empty`);
+      const valueKind = oneof(entry, valuePath, ['string_value', 'uint32_value']);
+      if (valueKind === 'string_value') {
+        return { key, stringValue: stringValue(field(entry, valueKind), `${valuePath}.string_value`) };
+      }
+      return { key, uint32Value: uintValue(field(entry, valueKind), `${valuePath}.uint32_value`, 0xffff_ffff) };
+    });
+    if (values.length === 0) throw new ConfigurationError(`${typedPath}.values must contain at least one entry`);
+    if (new Set(values.map(({ key }) => key)).size !== values.length) {
+      throw new ConfigurationError(`${typedPath}.values must not contain duplicate keys`);
+    }
+    return { kind: 'set_filter_state', values };
   }
   if (typeof typeUrl !== 'string'
     || typeUrl.split('/').at(-1) !== 'envoy.extensions.filters.udp.udp_proxy.session.ext_authz.v3.FilterConfig') {
@@ -12853,8 +13066,9 @@ function parseUdpTunnelingConfig(value: unknown, path: string): UdpTunnelingConf
   validateProtoFields(config, path, 'udpTunnelingConfig');
   const proxyHost = requiredString(field(config, 'proxy_host'), `${path}.proxy_host`);
   const targetHost = requiredString(field(config, 'target_host'), `${path}.target_host`);
-  validateHeaderMutationFormatter(proxyHost, `${path}.proxy_host`);
-  validateHeaderMutationFormatter(targetHost, `${path}.target_host`);
+  const celFormatterCommands = new Set(['CEL', 'TYPED_CEL']);
+  validateHeaderMutationFormatter(proxyHost, `${path}.proxy_host`, new Set(), false, celFormatterCommands);
+  validateHeaderMutationFormatter(targetHost, `${path}.target_host`, new Set(), false, celFormatterCommands);
   const proxyPortValue = field(config, 'proxy_port');
   const proxyPort = proxyPortValue === undefined
     ? undefined
@@ -12933,17 +13147,125 @@ function parseUdpTunnelingConfig(value: unknown, path: string): UdpTunnelingConf
     }
   }
 
-  const headersToAdd = parseHeaderAdditions(field(config, 'headers_to_add'), `${path}.headers_to_add`, true);
+  const formattersValue = field(config, 'formatters');
+  const genericSecretConfigs: Record<string, SdsSecretReference> = {};
+  let celFormatterConfig: CelFormatterConfig = {
+    enableStringConversion: false,
+    enableStringConcat: false,
+    enableStringFunctions: false,
+  };
+  const formatters = formattersValue === undefined
+    ? []
+    : array(formattersValue, `${path}.formatters`).map((entry, index) => {
+      const formatterPath = `${path}.formatters[${index}]`;
+      const formatter = object(entry, formatterPath);
+      validateProtoFields(formatter, formatterPath, 'typedExtensionConfig');
+      const name = requiredString(field(formatter, 'name'), `${formatterPath}.name`);
+      const typedPath = `${formatterPath}.typed_config`;
+      const typedConfig = object(field(formatter, 'typed_config'), typedPath);
+      const typeUrl = field(typedConfig, '@type') ?? field(typedConfig, 'type_url');
+      const definitions: Record<string, { typeUrl: string; schema: 'udpTunnelFileContentFormatterConfig' | 'udpTunnelReqWithoutQueryFormatterConfig' | 'udpTunnelMetadataFormatterConfig' | 'udpTunnelGenericSecretFormatterConfig' | 'udpTunnelCelFormatterConfig' }> = {
+        'envoy.formatter.cel': {
+          typeUrl: 'type.googleapis.com/envoy.extensions.formatter.cel.v3.Cel',
+          schema: 'udpTunnelCelFormatterConfig',
+        },
+        'envoy.formatter.file_content': {
+          typeUrl: 'type.googleapis.com/envoy.extensions.formatter.file_content.v3.FileContent',
+          schema: 'udpTunnelFileContentFormatterConfig',
+        },
+        'envoy.formatter.req_without_query': {
+          typeUrl: 'type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery',
+          schema: 'udpTunnelReqWithoutQueryFormatterConfig',
+        },
+        'envoy.formatter.metadata': {
+          typeUrl: 'type.googleapis.com/envoy.extensions.formatter.metadata.v3.Metadata',
+          schema: 'udpTunnelMetadataFormatterConfig',
+        },
+        'envoy.formatter.generic_secret': {
+          typeUrl: 'type.googleapis.com/envoy.extensions.formatter.generic_secret.v3.GenericSecret',
+          schema: 'udpTunnelGenericSecretFormatterConfig',
+        },
+      };
+      const definition = definitions[name];
+      if (definition === undefined) {
+        throw new ConfigurationError(`${formatterPath}.name uses an unsupported UDP tunnel formatter`);
+      }
+      if (typeUrl !== definition.typeUrl) {
+        throw new ConfigurationError(`${typedPath} must identify ${definition.typeUrl}`);
+      }
+      validateProtoFields(typedConfig, typedPath, definition.schema);
+      if (name === 'envoy.formatter.cel') {
+        const celConfigPath = `${typedPath}.cel_config`;
+        const celConfigValue = field(typedConfig, 'cel_config');
+        if (celConfigValue !== undefined) {
+          const celConfig = object(celConfigValue, celConfigPath);
+          validateProtoFields(celConfig, celConfigPath, 'celExpressionConfig');
+          celFormatterConfig = {
+            enableStringConversion: booleanValue(
+              field(celConfig, 'enable_string_conversion'),
+              `${celConfigPath}.enable_string_conversion`,
+              false,
+            ),
+            enableStringConcat: booleanValue(
+              field(celConfig, 'enable_string_concat'),
+              `${celConfigPath}.enable_string_concat`,
+              false,
+            ),
+            enableStringFunctions: booleanValue(
+              field(celConfig, 'enable_string_functions'),
+              `${celConfigPath}.enable_string_functions`,
+              false,
+            ),
+          };
+        }
+      } else if (name === 'envoy.formatter.generic_secret') {
+        const secretConfigsPath = `${typedPath}.secret_configs`;
+        const secretConfigs = object(field(typedConfig, 'secret_configs'), secretConfigsPath);
+        const entries = Object.entries(secretConfigs);
+        if (entries.length === 0) {
+          throw new ConfigurationError(`${secretConfigsPath} must contain at least one named secret`);
+        }
+        for (const [lookupName, secretConfig] of entries) {
+          if (Object.prototype.hasOwnProperty.call(genericSecretConfigs, lookupName)) {
+            throw new ConfigurationError(`${secretConfigsPath}.${lookupName} is configured more than once`);
+          }
+          const reference = parseSdsSecretReference(secretConfig, `${secretConfigsPath}.${lookupName}`);
+          Object.defineProperty(genericSecretConfigs, lookupName, {
+            configurable: true,
+            enumerable: true,
+            value: reference,
+            writable: true,
+          });
+        }
+      }
+      return name;
+    });
+  const formatterCommands = new Set<string>();
+  if (formatters.includes('envoy.formatter.file_content')) formatterCommands.add('FILE_CONTENT');
+  if (formatters.includes('envoy.formatter.req_without_query')) formatterCommands.add('REQ_WITHOUT_QUERY');
+  if (formatters.includes('envoy.formatter.metadata')) formatterCommands.add('METADATA');
+  if (formatters.includes('envoy.formatter.generic_secret')) formatterCommands.add('SECRET');
+  formatterCommands.add('CEL');
+  formatterCommands.add('TYPED_CEL');
+  const headersToAdd = parseHeaderAdditions(
+    field(config, 'headers_to_add'),
+    `${path}.headers_to_add`,
+    true,
+    formatterCommands,
+  );
   for (const [index, header] of headersToAdd.entries()) {
+    for (const match of header.value.matchAll(/%SECRET\(([^()]*)\)(?::[0-9]+)?%/g)) {
+      const lookupName = match[1]!;
+      if (!Object.prototype.hasOwnProperty.call(genericSecretConfigs, lookupName)) {
+        throw new ConfigurationError(
+          `${path}.headers_to_add[${index}].header.value references SECRET lookup ${lookupName} without a matching secret_configs entry`,
+        );
+      }
+    }
     if (header.name === 'host' || header.name.startsWith(':')) {
       throw new ConfigurationError(`${path}.headers_to_add[${index}].header.key cannot override Host or pseudo-headers`);
     }
   }
-  const formattersValue = field(config, 'formatters');
-  if (formattersValue !== undefined && array(formattersValue, `${path}.formatters`).length > 0) {
-    throw new ConfigurationError(`${path}.formatters requires custom UDP tunnel formatter support`);
-  }
-
   return {
     proxyHost,
     ...(proxyPort === undefined ? {} : { proxyPort }),
@@ -12967,6 +13289,9 @@ function parseUdpTunnelingConfig(value: unknown, path: string): UdpTunnelingConf
       `${path}.propagate_response_trailers`,
       false,
     ),
+    formatters,
+    celFormatterConfig,
+    genericSecretConfigs,
     headersToAdd,
   };
 }
@@ -14580,6 +14905,70 @@ function parseDnsLookupFamily(value: unknown, path: string): Cluster['dnsLookupF
   throw new ConfigurationError(`${path} must be a supported DNS lookup family`);
 }
 
+function parseDynamicForwardProxyDnsCacheConfig(value: unknown, path: string): DynamicForwardProxyDnsCacheConfig {
+  const config = object(value, path);
+  validateProtoFields(config, path, 'dynamicForwardProxyDnsCacheConfig');
+  for (const unsupported of [
+    'dns_resolution_config',
+    'key_value_config',
+    'preresolve_hostnames',
+    'resolved_address_filter',
+    'typed_dns_resolver_config',
+    'use_tcp_for_dns_lookups',
+  ]) {
+    if (hasConfiguredValue(field(config, unsupported))) {
+      throw new ConfigurationError(`${path}.${unsupported} requires its DNS resolver or cache extension`);
+    }
+  }
+  const name = requiredString(field(config, 'name'), `${path}.name`);
+  if (name === '') throw new ConfigurationError(`${path}.name must be non-empty`);
+  const dnsLookupFamily = parseDnsLookupFamily(field(config, 'dns_lookup_family'), `${path}.dns_lookup_family`) ?? 'AUTO';
+  const dnsRefreshRateMs = parseDuration(field(config, 'dns_refresh_rate'), `${path}.dns_refresh_rate`, 60_000);
+  if (dnsRefreshRateMs < 1) throw new ConfigurationError(`${path}.dns_refresh_rate must be at least 1ms`);
+  const dnsMinRefreshRateMs = parseDuration(field(config, 'dns_min_refresh_rate'), `${path}.dns_min_refresh_rate`, 5_000);
+  if (dnsMinRefreshRateMs < 1_000) throw new ConfigurationError(`${path}.dns_min_refresh_rate must be at least 1s`);
+  const hostTtlMs = parseDuration(field(config, 'host_ttl'), `${path}.host_ttl`, 300_000);
+  if (hostTtlMs <= 0) throw new ConfigurationError(`${path}.host_ttl must be greater than zero`);
+  const maxHostsValue = field(config, 'max_hosts');
+  const maxHosts = maxHostsValue === undefined ? 1_024 : parseUInt32Wrapper(maxHostsValue, `${path}.max_hosts`);
+  if (maxHosts === 0) throw new ConfigurationError(`${path}.max_hosts must be greater than zero`);
+  const dnsFailureRefreshRate = parseDnsFailureRefreshRate(
+    field(config, 'dns_failure_refresh_rate'),
+    `${path}.dns_failure_refresh_rate`,
+  );
+  const dnsCacheCircuitBreakerValue = field(config, 'dns_cache_circuit_breaker');
+  let maxPendingRequests = 1_024;
+  if (dnsCacheCircuitBreakerValue !== undefined) {
+    const breakerPath = `${path}.dns_cache_circuit_breaker`;
+    const breaker = object(dnsCacheCircuitBreakerValue, breakerPath);
+    validateProtoFields(breaker, breakerPath, 'dynamicForwardProxyDnsCacheCircuitBreakers');
+    const configuredMaximum = field(breaker, 'max_pending_requests');
+    if (configuredMaximum !== undefined) {
+      maxPendingRequests = parseUInt32Wrapper(configuredMaximum, `${breakerPath}.max_pending_requests`);
+      if (maxPendingRequests === 0) {
+        throw new ConfigurationError(`${breakerPath}.max_pending_requests must be greater than zero`);
+      }
+    }
+  }
+  return {
+    name,
+    dnsLookupFamily,
+    dnsRefreshRateMs,
+    dnsMinRefreshRateMs,
+    hostTtlMs,
+    maxHosts,
+    disableDnsRefreshOnFailure: booleanValue(
+      field(config, 'disable_dns_refresh_on_failure'),
+      `${path}.disable_dns_refresh_on_failure`,
+      false,
+    ),
+    dnsFailureRefreshBaseIntervalMs: dnsFailureRefreshRate?.baseIntervalMs ?? dnsRefreshRateMs,
+    dnsFailureRefreshMaxIntervalMs: dnsFailureRefreshRate?.maxIntervalMs ?? dnsRefreshRateMs,
+    dnsQueryTimeoutMs: parseDuration(field(config, 'dns_query_timeout'), `${path}.dns_query_timeout`, 5_000),
+    maxPendingRequests,
+  };
+}
+
 function parseDnsFailureRefreshRate(
   value: unknown,
   path: string,
@@ -15031,6 +15420,24 @@ function parseOriginalDestinationClusterConfig(
   };
 }
 
+function parseDynamicForwardProxyClusterConfig(value: unknown, path: string): DynamicForwardProxyDnsCacheConfig {
+  const customCluster = object(value, path);
+  validateProtoFields(customCluster, path, 'dynamicForwardProxyClusterConfig');
+  for (const unsupported of ['allow_coalesced_connections', 'allow_insecure_cluster_options']) {
+    if (hasConfiguredValue(field(customCluster, unsupported))) {
+      throw new ConfigurationError(`${path}.${unsupported} requires its corresponding dynamic forward proxy behavior`);
+    }
+  }
+  if (field(customCluster, 'sub_clusters_config') !== undefined) {
+    throw new ConfigurationError(`${path}.sub_clusters_config requires dynamic sub-cluster support`);
+  }
+  const dnsCacheValue = field(customCluster, 'dns_cache_config');
+  if (dnsCacheValue === undefined) {
+    throw new ConfigurationError(`${path}.dns_cache_config is required for UDP Dynamic Forward Proxy`);
+  }
+  return parseDynamicForwardProxyDnsCacheConfig(dnsCacheValue, `${path}.dns_cache_config`);
+}
+
 function parseCluster(value: unknown, index: number, pathPrefix = 'static_resources.clusters'): Cluster {
   const path = `${pathPrefix}[${index}]`;
   const cluster = object(value, path);
@@ -15057,6 +15464,62 @@ function parseCluster(value: unknown, index: number, pathPrefix = 'static_resour
     const customCluster = object(customType, `${path}.cluster_type`);
     validateProtoFields(customCluster, `${path}.cluster_type`, 'clusterType');
     const customName = requiredString(field(customCluster, 'name'), `${path}.cluster_type.name`);
+    if (customName === 'envoy.clusters.dynamic_forward_proxy') {
+      const typedConfigPath = `${path}.cluster_type.typed_config`;
+      const typedConfig = object(field(customCluster, 'typed_config'), typedConfigPath);
+      const typeUrl = field(typedConfig, '@type') ?? field(typedConfig, 'type_url');
+      if (typeUrl !== 'type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig') {
+        throw new ConfigurationError(`${typedConfigPath} must use type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig`);
+      }
+      const dynamicForwardProxyDnsCache = parseDynamicForwardProxyClusterConfig(typedConfig, typedConfigPath);
+      const lbPolicyValue = field(cluster, 'lb_policy');
+      if (lbPolicyValue !== undefined && lbPolicyValue !== 'CLUSTER_PROVIDED' && lbPolicyValue !== 6) {
+        throw new ConfigurationError(`${path}.lb_policy must be CLUSTER_PROVIDED for a dynamic forward proxy cluster`);
+      }
+      const allowedFields = new Set([
+        'name',
+        'cluster_type',
+        'clusterType',
+        'connect_timeout',
+        'connectTimeout',
+        'lb_policy',
+        'lbPolicy',
+        'circuit_breakers',
+        'circuitBreakers',
+        'metadata',
+      ]);
+      for (const [key, configuredValue] of Object.entries(cluster)) {
+        if (!allowedFields.has(key) && hasConfiguredValue(configuredValue)) {
+          throw new ConfigurationError(`${path}.${key} requires its corresponding dynamic forward proxy behavior`);
+        }
+      }
+      const connectTimeoutMs = parseDuration(field(cluster, 'connect_timeout'), `${path}.connect_timeout`, 5_000);
+      if (connectTimeoutMs <= 0) throw new ConfigurationError(`${path}.connect_timeout must be greater than zero`);
+      const circuitBreakerLimits = parseCircuitBreakerLimits(field(cluster, 'circuit_breakers'), `${path}.circuit_breakers`);
+      return {
+        name,
+        discoveryType: 'DYNAMIC_FORWARD_PROXY',
+        ...(clusterMetadata === undefined ? {} : { metadata: clusterMetadata }),
+        endpoints: [],
+        dynamicForwardProxyDnsCache: dynamicForwardProxyDnsCache,
+        upstreamProtocol: 'HTTP1',
+        http2ProtocolOptions: parseClusterHttpProtocol(undefined, undefined, undefined, undefined, path).http2ProtocolOptions,
+        healthChecks: [],
+        circuitBreakerMaxConnections: circuitBreakerLimits.maxConnections,
+        circuitBreakerMaxConnectionsPerHost: circuitBreakerLimits.maxConnectionsPerHost,
+        circuitBreakerMaxConnectionPools: circuitBreakerLimits.maxConnectionPools,
+        circuitBreakerMaxPendingRequests: circuitBreakerLimits.maxPendingRequests,
+        circuitBreakerMaxRequests: circuitBreakerLimits.maxRequests,
+        circuitBreakerMaxRetries: circuitBreakerLimits.maxRetries,
+        lbPolicy: 'ROUND_ROBIN',
+        leastRequestChoiceCount: 2,
+        leastRequestSelectionMethod: 'N_CHOICES',
+        localityWeighted: false,
+        healthyPanicThreshold: 50,
+        failTrafficOnPanic: false,
+        connectTimeoutMs,
+      };
+    }
     if (customName === 'envoy.clusters.original_dst') {
       if (field(cluster, 'original_dst_lb_config') !== undefined) {
         throw new ConfigurationError(`${path}.original_dst_lb_config cannot be combined with cluster_type`);
@@ -15849,6 +16312,30 @@ export function validateUdpProxyClusters(
   allowMissing = false,
 ): void {
   const clustersByName = new Map(clusters.map((cluster) => [cluster.name, cluster]));
+  const dnsCacheConfigs = new Map<string, DynamicForwardProxyDnsCacheConfig>();
+  const registerDnsCacheConfig = (config: DynamicForwardProxyDnsCacheConfig): void => {
+    const existing = dnsCacheConfigs.get(config.name);
+    if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify(config)) {
+      throw new ConfigurationError(
+        `UDP Dynamic Forward Proxy DNS cache ${config.name} must use identical settings across filters and clusters`,
+      );
+    }
+    dnsCacheConfigs.set(config.name, config);
+  };
+  for (const cluster of clusters) {
+    if (cluster.discoveryType === 'DYNAMIC_FORWARD_PROXY' && cluster.dynamicForwardProxyDnsCache !== undefined) {
+      registerDnsCacheConfig(cluster.dynamicForwardProxyDnsCache);
+    }
+  }
+  for (const listener of listeners) {
+    if (listener.mode !== 'udp') continue;
+    for (const filter of listener.udpProxy.sessionFilters) {
+      if (filter.kind === 'dynamic_forward_proxy') registerDnsCacheConfig(filter.dnsCacheConfig);
+      if (filter.kind === 'discovery' && filter.defaultConfig?.kind === 'dynamic_forward_proxy') {
+        registerDnsCacheConfig(filter.defaultConfig.dnsCacheConfig);
+      }
+    }
+  }
   const matcherClusters = (matcher: UdpMatcher): string[] => {
     const output: string[] = [];
     const addOnMatch = (onMatch: UdpMatcherOnMatch | undefined): void => {
@@ -15899,13 +16386,41 @@ export function validateUdpProxyClusters(
       ...(listener.udpProxy.matcher === undefined ? [] : matcherClusters(listener.udpProxy.matcher)),
     ];
     for (const clusterName of routeClusters) inspect(clusterName);
+    const dynamicFilterConfigs = listener.udpProxy.sessionFilters.flatMap((filter) => {
+      if (filter.kind === 'dynamic_forward_proxy') return [filter];
+      if (filter.kind === 'discovery' && filter.defaultConfig?.kind === 'dynamic_forward_proxy') {
+        return [filter.defaultConfig];
+      }
+      return [];
+    });
+    const hasDynamicFilterDiscovery = listener.udpProxy.sessionFilters.some((filter) =>
+      filter.kind === 'discovery'
+        && filter.typeUrls.includes('type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.session.dynamic_forward_proxy.v3.FilterConfig'));
+    for (const clusterName of routeClusters) {
+      const cluster = clustersByName.get(clusterName);
+      if (cluster?.discoveryType !== 'DYNAMIC_FORWARD_PROXY') continue;
+      if (listener.udpProxy.tunnelingConfig !== undefined) {
+        throw new ConfigurationError(`listener ${listener.name} cannot combine a dynamic forward proxy cluster with UDP tunneling`);
+      }
+      if (dynamicFilterConfigs.length === 0 && !hasDynamicFilterDiscovery && !allowMissing) {
+        throw new ConfigurationError(`listener ${listener.name} dynamic forward proxy cluster ${clusterName} requires the UDP dynamic forward proxy session filter`);
+      }
+      const matchingFilter = dynamicFilterConfigs.every((filter) =>
+        JSON.stringify(filter.dnsCacheConfig) === JSON.stringify(cluster.dynamicForwardProxyDnsCache));
+      if (!matchingFilter && dynamicFilterConfigs.length > 0) {
+        throw new ConfigurationError(`listener ${listener.name} UDP dynamic forward proxy filter DNS cache config must match cluster ${clusterName}`);
+      }
+    }
     for (const filter of listener.udpProxy.sessionFilters) {
-      if (filter.kind !== 'ext_authz') continue;
-      const cluster = clustersByName.get(filter.service.cluster);
+      const extAuthz = filter.kind === 'ext_authz'
+        ? filter
+        : filter.kind === 'discovery' ? filter.defaultConfig : undefined;
+      if (extAuthz?.kind !== 'ext_authz') continue;
+      const cluster = clustersByName.get(extAuthz.service.cluster);
       if (cluster === undefined) {
         if (allowMissing) continue;
         throw new ConfigurationError(
-          `listener ${listener.name} UDP session external authorization references unknown cluster ${filter.service.cluster}`,
+          `listener ${listener.name} UDP session external authorization references unknown cluster ${extAuthz.service.cluster}`,
         );
       }
       if (cluster.upstreamProtocol !== 'HTTP2') {
@@ -16075,7 +16590,12 @@ function tlsSecretReferences(
       if (tls?.validationSecret !== undefined) references.push(tls.validationSecret);
       if (tls?.sessionTicketKeysSecret !== undefined) references.push(tls.sessionTicketKeysSecret);
     }
-    if (listener.mode === 'udp') continue;
+    if (listener.mode === 'udp') {
+      for (const reference of Object.values(listener.udpProxy.tunnelingConfig?.genericSecretConfigs ?? {})) {
+        references.push(reference);
+      }
+      continue;
+    }
     const chains = [
       listener,
       ...(listener.filterChains ?? []),
@@ -16125,7 +16645,17 @@ function validateStaticTlsSecretReferences(
       validate(tls?.validationSecret, 'validation_context');
       validate(tls?.sessionTicketKeysSecret, 'session_ticket_keys');
     }
-    if (listener.mode === 'udp') continue;
+    if (listener.mode === 'udp') {
+      for (const reference of Object.values(listener.udpProxy.tunnelingConfig?.genericSecretConfigs ?? {})) {
+        validate(reference, 'generic_secret');
+        if (reference.source !== 'static') continue;
+        const secret = staticSecrets.get(reference.name);
+        if (secret?.kind === 'generic_secret' && secret.secret === undefined) {
+          throw new ConfigurationError(`static SDS secret ${reference.name} must contain generic_secret.secret`);
+        }
+      }
+      continue;
+    }
     const chains = [
       listener,
       ...(listener.filterChains ?? []),
@@ -16574,6 +17104,11 @@ export function normalizeBootstrap(value: unknown): ProxyConfig {
     nodeContextParams,
     runtimeLayers,
   );
+  const hasUdpSessionFilterDiscovery = listeners.some((listener) => listener.mode === 'udp'
+    && listener.udpProxy.sessionFilters.some((filter) => filter.kind === 'discovery'));
+  if (hasUdpSessionFilterDiscovery && xdsAds === undefined) {
+    throw new ConfigurationError('UDP session-filter discovery requires bootstrap.dynamic_resources.ads_config');
+  }
   validateClusterReferences(clusters, xdsAds?.cdsInitialFetchTimeoutMs !== undefined, localClusterName);
   validateUdpProxyClusters(clusters, listeners, xdsAds?.cdsInitialFetchTimeoutMs !== undefined);
   if (listeners.length === 0 && xdsAds?.ldsInitialFetchTimeoutMs === undefined) {
