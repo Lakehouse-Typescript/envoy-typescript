@@ -80,6 +80,27 @@ next probe starts around 2,500 ms. The interval starts when the probe finishes.
 While failures accumulate toward the threshold, `unhealthyEdgeIntervalMs`
 sets the delay. Before traffic arrives, the no-traffic intervals apply.
 
+## Inspect a bootstrap before starting the proxy
+
+Pass YAML text to `parseBootstrap` or an already parsed object to
+`normalizeBootstrap`. Both return a `ProxyConfig` with normalized listener
+addresses. From the checkout, use the bundled bootstrap. Install
+`npm install envoy-typescript yaml` to follow the same example in a separate project.
+
+```js
+import { readFile } from 'node:fs/promises';
+import { parse } from 'yaml';
+import { normalizeBootstrap, parseBootstrap } from 'envoy-typescript';
+
+const text = await readFile('./examples/bootstrap.yaml', 'utf8');
+const config = parseBootstrap(text);
+for (const { address } of config.listeners) {
+  console.log(address.kind === 'pipe' ? address.path : [address.host, address.port]);
+}
+const parsed = normalizeBootstrap(parse(text));
+console.log(parsed.listeners[0].address);
+```
+
 ## Development
 
 ```sh
