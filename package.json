@@ -1,6 +1,6 @@
 {
   "name": "envoy-typescript",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Route network traffic with an Envoy-compatible proxy written in TypeScript.",
   "repository": {
     "type": "git",
