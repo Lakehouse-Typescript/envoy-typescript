@@ -5504,6 +5504,17 @@ function effectiveRequestHeadersCount(
     : listener.maxRequestHeadersCount;
 }
 
+function hasRepeatedHost(request: ProxyHttpRequest): boolean {
+  if (isHttp2Request(request)) return false;
+  let seen = false;
+  for (let i = 0; i < request.rawHeaders.length; i += 2) {
+    if (request.rawHeaders[i].toLowerCase() !== 'host') continue;
+    if (seen) return true;
+    seen = true;
+  }
+  return false;
+}
+
 function requestHeadersCountExceeded(
   listener: HttpListener,
   request: ProxyHttpRequest,
@@ -22177,7 +22188,7 @@ export class EnvoyProxy {
               responseError(response, 431, 'request headers too large', httpListener, request.headers);
               return;
             }
-            if (this.applyHeadersWithUnderscoresAction(httpListener, request.rawHeaders, request.headers)) {
+            if (hasRepeatedHost(request) || this.applyHeadersWithUnderscoresAction(httpListener, request.rawHeaders, request.headers)) {
               responseError(response, 400, '', httpListener);
               return;
             }
@@ -22248,7 +22259,7 @@ export class EnvoyProxy {
           connectErrorResponse(socket, 431, 'request headers too large', httpListener, this.getHcmRequestHeaders(request, httpListener));
           return;
         }
-        if (this.applyHeadersWithUnderscoresAction(httpListener, request.rawHeaders, request.headers)) {
+        if (hasRepeatedHost(request) || this.applyHeadersWithUnderscoresAction(httpListener, request.rawHeaders, request.headers)) {
           connectErrorResponse(socket, 400, '', httpListener, {});
           return;
         }
@@ -22271,7 +22282,7 @@ export class EnvoyProxy {
           responseError(response, 431, 'request headers too large', httpListener, request.headers);
           return;
         }
-        if (this.applyHeadersWithUnderscoresAction(httpListener, request.rawHeaders, request.headers)) {
+        if (hasRepeatedHost(request) || this.applyHeadersWithUnderscoresAction(httpListener, request.rawHeaders, request.headers)) {
           responseError(response, 400, '', httpListener);
           return;
         }
@@ -22295,7 +22306,7 @@ export class EnvoyProxy {
           connectErrorResponse(socket, 431, 'request headers too large', httpListener, this.getHcmRequestHeaders(request, httpListener));
           return;
         }
-        if (this.applyHeadersWithUnderscoresAction(httpListener, request.rawHeaders, request.headers)) {
+        if (hasRepeatedHost(request) || this.applyHeadersWithUnderscoresAction(httpListener, request.rawHeaders, request.headers)) {
           connectErrorResponse(socket, 400, '', httpListener, {});
           return;
         }

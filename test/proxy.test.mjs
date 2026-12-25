@@ -2204,6 +2204,19 @@ function inboundProxyProtocolV2Header({ sourceAddress, destinationAddress, sourc
   return Buffer.concat([signature, fields, payload]);
 }
 
+test('HTTP/1 rejects repeated Host fields before routing', async () => {
+  const proxy = new EnvoyProxy(normalizeBootstrap(httpBootstrap(await reservePort())));
+  try {
+    const [listener] = await proxy.start();
+    const response = await openRawHttpConnection(listener.port,
+      'GET /health HTTP/1.1\r\nHost: api.example.test\r\nhost: api.example.test\r\nConnection: close\r\n\r\n');
+    response.socket.destroy();
+    assert.equal(response.status, 400);
+  } finally {
+    await proxy.stop();
+  }
+});
+
 test('answers matching health checks before route selection and records health statistics', async () => {
   const bootstrap = httpBootstrap(await reservePort());
   bootstrap.node = { cluster: 'ingress' };
