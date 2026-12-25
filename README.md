@@ -26,7 +26,7 @@ apply upstream connection and pending-connection limits. HTTP overflow responses
 include `x-envoy-overloaded`. The architecture is built to grow across Envoy
 listeners, filters, clusters, discovery, transport security, and observability.
 
-[Quick start](#quick-start) · [Guides](#guides) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 ## Quick start
 
