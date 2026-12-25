@@ -70,6 +70,16 @@ The listener routes requests to the upstream at `127.0.0.1:8080`.
 - [Admin interface](docs/admin.md)
 - [Capabilities](docs/capabilities.md)
 
+## Schedule slow health checks
+
+A probe starts at 0 ms with `timeoutMs: 500`. If the endpoint stays silent,
+the probe records a timeout at about 500 ms. With traffic present, an
+unhealthy threshold of one, `unhealthyIntervalMs: 2000` and zero jitter, the
+next probe starts around 2,500 ms. The interval starts when the probe finishes.
+
+While failures accumulate toward the threshold, `unhealthyEdgeIntervalMs`
+sets the delay. Before traffic arrives, the no-traffic intervals apply.
+
 ## Development
 
 ```sh
