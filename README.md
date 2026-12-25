@@ -1,5 +1,8 @@
 # envoy-typescript
 
+Node.js 22.0.0+ · [`npm install envoy-typescript`][lh-pkg] ·
+[Ecosystem][lh-hub]
+
 An Envoy-compatible network proxy data plane implemented in TypeScript. The
 project follows Envoy's configuration model and upstream behavior, with the
 initial compatibility baseline set to Envoy v1.40.2.
@@ -96,3 +99,6 @@ See [UPSTREAM.md](UPSTREAM.md) for the upstream contract and [ROADMAP.md](ROADMA
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+[lh-pkg]: https://www.npmjs.com/package/envoy-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

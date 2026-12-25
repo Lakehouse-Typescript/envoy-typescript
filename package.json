@@ -1,7 +1,23 @@
 {
   "name": "envoy-typescript",
   "version": "0.2.0",
-  "description": "An Envoy-compatible network proxy data plane implemented in TypeScript.",
+  "description": "Route network traffic with an Envoy-compatible proxy written in TypeScript.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/envoy-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/envoy-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/envoy-typescript/issues"
+  },
+  "keywords": [
+    "envoy",
+    "proxy",
+    "networking",
+    "typescript",
+    "network-proxy",
+    "reverse-proxy"
+  ],
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -32,8 +48,7 @@
   },
   "files": [
     "binding.gyp",
-    "dist",
-    "src",
+    "dist", "!dist/**/*.map",
     "scripts/build-native.mjs",
     "native",
     "README.md",
@@ -53,7 +68,7 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "conformance": "npm run build && node scripts/run-conformance.mjs",
     "check:package": "node scripts/check-package.mjs",
-    "prepack": "npm run build",
+    "prepack": "npm run build -- --sourceMap false --declarationMap false",
     "start": "node dist/bin.js"
   },
   "dependencies": {
