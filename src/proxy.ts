@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Socket as DgramSocket, createSocket as createUdpSocket, type RemoteInfo } from 'node:dgram';
 import { networkInterfaces } from 'node:os';
 import { performance } from 'node:perf_hooks';
+import { VirtualHostIndex } from './virtual-host-index.js';
 import { DynamicForwardProxyDnsCache } from './dynamic-forward-proxy.js';
 import { selectRandomSubsetEndpointIndices } from './random-subsetting.js';
 import {
@@ -6379,50 +6380,34 @@ function applyQueryParameterMutations(
   return output;
 }
 
-function queryParameters(pathAndQuery: string): Map<string, string[]> {
+interface RouteMatchTarget {
+  routePath: string;
+  pathAndQuery: string;
+  lowerCasePath?: string;
+  parameters?: Map<string, string>;
+}
+
+// A later filter can rewrite :path and trigger a fresh route selection.
+function routeMatchTarget(request: ProxyHttpRequest, headers: IncomingHttpHeaders, ignorePathParameters: boolean): RouteMatchTarget {
+  const { path, query } = requestTargetParts(firstHeaderValue(headers, ':path') ?? request.url ?? '/');
+  const parameterStart = ignorePathParameters ? path.indexOf(';') : -1;
+  return {
+    routePath: parameterStart === -1 ? path : path.slice(0, parameterStart),
+    pathAndQuery: path + query,
+  };
+}
+
+function firstQueryParameters(pathAndQuery: string): Map<string, string> {
   const queryStart = pathAndQuery.indexOf('?');
-  const parameters = new Map<string, string[]>();
+  const parameters = new Map<string, string>();
   if (queryStart === -1) return parameters;
   for (const parameter of pathAndQuery.slice(queryStart + 1).split('&')) {
     if (parameter.length === 0) continue;
     const separator = parameter.indexOf('=');
     const name = separator === -1 ? parameter : parameter.slice(0, separator);
-    const value = separator === -1 ? '' : parameter.slice(separator + 1);
-    const values = parameters.get(name);
-    if (values) values.push(value);
-    else parameters.set(name, [value]);
+    if (!parameters.has(name)) parameters.set(name, separator === -1 ? '' : parameter.slice(separator + 1));
   }
   return parameters;
-}
-
-function selectVirtualHost(virtualHosts: VirtualHost[], host: string): VirtualHost | undefined {
-  for (const virtualHost of virtualHosts) {
-    if (virtualHost.domains.includes(host)) return virtualHost;
-  }
-  let bestSuffix: VirtualHost | undefined;
-  let bestSuffixLength = -1;
-  let bestPrefix: VirtualHost | undefined;
-  let bestPrefixLength = -1;
-  for (const virtualHost of virtualHosts) {
-    for (const domain of virtualHost.domains) {
-      if (domain.startsWith('*.')) {
-        const suffix = domain.slice(1);
-        if (host.length > suffix.length && host.endsWith(suffix) && suffix.length > bestSuffixLength) {
-          bestSuffix = virtualHost;
-          bestSuffixLength = suffix.length;
-        }
-      } else if (domain.endsWith('.*')) {
-        const prefix = domain.slice(0, -1);
-        if (host.length > prefix.length && host.startsWith(prefix) && prefix.length > bestPrefixLength) {
-          bestPrefix = virtualHost;
-          bestPrefixLength = prefix.length;
-        }
-      }
-    }
-  }
-  if (bestSuffix) return bestSuffix;
-  if (bestPrefix) return bestPrefix;
-  return virtualHosts.find((virtualHost) => virtualHost.domains.includes('*'));
 }
 
 function selectVirtualHostRoute(
@@ -6461,11 +6446,12 @@ function selectVirtualHostRoute(
       ...(virtualHost.headerMutationLayers === undefined ? {} : { headerMutationLayers: virtualHost.headerMutationLayers }),
     };
   }
+  const target = routeMatchTarget(request, effectiveHeaders, ignorePathParameters);
   return virtualHost.routes.find((candidate) => routeMatches(
-    candidate,
+    candidate.match,
     request,
     effectiveHeaders,
-    ignorePathParameters,
+    target,
     runtimeLayers,
     grpcWebFilterEnabled,
     preferEffectiveHeaderMatches,
@@ -6508,11 +6494,12 @@ function jwtRequirementForRequest(
   if (perRouteConfig?.disabled === true) return undefined;
   if (perRouteConfig?.disabled === false) return config.requirementMap[perRouteConfig.requirementName];
   const grpcWebFilterEnabled = listener.httpFilters?.some((filter) => filter.kind === 'grpc_web' && filter.enabled) === true;
+  const target = routeMatchTarget(request, headers, listener.ignorePathParametersInPathMatching);
   const matchedRule = config.rules.find((rule) => routeMatches(
-    { match: rule.match } as HttpRoute,
+    rule.match,
     request,
     headers,
-    listener.ignorePathParametersInPathMatching,
+    target,
     runtimeLayers,
     grpcWebFilterEnabled,
     preferEffectiveHeaderMatches,
@@ -7082,6 +7069,8 @@ function jsonToMetadataHasRequestRules(
     && config.config.requestRules.rules.length > 0;
 }
 
+const jsonRequestRulesByVirtualHosts = new WeakMap<VirtualHost[], boolean>();
+
 function listenerHasJsonToMetadataRequestRules(
   listener: HttpListener,
   upgradeType?: string,
@@ -7091,7 +7080,16 @@ function listenerHasJsonToMetadataRequestRules(
     && filter.config.requestRules !== undefined
     && filter.config.requestRules.rules.length > 0)) return true;
   if (jsonToMetadataHasRequestRules(listener.jsonToMetadataPerRouteConfig)) return true;
-  for (const virtualHost of listener.virtualHosts) {
+  // Filter and listener overrides can vary by request. Only cache the route snapshot.
+  const cached = jsonRequestRulesByVirtualHosts.get(listener.virtualHosts);
+  if (cached !== undefined) return cached;
+  const hasRules = virtualHostsHaveJsonRequestRules(listener.virtualHosts);
+  jsonRequestRulesByVirtualHosts.set(listener.virtualHosts, hasRules);
+  return hasRules;
+}
+
+function virtualHostsHaveJsonRequestRules(hosts: readonly VirtualHost[]): boolean {
+  for (const virtualHost of hosts) {
     if (jsonToMetadataHasRequestRules(virtualHost.jsonToMetadataPerRouteConfig)) return true;
     for (const route of virtualHost.routes) {
       if (jsonToMetadataHasRequestRules(route.jsonToMetadataPerRouteConfig)) return true;
@@ -7359,12 +7357,12 @@ function stringMatches(kind: 'exact' | 'prefix' | 'suffix' | 'contains', actual:
   return actual.includes(expected);
 }
 
-function queryParametersMatch(pathAndQuery: string, matchers: HttpRoute['match']['queryParameters']): boolean {
-  const parameters = queryParameters(pathAndQuery);
+function queryParametersMatch(target: RouteMatchTarget, matchers: HttpRoute['match']['queryParameters']): boolean {
+  if (matchers.length === 0) return true;
+  const parameters = target.parameters ??= firstQueryParameters(target.pathAndQuery);
   return matchers.every((matcher) => {
-    const values = parameters.get(matcher.name) ?? [];
-    if (matcher.kind === 'present') return (values.length > 0) === matcher.present;
-    const value = values[0];
+    const value = parameters.get(matcher.name);
+    if (matcher.kind === 'present') return (value !== undefined) === matcher.present;
     if (value === undefined) return false;
     if (matcher.kind === 'regex') return safeRegexMatches(matcher.regex!, value);
     const expected = matcher.ignoreCase ? matcher.value.toLowerCase() : matcher.value;
@@ -7402,44 +7400,45 @@ function isGrpcWebRequest(headers: IncomingHttpHeaders): boolean {
 }
 
 function routeMatches(
-  route: HttpRoute,
+  match: HttpRoute['match'],
   request: ProxyHttpRequest,
   effectiveHeaders: IncomingHttpHeaders,
-  ignorePathParameters: boolean,
+  target: RouteMatchTarget,
   runtimeLayers: ProxyConfig['runtimeLayers'],
   grpcWebFilterEnabled = false,
   preferEffectiveHeaderMatches = false,
   dynamicMetadata: ReadonlyMap<string, Record<string, unknown>> = new Map(),
   filterState: ReadonlyMap<string, string> = new Map(),
 ): boolean {
-  const target = requestTargetParts(firstHeaderValue(effectiveHeaders, ':path') ?? request.url ?? '/');
-  const parameterStart = ignorePathParameters ? target.path.indexOf(';') : -1;
-  const routePath = parameterStart === -1 ? target.path : target.path.slice(0, parameterStart);
-  const path = route.match.caseSensitive ? routePath : routePath.toLowerCase();
-  const expected = route.match.caseSensitive ? route.match.value : route.match.value.toLowerCase();
-  const pathMatches = route.match.kind === 'connect'
+  const { routePath } = target;
+  const path = match.caseSensitive ? routePath : (target.lowerCasePath ??= routePath.toLowerCase());
+  const expected = match.caseSensitive ? match.value : match.value.toLowerCase();
+  const pathMatches = match.kind === 'connect'
     ? request.method === 'CONNECT' || request.method === 'CONNECT-UDP'
-    : route.match.kind === 'regex'
-      ? safeRegexMatches(route.match.regex!, routePath)
-      : route.match.kind === 'uri_template'
-        ? route.match.uriTemplate !== undefined && safeRegexMatches(route.match.uriTemplate.regex, routePath)
-      : route.match.kind === 'path'
+    : match.kind === 'regex'
+      ? safeRegexMatches(match.regex!, routePath)
+      : match.kind === 'uri_template'
+        ? match.uriTemplate !== undefined && safeRegexMatches(match.uriTemplate.regex, routePath)
+      : match.kind === 'path'
         ? path === expected
-        : route.match.kind === 'path_separated_prefix'
+        : match.kind === 'path_separated_prefix'
           ? path === expected || path.startsWith(`${expected}/`)
           : path.startsWith(expected);
   const predicatesMatch = pathMatches
-    && (!route.match.grpc || isGrpcRequest(effectiveHeaders)
+    && (!match.grpc || isGrpcRequest(effectiveHeaders)
       || grpcWebFilterEnabled && isGrpcWebRequest(effectiveHeaders))
-    && headerMatches(request, effectiveHeaders, route.match.headers, request.method ?? '', authorityHeader(effectiveHeaders) || authorityHeader(request.headers), `${target.path}${target.query}`, preferEffectiveHeaderMatches)
-    && queryParametersMatch(`${target.path}${target.query}`, route.match.queryParameters)
-    && (route.match.dynamicMetadata ?? []).every((matcher) => dynamicMetadataMatcherMatches(matcher, dynamicMetadata))
-    && (route.match.filterState ?? []).every((matcher) => {
+    && (match.headers.length === 0 || headerMatches(
+      request, effectiveHeaders, match.headers, request.method ?? '',
+      authorityHeader(effectiveHeaders) || authorityHeader(request.headers), target.pathAndQuery, preferEffectiveHeaderMatches,
+    ))
+    && queryParametersMatch(target, match.queryParameters)
+    && (match.dynamicMetadata ?? []).every((matcher) => dynamicMetadataMatcherMatches(matcher, dynamicMetadata))
+    && (match.filterState ?? []).every((matcher) => {
       const value = filterState.get(matcher.key);
       return value !== undefined && stringMatcherMatches(matcher.matcher, value);
     });
   if (!predicatesMatch) return false;
-  const runtimeFraction = route.match.runtimeFraction;
+  const runtimeFraction = match.runtimeFraction;
   if (runtimeFraction === undefined) return true;
   const fractionPerMillion = runtimeFraction.runtimeKey === undefined
     ? runtimeFraction.fractionPerMillion
@@ -10903,6 +10902,7 @@ export class EnvoyProxy {
   private readonly xdsDeltaSentResourceLocators = new Map<string, Map<string, XdsResourceLocator>>();
   private readonly xdsVhdsRouteConfigurationSources = new Map<string, Record<string, unknown>>();
   private readonly xdsVhdsRouteConfigurationValidateClusters = new Map<string, boolean>();
+  private readonly virtualHostIndexes = new WeakMap<VirtualHost[], VirtualHostIndex>();
   private readonly vhdsVirtualHostsByRouteConfiguration = new Map<string, Map<string, VirtualHost>>();
   private readonly vhdsAnsweredAliases = new Set<string>();
   private readonly vhdsWaiters = new Map<string, Set<() => void>>();
@@ -12579,10 +12579,16 @@ export class EnvoyProxy {
   private async selectVirtualHostForRequest(listener: HttpListener, host: string): Promise<VirtualHost | undefined> {
     const routeConfigurationName = listener.vhdsRouteConfigurationName;
     const select = (): VirtualHost | undefined => {
-      const dynamicVirtualHosts = routeConfigurationName === undefined
-        ? []
-        : [...(this.vhdsVirtualHostsByRouteConfiguration.get(routeConfigurationName)?.values() ?? [])];
-      return selectVirtualHost([...dynamicVirtualHosts, ...listener.virtualHosts], host);
+      const dynamicHosts = routeConfigurationName === undefined
+        ? undefined
+        : this.vhdsVirtualHostsByRouteConfiguration.get(routeConfigurationName);
+      // RDS replaces the array and VHDS replaces the map on each snapshot.
+      let index = this.virtualHostIndexes.get(listener.virtualHosts);
+      if (index === undefined || index.dynamicHosts !== dynamicHosts) {
+        index = new VirtualHostIndex(listener.virtualHosts, dynamicHosts);
+        this.virtualHostIndexes.set(listener.virtualHosts, index);
+      }
+      return index.select(host);
     };
     const selected = select();
     if (selected !== undefined || routeConfigurationName === undefined) return selected;

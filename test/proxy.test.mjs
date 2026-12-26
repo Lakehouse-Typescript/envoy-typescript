@@ -21833,6 +21833,33 @@ test('matches exact virtual hosts before suffix and prefix wildcards', async () 
   }
 });
 
+test('prefers the longest suffix before prefixes and requires nonempty wildcard matches', async () => {
+  const bootstrap = httpBootstrap(8080);
+  const routeConfig = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.route_config;
+  routeConfig.virtual_hosts = ['*', 'api.*', 'api.v1.*', '*.test', '*.v1.test'].map((domain, index) => ({
+    name: `host-${index}`,
+    domains: [domain],
+    routes: [{ match: { prefix: '/' }, direct_response: { status: 200 + index } }],
+  }));
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    for (const [host, expected] of [
+      ['api.v1.test', 204],
+      ['api.v1.other.test', 203],
+      ['api.v1.other', 202],
+      ['api.other', 201],
+      ['api.', 200],
+      ['.test', 200],
+      ['unknown', 200],
+    ]) {
+      assert.equal((await sendHttp(listener.port, { host })).status, expected, host);
+    }
+  } finally {
+    await proxy.stop();
+  }
+});
+
 test('selects virtual hosts from the configured header', async () => {
   const bootstrap = httpBootstrap(8080);
   const routeConfig = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.route_config;
@@ -22344,6 +22371,38 @@ test('supports present and absent query-parameter routes', async () => {
     assert.equal((await sendHttp(listener.port, { host: 'api.example.test', path: '/present' })).status, 404);
     assert.equal((await sendHttp(listener.port, { host: 'api.example.test', path: '/absent' })).status, 202);
     assert.equal((await sendHttp(listener.port, { host: 'api.example.test', path: '/absent?flag=1' })).status, 404);
+  } finally {
+    await proxy.stop();
+  }
+});
+
+test('uses the first raw query value across ordered route candidates', async () => {
+  const bootstrap = httpBootstrap(8080);
+  const routeConfig = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.route_config;
+  routeConfig.virtual_hosts[0].routes = ['second', 'first', ''].map((value, index) => ({
+    match: {
+      path: '/items',
+      case_sensitive: false,
+      query_parameters: [
+        { name: 'flag', present_match: true },
+        { name: 'key', string_match: { exact: value } },
+      ],
+    },
+    direct_response: { status: 200 + index },
+  }));
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    for (const [query, expected] of [
+      ['flag&key=first&key=second', 201],
+      ['key=second&key=first&flag=', 200],
+      ['flag&key&key=second', 202],
+      ['key=second', 404],
+      ['flag', 404],
+    ]) {
+      const response = await sendHttp(listener.port, { host: 'api.example.test', path: `/ITEMS?${query}` });
+      assert.equal(response.status, expected, query);
+    }
   } finally {
     await proxy.stop();
   }
