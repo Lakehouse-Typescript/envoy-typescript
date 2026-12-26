@@ -30,6 +30,8 @@ listeners, filters, clusters, discovery, transport security, and observability.
 
 ## Quick start
 
+The installed command is `envoy`. Its aliases are `envoy-ts` and `envoy-typescript`.
+
 Use Node.js 22 or newer. Start a local upstream in one terminal.
 
 ```sh

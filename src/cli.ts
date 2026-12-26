@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
+import { cliName } from './cli-name.js';
 
 import { readBootstrap } from './config.js';
 import { EnvoyProxy } from './proxy.js';
 
 function usage(): void {
-  process.stdout.write('Usage: envoy-typescript --config-path <bootstrap.yaml> [--service-zone <zone>]\n');
+  process.stdout.write(`Usage: ${cliName} --config-path <bootstrap.yaml> [--service-zone <zone>]\n\nOptions:\n  -h, --help  Show this help\n  --version   Print the version\n`);
 }
 
 function parseArguments(args: string[]): {
@@ -39,6 +41,8 @@ function parseArguments(args: string[]): {
     } else if (argument.startsWith('--service-zone=')) {
       serviceZone = argument.slice('--service-zone='.length);
       if (serviceZone.length === 0) return { help, error: '--service-zone requires a zone name' };
+    } else {
+      return { help, error: `Unknown argument ${argument}` };
     }
   }
   return {
@@ -49,11 +53,20 @@ function parseArguments(args: string[]): {
 }
 
 export async function main(args = process.argv.slice(2)): Promise<void> {
+  if (args.length === 1 && args[0] === '--version') {
+    const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+    console.log(version);
+    return;
+  }
   const options = parseArguments(args);
   if (options.help || options.error || !options.configPath) {
-    usage();
-    if (!options.help) process.exitCode = 2;
-    if (options.error) process.stderr.write(`${options.error}\n`);
+    if (options.help) {
+      usage();
+    } else {
+      const reason = options.error ?? 'Provide --config-path <bootstrap.yaml>';
+      process.stderr.write(`${cliName}: ${reason}. Run ${cliName} --help for usage.\n`);
+      process.exitCode = 2;
+    }
     return;
   }
   const config = await readBootstrap(options.configPath);

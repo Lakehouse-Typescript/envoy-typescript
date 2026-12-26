@@ -44,6 +44,8 @@
     "node": ">=22.0.0"
   },
   "bin": {
+    "envoy": "dist/bin.js",
+    "envoy-ts": "dist/bin.js",
     "envoy-typescript": "dist/bin.js"
   },
   "files": [
