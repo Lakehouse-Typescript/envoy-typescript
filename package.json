@@ -1,6 +1,6 @@
 {
   "name": "envoy-typescript",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Route HTTP, gRPC, and TCP traffic with an Envoy-compatible proxy written in TypeScript.",
   "repository": {
     "type": "git",
@@ -50,7 +50,8 @@
   },
   "files": [
     "binding.gyp",
-    "dist", "!dist/**/*.map",
+    "dist",
+    "!dist/**/*.map",
     "scripts/build-native.mjs",
     "native",
     "README.md",
