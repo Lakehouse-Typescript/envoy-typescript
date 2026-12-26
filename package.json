@@ -1,7 +1,7 @@
 {
   "name": "envoy-typescript",
   "version": "0.3.0",
-  "description": "Route network traffic with an Envoy-compatible proxy written in TypeScript.",
+  "description": "Route HTTP, gRPC, and TCP traffic with an Envoy-compatible proxy written in TypeScript.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/envoy-typescript.git"

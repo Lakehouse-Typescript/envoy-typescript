@@ -412,4 +412,4 @@
 - Bootstrap static and admin runtime layers with layered `/runtime` inspection.
 - Shutdown, listener address reporting, and restart after shutdown.
 
-The tracked [roadmap](../ROADMAP.md) describes the compatibility work in progress.
+See the [roadmap](../ROADMAP.md) for compatibility milestones and planned features.

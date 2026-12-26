@@ -1,4 +1,6 @@
-# Envoy features
+# Envoy TypeScript features
+
+[Quick start](README.md#quick-start) · [envoy-typescript](README.md)
 
 ## Route requests
 

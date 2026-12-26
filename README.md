@@ -1,30 +1,9 @@
-# envoy-typescript
+# Envoy TypeScript — HTTP, gRPC, and TCP proxy
+
+Route HTTP, gRPC, and TCP traffic with an Envoy-compatible proxy written in TypeScript. Configure listeners, filters, and upstream clusters using the Envoy v1.40.2 configuration model.
 
 Node.js 22.0.0+ · [`npm install envoy-typescript`][lh-pkg] ·
 [Ecosystem][lh-hub]
-
-An Envoy-compatible network proxy data plane implemented in TypeScript. The
-project follows Envoy's configuration model and upstream behavior, with the
-initial compatibility baseline set to Envoy v1.40.2.
-
-The runtime supports static bootstrap configuration, HTTP/1.1 and HTTP/2 routing
-and proxying, buffered request bodies, HTTP path and authority normalization,
-CORS, gRPC streams over HTTP/2, TCP proxy filter chains, downstream and upstream
-TLS, static and DNS-discovered upstream clusters, ordered aggregate-cluster failover,
-CDS cluster discovery, EDS endpoint assignments, RDS route tables, on-demand VHDS
-virtual hosts, LDS listeners, SDS certificates, validation contexts, generic HTTP
-credential secrets, and RTDS runtime layers through gRPC ADS with
-State-of-the-World or Delta discovery. Global LRS reports cluster, locality, and
-endpoint load through its own gRPC stream. Active HTTP, TCP, and gRPC health checks
-feed endpoint priority and healthy/degraded load balancing. Passive outlier
-detection ejects endpoints using consecutive failures, interval-based success
-rates and failure percentages, and configurable recovery backoff. Per-priority
-HTTP request circuit breakers apply concurrent
-request and retry limits, while HTTP/1.1 socket pools and HTTP/2 session pools
-bound connections and pending requests for each route priority. TCP proxy pools
-apply upstream connection and pending-connection limits. HTTP overflow responses
-include `x-envoy-overloaded`. The architecture is built to grow across Envoy
-listeners, filters, clusters, discovery, transport security, and observability.
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
@@ -57,6 +36,27 @@ curl --fail --show-error http://127.0.0.1:10000/
 ```
 
 The listener routes requests to the upstream at `127.0.0.1:8080`.
+
+## Proxy configuration
+
+The runtime supports static bootstrap configuration, HTTP/1.1 and HTTP/2 routing
+and proxying, buffered request bodies, HTTP path and authority normalization,
+CORS, gRPC streams over HTTP/2, TCP proxy filter chains, downstream and upstream
+TLS, static and DNS-discovered upstream clusters, ordered aggregate-cluster failover,
+CDS cluster discovery, EDS endpoint assignments, RDS route tables, on-demand VHDS
+virtual hosts, LDS listeners, SDS certificates, validation contexts, generic HTTP
+credential secrets, and RTDS runtime layers through gRPC ADS with
+State-of-the-World or Delta discovery. Global LRS reports cluster, locality, and
+endpoint load through its own gRPC stream. Active HTTP, TCP, and gRPC health checks
+feed endpoint priority and healthy/degraded load balancing. Passive outlier
+detection ejects endpoints using consecutive failures, interval-based success
+rates and failure percentages, and configurable recovery backoff. Per-priority
+HTTP request circuit breakers apply concurrent
+request and retry limits, while HTTP/1.1 socket pools and HTTP/2 session pools
+bound connections and pending requests for each route priority. TCP proxy pools
+apply upstream connection and pending-connection limits. HTTP overflow responses
+include `x-envoy-overloaded`. The architecture is built to grow across Envoy
+listeners, filters, clusters, discovery, transport security, and observability.
 
 ## Guides
 
