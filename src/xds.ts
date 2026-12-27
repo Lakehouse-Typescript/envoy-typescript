@@ -1,6 +1,8 @@
 import { isIP } from 'node:net';
 import { ConfigurationError, endpointHashKeyFromMetadata, endpointProxyProtocolAddedTlvsFromMetadata, type Endpoint, type EndpointHealthStatus, type EndpointLocality, type NetworkAddress, type XdsNodeIdentity } from './config.js';
 
+const protobufUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 export const EDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment';
 export const RDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.route.v3.RouteConfiguration';
 export const VHDS_RESOURCE_TYPE_URL = 'type.googleapis.com/envoy.config.route.v3.VirtualHost';
@@ -426,7 +428,7 @@ export function decodeLoadStatsResponse(bytes: Buffer): LrsServerResponse {
   const fields = decodeFields(bytes, 'LoadStatsResponse');
   const clusters = repeatedBytesFields(fields, 1, 'LoadStatsResponse.clusters').map((value) => {
     try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(value);
+      return protobufUtf8.decode(value);
     } catch {
       throw new ConfigurationError('LoadStatsResponse.clusters must contain valid UTF-8');
     }
@@ -515,7 +517,7 @@ function stringField(fields: WireField[], number: number, path: string, required
   const bytes = bytesField(fields, number, path, required);
   if (bytes === undefined) return undefined;
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return protobufUtf8.decode(bytes);
   } catch {
     throw new ConfigurationError(`${path} must contain valid UTF-8`);
   }
@@ -706,7 +708,7 @@ function decodeDeltaResource(bytes: Buffer, path: string): XdsDeltaResource {
     version: stringField(fields, 1, `${path}.version`) ?? '',
     aliases: repeatedBytesFields(fields, 4, `${path}.aliases`).map((alias, aliasIndex) => {
       try {
-        return new TextDecoder('utf-8', { fatal: true }).decode(alias);
+        return protobufUtf8.decode(alias);
       } catch {
         throw new ConfigurationError(`${path}.aliases[${aliasIndex}] must contain valid UTF-8`);
       }
@@ -730,7 +732,7 @@ export function decodeDeltaDiscoveryResponse(bytes: Buffer): XdsDeltaDiscoveryRe
   const removedResourceNames: XdsDeltaResourceName[] = repeatedBytesFields(fields, 6, `${path}.removed_resources`)
     .map((resourceName, index) => {
       try {
-        return { name: new TextDecoder('utf-8', { fatal: true }).decode(resourceName) };
+        return { name: protobufUtf8.decode(resourceName) };
       } catch {
         throw new ConfigurationError(`${path}.removed_resources[${index}] must contain valid UTF-8`);
       }
@@ -3484,7 +3486,7 @@ function decodeProtoScalar(field: WireField, descriptor: RouteProtoField, path: 
     }
     if (descriptor.kind === 'base64') return field.bytes.toString('base64');
     try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(field.bytes);
+      return protobufUtf8.decode(field.bytes);
     } catch {
       throw new ConfigurationError(`${path} must contain valid UTF-8`);
     }

@@ -39,6 +39,14 @@ The response is `Hello from the upstream`. To check each hop, run
 `curl --fail http://127.0.0.1:8080/` directly. Both requests should return
 the same body. Press Ctrl+C in each server terminal when you finish.
 
+To measure a request through the proxy, run the command below while both
+processes are running. Repeat it with port `8080` for the direct route.
+The two times are in seconds and include connection setup.
+
+```sh
+curl --fail --silent --show-error -o /dev/null -w 'first byte %{time_starttransfer}  total %{time_total}\n' http://127.0.0.1:10000/
+```
+
 ## Proxy configuration
 
 The runtime supports static bootstrap configuration, HTTP/1.1 and HTTP/2 routing

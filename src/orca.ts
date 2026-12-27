@@ -1,5 +1,7 @@
 import { ConfigurationError } from './config.js';
 
+const protobufUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 export interface OrcaLoadReport {
   cpuUtilization: number;
   memUtilization: number;
@@ -130,7 +132,7 @@ function stringField(fields: readonly WireField[], number: number, path: string)
   const field = lastField(fields, number, 2);
   if (field?.bytes === undefined) return '';
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(field.bytes);
+    return protobufUtf8.decode(field.bytes);
   } catch {
     throw new ConfigurationError(path + ' must contain valid UTF-8');
   }

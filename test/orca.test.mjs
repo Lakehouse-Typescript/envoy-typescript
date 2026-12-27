@@ -59,6 +59,7 @@ test('decodes ORCA protobuf scalars, maps, uint64 values, and unknown fields', (
     encodeDoubleField(6, 125.25),
     encodeDoubleField(7, 2.5),
     encodeBytesField(8, encodeMapEntry('pool', 0.8)),
+    encodeBytesField(8, encodeMapEntry('\uFEFFpool', 0.25)),
     encodeDoubleField(9, 0.55),
     encodeVarintField(20, 44),
     Buffer.concat([encodeTag(21, 3), encodeVarintField(1, 2), encodeTag(21, 4)]),
@@ -72,7 +73,7 @@ test('decodes ORCA protobuf scalars, maps, uint64 values, and unknown fields', (
   assert.deepEqual({ ...report.utilization }, { cpu: 0.65 });
   assert.equal(report.rpsFractional, 125.25);
   assert.equal(report.eps, 2.5);
-  assert.deepEqual({ ...report.namedMetrics }, { pool: 0.8 });
+  assert.deepEqual({ ...report.namedMetrics }, { pool: 0.8, '\uFEFFpool': 0.25 });
   assert.equal(report.applicationUtilization, 0.55);
 });
 

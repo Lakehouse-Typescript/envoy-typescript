@@ -4605,14 +4605,14 @@ test('encodes LRS requests and decodes management-selected reporting settings', 
 
   const response = decodeLoadStatsResponse(Buffer.concat([
     encodeStringField(1, 'backend'),
-    encodeStringField(1, 'metrics'),
+    encodeStringField(1, '\uFEFFmetrics'),
     encodeBytesField(2, interval),
     encodeVarintField(3, 1),
     encodeVarintField(4, 1),
     encodeStringField(99, 'future field'),
   ]));
   assert.deepEqual(response, {
-    clusters: ['backend', 'metrics'],
+    clusters: ['backend', '\uFEFFmetrics'],
     loadReportingIntervalMs: 1_250.5,
     reportEndpointGranularity: true,
     sendAllClusters: true,
