@@ -68,9 +68,9 @@ requests.
 The configured header defaults to `Authorization`. Set `header` to use another
 header, and set `header_value_prefix` to add a scheme such as `Bearer `. With
 `overwrite` disabled, a request that already contains the configured header
-keeps its value. `allow_request_without_credential` controls whether a request
-continues upstream when the credential is unavailable or cannot be written as
-an HTTP header. Its default value is `false`.
+keeps its value. Set `allow_request_without_credential` to `true` to forward requests
+even when the credential is absent or unsuitable for an HTTP header.
+The default (`false`) requires a usable credential.
 
 Add the secret under `static_resources.secrets`.
 
@@ -470,9 +470,8 @@ The token and HMAC secrets can use generic SDS data sources.
 
 `forward_bearer_token` writes the access token to the request's `Authorization`
 header. `forward_id_token.header` can forward the ID token to a named header.
-`preserve_authorization_header` keeps the incoming authorization value when the
-filter does not forward an access token. These settings provide explicit
-ownership of the request authorization header.
+`preserve_authorization_header` retains the incoming authorization value
+when access-token forwarding is off.
 
 Token cookies use Secure and HttpOnly attributes, with configurable path,
 SameSite, and partitioned-cookie settings. The default runtime behavior writes
@@ -569,9 +568,9 @@ http_filters:
 
 The HTTP connection manager uses a five-minute `stream_idle_timeout` by default.
 Request data, request trailers, and downstream response writes reset the timer.
-An expired stream returns HTTP 408 while request decoding is incomplete and
-HTTP 504 after request decoding has completed. If the downstream response has
-started, the stream closes when it becomes idle.
+An idle timeout returns HTTP 408 during request decoding and HTTP 504 after
+decoding completes. Once the downstream response starts, an idle timeout
+closes the stream.
 
 A route action's `idle_timeout` replaces the connection-manager value for that
 route. Set it to `0s` to disable the route's stream idle timeout.
@@ -615,15 +614,14 @@ drain_timeout: 5s
 ## HTTP request timeouts
 
 The HTTP connection manager's `request_timeout` sets an absolute limit for
-receiving and decoding a request. It is disabled by default and does not reset
-when request data arrives. The timer starts when the parsed request reaches the
-connection manager and stays active while the request body passes through
-decoding filters. It clears when the request has been processed for upstream
-forwarding or when a response begins.
+receiving and decoding a request. This timer is off by default. When configured,
+it starts as soon as the parsed request reaches the connection manager and
+keeps a fixed deadline as data arrives and filters decode the body. It clears
+when processing for upstream forwarding completes or a response begins.
 
-An expired timeout returns HTTP 408 while request decoding is incomplete and
-HTTP 504 after the complete request has arrived. The behavior covers HTTP/1.1
-and HTTP/2, including CONNECT and configured upgrades.
+At the deadline, the connection manager returns HTTP 408 during request
+decoding or HTTP 504 after the full request arrives. This behavior covers
+HTTP/1.1 and HTTP/2, including CONNECT and configured upgrades.
 
 ```yaml
 request_timeout: 30s

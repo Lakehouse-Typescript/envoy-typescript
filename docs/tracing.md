@@ -207,8 +207,8 @@ access-log substitution syntax, with unresolved operators resolving to an empty
 value. Empty resolved values are omitted from the span.
 
 OpenTelemetry custom tags default to string attributes. Set `value_type` to
-`INT`, `DOUBLE`, or `BOOL` to emit a native OTLP value when the resolved value
-can be converted. Values that cannot be converted are emitted as strings.
+`INT`, `DOUBLE`, or `BOOL` for native OTLP values. Each value that passes
+conversion uses the selected type. Other values retain their string form.
 
 ```yaml
 tracing:

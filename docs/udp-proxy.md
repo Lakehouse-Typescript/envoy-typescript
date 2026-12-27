@@ -108,7 +108,7 @@ The static `envoy.filters.udp.session.http_capsule` filter encodes downstream UD
 
 Configure `tunneling_config` to send UDP sessions through an HTTP/2 proxy using the CONNECT-UDP protocol. The selected upstream cluster uses HTTP/2, and each UDP session receives its own extended CONNECT stream on the shared upstream HTTP/2 connection.
 
-Tunnel request headers support Envoy's CEL, file-content, query-free request-header, metadata, and generic-secret formatter extensions. Use `%CEL(expression)%` or `%TYPED_CEL(expression)%` for source and destination addresses, connection state, metadata, and filter state. The CEL runtime provides standard expressions and string predicates, while string conversion, concatenation, and additional string functions can be enabled in `cel_config`. Use `%FILE_CONTENT(path)%`, `%REQ_WITHOUT_QUERY(header?fallback)%`, `%METADATA(...)%`, or `%SECRET(name)%` for the other formatter extensions. A configured file is loaded during startup and refreshed asynchronously as each tunnel opens, so updates are reflected in subsequent UDP sessions. Its latest successful contents remain available when a later refresh cannot read the file. Generic secrets can come from static bootstrap secrets or rotate through ADS/SDS.
+Tunnel request headers support Envoy's CEL, file-content, query-free request-header, metadata, and generic-secret formatter extensions. Use `%CEL(expression)%` or `%TYPED_CEL(expression)%` for source and destination addresses, connection state, metadata, and filter state. The CEL runtime provides standard expressions and string predicates, while string conversion, concatenation, and additional string functions can be enabled in `cel_config`. Use `%FILE_CONTENT(path)%`, `%REQ_WITHOUT_QUERY(header?fallback)%`, `%METADATA(...)%`, or `%SECRET(name)%` for the other formatter extensions. A configured file is loaded during startup and refreshed asynchronously as each tunnel opens, so updates are reflected in subsequent UDP sessions. Each session uses the latest successful read, including during a file refresh error. Generic secrets can come from static bootstrap secrets or rotate through ADS/SDS.
 
 ```yaml
 session_filters:
@@ -216,7 +216,7 @@ session_filters:
 
 Add an `authz` cluster with `http2_protocol_options` and the authorization service endpoint. When the service allows a session, buffered datagrams are replayed in order. A denied check closes the session. Set `failure_mode_allow: true` to forward traffic after an authorization service error.
 
-`buffer_options` keeps datagrams received while a check is pending. Its limits apply to each session. Without this block, datagrams received during the check are not retained. Each configured authorization filter runs in order before the session forwards traffic. The filter records `total`, `active`, `ok`, `denied`, `error`, `failure_mode_allowed`, and `buffer_overflow` counters under `udp.session.ext_authz.<stat_prefix>`.
+`buffer_options` keeps datagrams received while a check is pending. Its limits apply to each session. The default behavior discards datagrams received during the check. Each configured authorization filter runs in order before the session forwards traffic. The filter records `total`, `active`, `ok`, `denied`, `error`, `failure_mode_allowed`, and `buffer_overflow` counters under `udp.session.ext_authz.<stat_prefix>`.
 
 ## UDP Dynamic Forward Proxy
 

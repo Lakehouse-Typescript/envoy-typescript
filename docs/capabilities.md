@@ -90,14 +90,13 @@
   validated URL schemes.
   HTTP stream idle timeouts default to five minutes, reset on request and
   response activity, and honor route-level `idle_timeout` overrides, including
-  `0s` to disable the route timeout. Idle incomplete requests receive HTTP 408,
-  completed requests waiting for a response receive HTTP 504, and idle streams
-  with a started response close. The behavior covers HTTP/1.1, HTTP/2, upgrades,
-  and CONNECT tunnels. The HCM `request_timeout` provides an independent absolute
-  request-completion deadline across HTTP/1.1 and HTTP/2. It stays active while
-  request decoding filters process the body and returns HTTP 408 for incomplete
-  requests or HTTP 504 after the complete request arrives. Request activity does
-  not reset this deadline.
+  `0s` to disable the route timeout. Idle streams receive HTTP 408 during request
+  decoding or HTTP 504 while a completed request awaits a response. Once a
+  response has started, an idle stream closes. This applies to HTTP/1.1, HTTP/2,
+  upgrades and CONNECT tunnels. The HCM `request_timeout` sets a fixed deadline
+  across HTTP/1.1 and HTTP/2. It covers request body decoding filters and stays
+  fixed as data arrives. It returns HTTP 408 during request receipt or HTTP 504
+  after the complete request arrives.
   Route upstream response deadlines support `timeout`, gRPC `max_grpc_timeout`
   and `grpc_timeout_offset`, plus the overriding
   `x-envoy-upstream-rq-timeout-ms` header. Full-stream deadlines support the

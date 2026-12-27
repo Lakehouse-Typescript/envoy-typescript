@@ -5,13 +5,13 @@ Route HTTP, gRPC, and TCP traffic with an Envoy-compatible proxy written in Type
 Node.js 22.0.0+ · [`npm install envoy-typescript`][lh-pkg] ·
 [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Proxy configuration](#proxy-configuration) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 ## Quick start
 
 The installed command is `envoy`. Its aliases are `envoy-ts` and `envoy-typescript`.
 
-Use Node.js 22 or newer. Start a local upstream in one terminal.
+Use Node.js 22 or newer. This example sends traffic from the proxy on port `10000` to a local HTTP server on port `8080`. Start that server in one terminal.
 
 ```sh
 node --input-type=module <<'EOF'
@@ -21,7 +21,7 @@ createServer((_, response) => response.end('Hello from the upstream'))
 EOF
 ```
 
-From the repository root, start the proxy in another terminal.
+In a second terminal, build the proxy from the repository root and load the [example configuration](examples/bootstrap.yaml).
 
 ```sh
 npm ci
@@ -29,7 +29,7 @@ npm run build
 npm start -- --config-path examples/bootstrap.yaml
 ```
 
-Send a request through the example listener.
+Keep both processes running. In a third terminal, send a request to the proxy listener.
 
 ```sh
 curl --fail --show-error http://127.0.0.1:10000/
@@ -37,11 +37,11 @@ curl --fail --show-error http://127.0.0.1:10000/
 
 The response is `Hello from the upstream`. To check each hop, run
 `curl --fail http://127.0.0.1:8080/` directly. Both requests should return
-the same body. Press Ctrl+C in each server terminal when you finish.
+the same body. Keep both processes running for the timing check below.
 
 To measure a request through the proxy, run the command below while both
 processes are running. Repeat it with port `8080` for the direct route.
-The two times are in seconds and include connection setup.
+The two times are in seconds and include connection setup. Press Ctrl+C in each server terminal when you finish.
 
 ```sh
 curl --fail --silent --show-error -o /dev/null -w 'first byte %{time_starttransfer}  total %{time_total}\n' http://127.0.0.1:10000/

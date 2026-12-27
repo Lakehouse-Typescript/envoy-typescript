@@ -91,7 +91,7 @@ function validateCelRegexPatterns(value: unknown, visited = new Set<object>()): 
   for (const entry of Object.values(value)) validateCelRegexPatterns(entry, visited);
 }
 
-export function parseEnvoyCelExpression(expression: string) {
+export function parseEnvoyCelExpression(expression: string): ReturnType<typeof parse> {
   const parsed = parse(expression);
   if (containsCelComprehension(parsed.expr)) disabledCelFeature('comprehensions');
   validateCelRegexPatterns(parsed.expr);

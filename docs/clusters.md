@@ -437,8 +437,8 @@ an explicit value. Zone-aware routing runs at priority zero, defaults to
 considering every request, and uses a minimum upstream size of six healthy
 hosts. Its `routing_enabled`, `min_cluster_size`, and
 `fail_traffic_on_panic` fields configure request sampling, the healthy-host
-threshold, and panic handling. If locality routing is not selected for a pick,
-the configured endpoint policy handles the selection.
+threshold, and panic handling. The configured endpoint policy handles each
+pick that skips locality routing.
 
 The round-robin, least-request, and random typed load-balancing policies accept
 `locality_lb_config.zone_aware_lb_config`. That extension form also supports

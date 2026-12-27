@@ -37,7 +37,7 @@ access_log:
 Text formats support request and response headers, request paths and query
 parameters, protocol, response status, route name, start time, duration, and
 downstream socket addresses. JSON values are emitted as strings. Enabling
-`omit_empty_values` leaves out fields whose formatter value is missing.
+`omit_empty_values` includes only fields for which the formatter supplies a value.
 
 The file sink appends records asynchronously. Each format controls its own
 line endings, and a trailing newline can be included in a text format.
