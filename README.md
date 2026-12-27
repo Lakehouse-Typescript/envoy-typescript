@@ -146,6 +146,17 @@ empty-cluster behavior. It runs separately from the standard test suite.
 
 See [UPSTREAM.md](UPSTREAM.md) for the upstream contract and [ROADMAP.md](ROADMAP.md) for project direction.
 
+### Trace a rate-limit decision
+
+The local gRPC fixture checks the descriptor sent for a route, the service
+decision and the response headers. It also exercises policies that run when
+the stream ends.
+
+```sh
+npm run build
+node --test test/rate-limit.test.mjs
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
