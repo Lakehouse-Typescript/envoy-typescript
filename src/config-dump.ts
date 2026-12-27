@@ -566,3 +566,19 @@ export function endpointConfigDump(
     dynamic_endpoint_configs: dynamicConfigs,
   });
 }
+
+/** Match ConfigDumpError and optionally narrow its statusCode. */
+export function isConfigDumpError<
+  Value extends ConfigDumpError['statusCode'],
+>(
+  error: unknown, status: Value, ...others: Value[]
+): error is ConfigDumpError & { readonly statusCode: Value };
+export function isConfigDumpError(
+  error: unknown, ...statuses: ConfigDumpError['statusCode'][]
+): error is ConfigDumpError;
+export function isConfigDumpError(
+  error: unknown, ...statuses: ConfigDumpError['statusCode'][]
+): error is ConfigDumpError {
+  return error instanceof ConfigDumpError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}

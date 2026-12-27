@@ -120,6 +120,12 @@ Use `await using` with `EnvoyProxy` to call `stop()` on scope exit.
 Keep the proxy in scope while routing traffic. Leaving the scope waits for the same
 shutdown operation as an explicit stop.
 
+## Narrow caught errors
+
+Import `isConfigDumpError` from `envoy-typescript/errors`.
+`isConfigDumpError(error, 404)` narrows `error.statusCode` to `404`. Pass
+several values to match any of them, or just `error` to match the class.
+
 ## Development
 
 ```sh
