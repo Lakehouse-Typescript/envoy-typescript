@@ -24,7 +24,7 @@ EOF
 From the repository root, start the proxy in another terminal.
 
 ```sh
-npm install
+npm ci
 npm run build
 npm start -- --config-path examples/bootstrap.yaml
 ```
@@ -35,7 +35,9 @@ Send a request through the example listener.
 curl --fail --show-error http://127.0.0.1:10000/
 ```
 
-The listener routes requests to the upstream at `127.0.0.1:8080`.
+The response is `Hello from the upstream`. To check each hop, run
+`curl --fail http://127.0.0.1:8080/` directly. Both requests should return
+the same body. Press Ctrl+C in each server terminal when you finish.
 
 ## Proxy configuration
 
