@@ -1068,7 +1068,7 @@ interface ClusterRuntime {
   pickFirstEndpointOrders: Map<number, number[]>;
   pickFirstMembershipRevision: number;
   leastRequestSchedulerSeed: number;
-  healthCheckStates: Map<string, ActiveHealthCheckState>;
+  healthChecksByEndpoint: Map<string, ActiveHealthCheckState[]>;
   outlierEndpointKeys: string[];
   outlierDetector?: OutlierDetector;
   outlierSweepTimer?: NodeJS.Timeout;
@@ -1161,11 +1161,9 @@ function orcaOobReportingPolicy(
 interface LrsSelectionState extends LrsServerResponse {}
 
 interface ActiveHealthCheckState {
-  id: string;
-  endpointKey: string;
-  endpointOrdinal: number;
-  checkerIndex: number;
+  endpointIndex: number;
   config: ActiveHealthCheck;
+  firstCheckPending: boolean;
   degraded: boolean;
   timer?: NodeJS.Timeout;
   timeoutTimer?: NodeJS.Timeout;
@@ -11540,16 +11538,10 @@ export class EnvoyProxy {
         ...(addedViaApi ? { added_via_api: true } : {}),
         host_statuses: this.adminClusterHosts(runtime).map(({ hostRuntime, endpoint, endpointIndex }) => {
           const endpointKey = hostRuntime.outlierEndpointKeys[endpointIndex];
-          const endpointIdentity = activeHealthEndpointIdentity(endpoint);
-          const activeChecks = [...hostRuntime.healthCheckStates.values()]
-            .filter((state) => state.endpointKey === endpointIdentity);
+          const activeChecks = this.activeHealthChecksForEndpoint(hostRuntime, endpointIndex);
           const failedActiveHealthCheck = activeChecks.some((state) => state.unhealthy);
           const failedActiveDegradedCheck = activeChecks.some((state) => state.degraded);
-          const pendingActiveHealthCheck = activeChecks.some((state) => !state.disposed
-            && state.consecutiveFailures === 0
-            && state.consecutiveSuccesses === 0
-            && !state.unhealthy
-            && !state.degraded);
+          const pendingActiveHealthCheck = activeChecks.some((state) => state.firstCheckPending);
           const failedOutlierCheck = endpointKey !== undefined
             && hostRuntime.outlierDetector?.isEjected(endpointKey) === true;
           const failedDegradedOutlierDetection = endpointKey !== undefined
@@ -11818,7 +11810,7 @@ export class EnvoyProxy {
       pickFirstEndpointOrders: new Map(),
       pickFirstMembershipRevision: 0,
       leastRequestSchedulerSeed: randomInt(0, 4_294_967_296),
-      healthCheckStates: new Map(),
+      healthChecksByEndpoint: new Map(),
       outlierEndpointKeys: endpointKeys,
       trafficSeen: false,
       retired: false,
@@ -13171,6 +13163,7 @@ export class EnvoyProxy {
     runtime.weightedLeastRequestSchedulers.clear();
     runtime.localitySchedulers.clear();
     runtime.consistentHashTables.clear();
+    if (runtime.healthChecksByEndpoint.size > 0) this.reconcileActiveHealthChecks(runtime);
     if (this.started) this.reconcileOrcaOobReporting(runtime);
   }
 
@@ -14983,9 +14976,15 @@ export class EnvoyProxy {
 
   private stopActiveHealthChecks(): void {
     for (const runtime of [...this.clusters.values(), ...this.retiredClusters]) {
-      for (const state of runtime.healthCheckStates.values()) this.disposeActiveHealthCheckState(state);
-      runtime.healthCheckStates.clear();
+      this.clearActiveHealthChecks(runtime);
     }
+  }
+
+  private clearActiveHealthChecks(runtime: ClusterRuntime): void {
+    for (const checks of runtime.healthChecksByEndpoint.values()) {
+      for (const state of checks) this.disposeActiveHealthCheckState(state);
+    }
+    runtime.healthChecksByEndpoint.clear();
   }
 
   private syncOutlierDetectionTimers(): void {
@@ -15012,44 +15011,47 @@ export class EnvoyProxy {
     runtime.consistentHashTables.clear();
   }
 
+  private activeHealthChecksForEndpoint(runtime: ClusterRuntime, endpointIndex: number): readonly ActiveHealthCheckState[] {
+    return runtime.healthChecksByEndpoint.get(runtime.outlierEndpointKeys[endpointIndex]) ?? [];
+  }
+
   private reconcileActiveHealthChecks(runtime: ClusterRuntime): void {
-    if (!this.started || runtime.retired) return;
+    if (!this.started || runtime.retired || runtime.config.healthChecks.length === 0) return;
     if (runtime.config.upstreamTls !== undefined && runtime.tlsOptions === undefined) {
-      for (const state of runtime.healthCheckStates.values()) this.disposeActiveHealthCheckState(state);
-      runtime.healthCheckStates.clear();
+      this.clearActiveHealthChecks(runtime);
       return;
     }
-    const wanted = new Map<string, Omit<ActiveHealthCheckState, 'degraded' | 'timer' | 'timeoutTimer' | 'consecutiveFailures' | 'consecutiveSuccesses' | 'unhealthy' | 'disposed'>>();
-    const endpointOrdinals = new Map<string, number>();
-    for (const endpoint of runtime.config.endpoints) {
-      const endpointKey = activeHealthEndpointIdentity(endpoint);
-      const endpointOrdinal = endpointOrdinals.get(endpointKey) ?? 0;
-      endpointOrdinals.set(endpointKey, endpointOrdinal + 1);
-      runtime.config.healthChecks.forEach((config, checkerIndex) => {
-        const id = `${checkerIndex}\u0000${endpointKey}\u0000${endpointOrdinal}`;
-        wanted.set(id, { id, endpointKey, endpointOrdinal, checkerIndex, config });
-      });
+    // Runtime keys include the ordinal of repeated endpoints. Indices can move when a host drains.
+    const { healthChecksByEndpoint, outlierEndpointKeys } = runtime;
+    const wanted = new Set(outlierEndpointKeys);
+    for (const [key, checks] of healthChecksByEndpoint) {
+      if (wanted.has(key)) continue;
+      for (const state of checks) this.disposeActiveHealthCheckState(state);
+      healthChecksByEndpoint.delete(key);
     }
-    for (const [id, state] of runtime.healthCheckStates) {
-      if (wanted.has(id)) continue;
-      this.disposeActiveHealthCheckState(state);
-      runtime.healthCheckStates.delete(id);
-    }
-    for (const [id, desired] of wanted) {
-      if (runtime.healthCheckStates.has(id)) continue;
-      const state: ActiveHealthCheckState = {
-        ...desired,
+    for (const [endpointIndex, key] of outlierEndpointKeys.entries()) {
+      const existing = healthChecksByEndpoint.get(key);
+      if (existing !== undefined) {
+        for (const state of existing) state.endpointIndex = endpointIndex;
+        continue;
+      }
+      const checks = runtime.config.healthChecks.map<ActiveHealthCheckState>((config) => ({
+        endpointIndex,
+        config,
+        firstCheckPending: true,
         degraded: false,
         consecutiveFailures: 0,
         consecutiveSuccesses: 0,
         unhealthy: false,
         disposed: false,
-      };
-      runtime.healthCheckStates.set(id, state);
-      const initialDelay = state.config.initialJitterMs > 0
-        ? Math.floor(Math.random() * state.config.initialJitterMs)
-        : 0;
-      this.scheduleActiveHealthCheck(runtime, state, initialDelay);
+      }));
+      healthChecksByEndpoint.set(key, checks);
+      for (const state of checks) {
+        const initialDelay = state.config.initialJitterMs > 0
+          ? Math.floor(Math.random() * state.config.initialJitterMs)
+          : 0;
+        this.scheduleActiveHealthCheck(runtime, state, initialDelay);
+      }
     }
   }
 
@@ -15082,23 +15084,9 @@ export class EnvoyProxy {
     state.timer.unref();
   }
 
-  private findActiveHealthEndpoint(runtime: ClusterRuntime, state: ActiveHealthCheckState): Endpoint | undefined {
-    let ordinal = 0;
-    for (const endpoint of runtime.config.endpoints) {
-      if (activeHealthEndpointIdentity(endpoint) !== state.endpointKey) continue;
-      if (ordinal === state.endpointOrdinal) return endpoint;
-      ordinal += 1;
-    }
-    return undefined;
-  }
-
   private async runActiveHealthCheck(runtime: ClusterRuntime, state: ActiveHealthCheckState): Promise<void> {
-    if (state.disposed || runtime.retired || runtime.healthCheckStates.get(state.id) !== state) return;
-    const endpoint = this.findActiveHealthEndpoint(runtime, state);
-    if (endpoint === undefined) {
-      this.reconcileActiveHealthChecks(runtime);
-      return;
-    }
+    if (state.disposed || runtime.retired) return;
+    const endpoint = runtime.config.endpoints[state.endpointIndex];
     const healthCheckCounterPrefix = `cluster.${runtime.config.name}.health_check${state.config.name ? `.name.${state.config.name}` : ''}`;
     this.incrementCounter(`${healthCheckCounterPrefix}.attempt`);
     let result: ActiveHealthCheckResult;
@@ -15107,7 +15095,7 @@ export class EnvoyProxy {
     } catch {
       result = { success: false, network: true, retriable: false };
     }
-    if (state.disposed || runtime.retired || runtime.healthCheckStates.get(state.id) !== state) return;
+    if (state.disposed || runtime.retired) return;
     const outcome = this.recordActiveHealthCheckResult(runtime, state, result);
     const delay = this.activeHealthCheckInterval(runtime, state, outcome);
     this.scheduleActiveHealthCheck(runtime, state, delay);
@@ -15119,11 +15107,10 @@ export class EnvoyProxy {
     result: ActiveHealthCheckResult,
   ): { health: 'HEALTHY' | 'UNHEALTHY'; pending: boolean } {
     const counterPrefix = `cluster.${runtime.config.name}.health_check${state.config.name ? `.name.${state.config.name}` : ''}`;
-    const endpointKey = `${state.endpointKey}\u0000${state.endpointOrdinal}`;
-    const endpointIndex = runtime.outlierEndpointKeys.indexOf(endpointKey);
-    const previousEndpointHealth = endpointIndex < 0
-      ? undefined
-      : this.endpointHealthStatus(runtime, endpointIndex);
+    const { endpointIndex } = state;
+    const endpointKey = runtime.outlierEndpointKeys[endpointIndex];
+    const previousEndpointHealth = this.endpointHealthStatus(runtime, endpointIndex);
+    state.firstCheckPending = false;
     let changed = false;
     let pending = false;
     const previousDegraded = state.degraded;
@@ -15165,16 +15152,11 @@ export class EnvoyProxy {
       }
     }
     if (result.success && !state.unhealthy) {
-      runtime.outlierDetector?.successfulActiveHealthCheck(
-        endpointKey,
-      );
+      runtime.outlierDetector?.successfulActiveHealthCheck(endpointKey);
     }
-    if (endpointIndex >= 0
-      && previousEndpointHealth !== undefined
-      && !endpointIsHealthyForSlowStart(previousEndpointHealth)
+    if (!endpointIsHealthyForSlowStart(previousEndpointHealth)
       && endpointIsHealthyForSlowStart(this.endpointHealthStatus(runtime, endpointIndex))) {
-      const currentKey = runtime.outlierEndpointKeys[endpointIndex];
-      if (currentKey !== undefined) runtime.endpointSlowStartStartedAtByKey.set(currentKey, performance.now());
+      runtime.endpointSlowStartStartedAtByKey.set(endpointKey, performance.now());
     }
     if (changed || previousDegraded !== state.degraded) {
       runtime.weightedLeastRequestSchedulers.clear();
@@ -15749,8 +15731,7 @@ export class EnvoyProxy {
     this.stopOrcaOobReportingForRuntime(runtime);
     if (runtime.outlierSweepTimer !== undefined) clearInterval(runtime.outlierSweepTimer);
     runtime.outlierSweepTimer = undefined;
-    for (const state of runtime.healthCheckStates.values()) this.disposeActiveHealthCheckState(state);
-    runtime.healthCheckStates.clear();
+    this.clearActiveHealthChecks(runtime);
     runtime.http1Agents.DEFAULT.destroy();
     runtime.http1Agents.HIGH.destroy();
     runtime.httpsAgents?.DEFAULT.destroy();
@@ -27081,6 +27062,29 @@ export class EnvoyProxy {
     return endpointOrder;
   }
 
+  private priorityCandidate(
+    runtime: ClusterRuntime,
+    priority: number,
+    endpointIndices: number[],
+  ): ClusterPriorityCandidate {
+    let healthyCount = 0;
+    let degradedCount = 0;
+    for (const index of endpointIndices) {
+      const health = this.endpointHealthStatus(runtime, index);
+      if (health === 'UNKNOWN' || health === 'HEALTHY') healthyCount += 1;
+      else if (health === 'DEGRADED') degradedCount += 1;
+    }
+    return {
+      runtime,
+      priority,
+      endpointIndices,
+      healthyCount,
+      degradedCount,
+      healthyAvailability: Math.min(100, Math.floor(140 * healthyCount / endpointIndices.length)),
+      degradedAvailability: Math.min(100, Math.floor(140 * degradedCount / endpointIndices.length)),
+    };
+  }
+
   private clusterPriorities(
     runtime: ClusterRuntime,
     subsetMetadata?: Record<string, unknown>,
@@ -27099,7 +27103,7 @@ export class EnvoyProxy {
     const endpointGroups = new Map<number, number[]>();
     runtime.config.endpoints.forEach((endpoint, index) => {
       if (subsetEndpointIndices !== undefined && !subsetEndpointIndices.has(index)) return;
-      if (runtime.drainingEndpointIndexes.has(index) || this.endpointHealthStatus(runtime, index) === 'DRAINING') return;
+      if (runtime.drainingEndpointIndexes.has(index) || endpoint.healthStatus === 'DRAINING') return;
       const priority = endpoint.priority ?? 0;
       const indices = endpointGroups.get(priority) ?? [];
       indices.push(index);
@@ -27112,19 +27116,7 @@ export class EnvoyProxy {
         const endpointIndices = randomSubsetting === undefined
           ? allEndpointIndices
           : this.selectRandomSubsettingEndpoints(runtime, allEndpointIndices, randomSubsetting.subsetSize);
-        const healthyCount = endpointIndices.filter((index) =>
-          this.endpointHealthStatus(runtime, index) === 'UNKNOWN' || this.endpointHealthStatus(runtime, index) === 'HEALTHY').length;
-        const degradedCount = endpointIndices.filter((index) =>
-          this.endpointHealthStatus(runtime, index) === 'DEGRADED').length;
-        return {
-          runtime,
-          priority,
-          endpointIndices,
-          healthyCount,
-          degradedCount,
-          healthyAvailability: Math.min(100, Math.floor(140 * healthyCount / endpointIndices.length)),
-          degradedAvailability: Math.min(100, Math.floor(140 * degradedCount / endpointIndices.length)),
-        };
+        return this.priorityCandidate(runtime, priority, endpointIndices);
       });
   }
 
@@ -27268,10 +27260,9 @@ export class EnvoyProxy {
     if (endpoint.healthStatus !== 'UNKNOWN' && endpoint.healthStatus !== 'HEALTHY' && endpoint.healthStatus !== 'DEGRADED') {
       return endpoint.healthStatus;
     }
-    const identity = activeHealthEndpointIdentity(endpoint);
+    if (runtime.healthChecksByEndpoint.size === 0 && runtime.outlierDetector === undefined) return endpoint.healthStatus;
     let activeDegraded = false;
-    for (const state of runtime.healthCheckStates.values()) {
-      if (state.endpointKey !== identity) continue;
+    for (const state of this.activeHealthChecksForEndpoint(runtime, endpointIndex)) {
       if (state.unhealthy) return 'UNHEALTHY';
       if (state.degraded) activeDegraded = true;
     }
@@ -27850,22 +27841,10 @@ export class EnvoyProxy {
         policy.randomSubsetting.subsetSize,
       );
       if (endpointIndices.length === 0) return undefined;
-      const healthyCount = endpointIndices.filter((index) => {
-        const health = this.endpointHealthStatus(runtime, index);
-        return health === 'UNKNOWN' || health === 'HEALTHY';
-      }).length;
-      const degradedCount = endpointIndices.filter((index) => this.endpointHealthStatus(runtime, index) === 'DEGRADED').length;
-      const subsetPriority: ClusterPriorityCandidate = {
-        ...priority,
-        endpointIndices,
-        healthyCount,
-        degradedCount,
-        healthyAvailability: Math.min(100, Math.floor(140 * healthyCount / endpointIndices.length)),
-        degradedAvailability: Math.min(100, Math.floor(140 * degradedCount / endpointIndices.length)),
-      };
-      const subsetAvailability: PriorityHostAvailability = healthyCount > 0
+      const subsetPriority = this.priorityCandidate(runtime, priority.priority, endpointIndices);
+      const subsetAvailability: PriorityHostAvailability = subsetPriority.healthyCount > 0
         ? 'HEALTHY'
-        : degradedCount > 0 ? 'DEGRADED' : 'ALL';
+        : subsetPriority.degradedCount > 0 ? 'DEGRADED' : 'ALL';
       return this.selectEndpointAtPriority(
         subsetPriority,
         metric,
@@ -27885,25 +27864,26 @@ export class EnvoyProxy {
     const slowStart = policy?.slowStart ?? runtime.config.slowStart;
     const localityWeighted = policy?.localityWeighted ?? runtime.config.localityWeighted;
     const zoneAware = policy?.zoneAware ?? runtime.config.zoneAware;
-    const allEndpointIndices = priority.endpointIndices.filter((index) =>
-      !runtime.drainingEndpointIndexes.has(index) && this.endpointHealthStatus(runtime, index) !== 'DRAINING');
-    if (allEndpointIndices.length === 0) return undefined;
-    const runtimePriorities = this.clusterPriorities(runtime, subsetMetadata, ignoreSubset);
-    const normalizedAvailability = Math.min(100, runtimePriorities.reduce(
-      (total, candidate) => total + candidate.healthyAvailability + candidate.degradedAvailability,
-      0,
-    ));
-    const inPanic = !skipPanicCheck && normalizedAvailability < 100
-      && 100 * (priority.healthyCount + priority.degradedCount) / priority.endpointIndices.length
-        < healthyPanicThreshold;
+    // Priority construction excludes draining hosts. Only a priority below the panic
+    // threshold needs a second look at capacity across the whole cluster.
+    const { endpointIndices, healthyCount, degradedCount } = priority;
+    if (endpointIndices.length === 0) return undefined;
+    const inPanic = !skipPanicCheck
+      && 100 * (healthyCount + degradedCount) / endpointIndices.length < healthyPanicThreshold
+      && this.clusterPriorities(runtime, subsetMetadata, ignoreSubset).reduce(
+        (total, candidate) => total + candidate.healthyAvailability + candidate.degradedAvailability,
+        0,
+      ) < 100;
     if (inPanic && failTrafficOnPanic) return undefined;
 
-    let candidateIndices = allEndpointIndices;
-    if (!inPanic && availability === 'HEALTHY') {
-      candidateIndices = allEndpointIndices.filter((index) =>
-        this.endpointHealthStatus(runtime, index) === 'UNKNOWN' || this.endpointHealthStatus(runtime, index) === 'HEALTHY');
-    } else if (!inPanic && availability === 'DEGRADED') {
-      candidateIndices = allEndpointIndices.filter((index) => this.endpointHealthStatus(runtime, index) === 'DEGRADED');
+    let candidateIndices = endpointIndices;
+    if (!inPanic && availability === 'HEALTHY' && healthyCount !== endpointIndices.length) {
+      candidateIndices = endpointIndices.filter((index) => {
+        const health = this.endpointHealthStatus(runtime, index);
+        return health === 'UNKNOWN' || health === 'HEALTHY';
+      });
+    } else if (!inPanic && availability === 'DEGRADED' && degradedCount !== endpointIndices.length) {
+      candidateIndices = endpointIndices.filter((index) => this.endpointHealthStatus(runtime, index) === 'DEGRADED');
     }
     if (candidateIndices.length === 0) return undefined;
     if (policy?.loadAwareLocality !== undefined) {
@@ -27914,26 +27894,7 @@ export class EnvoyProxy {
         availability,
       );
       if (selectedLocalityEndpointIndices === undefined || selectedLocalityEndpointIndices.length === 0) return undefined;
-      const localizedPriority: ClusterPriorityCandidate = {
-        ...priority,
-        endpointIndices: selectedLocalityEndpointIndices,
-        healthyCount: selectedLocalityEndpointIndices.filter((index) => {
-          const health = this.endpointHealthStatus(runtime, index);
-          return health === 'UNKNOWN' || health === 'HEALTHY';
-        }).length,
-        degradedCount: selectedLocalityEndpointIndices.filter((index) =>
-          this.endpointHealthStatus(runtime, index) === 'DEGRADED').length,
-        healthyAvailability: 0,
-        degradedAvailability: 0,
-      };
-      localizedPriority.healthyAvailability = Math.min(
-        100,
-        Math.floor(140 * localizedPriority.healthyCount / localizedPriority.endpointIndices.length),
-      );
-      localizedPriority.degradedAvailability = Math.min(
-        100,
-        Math.floor(140 * localizedPriority.degradedCount / localizedPriority.endpointIndices.length),
-      );
+      const localizedPriority = this.priorityCandidate(runtime, priority.priority, selectedLocalityEndpointIndices);
       return this.selectEndpointAtPriority(
         localizedPriority,
         metric,

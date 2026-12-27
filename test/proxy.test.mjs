@@ -19125,6 +19125,114 @@ test('uses layered runtime values for route-match fractions', async () => {
   }
 });
 
+function httpProbe(name) {
+  return {
+    name,
+    timeout: '2s',
+    interval: '60s',
+    unhealthy_threshold: 1,
+    healthy_threshold: 1,
+    http_health_check: { path: `/${name}` },
+  };
+}
+
+test('isolates active health failures between repeated endpoint entries', async () => {
+  let probes = 0;
+  const server = createHttpServer((_request, response) => {
+    response.writeHead(++probes === 1 ? 503 : 200);
+    response.end();
+  });
+  const bootstrap = httpBootstrap(await start(server));
+  const cluster = bootstrap.static_resources.clusters[0];
+  const entries = cluster.load_assignment.endpoints[0].lb_endpoints;
+  entries.push(structuredClone(entries[0]));
+  cluster.health_checks = [httpProbe('ready')];
+  bootstrap.admin = {
+    address: { socket_address: { address: '127.0.0.1', port_value: 0 } },
+    allow_paths: [{ prefix: '/clusters' }],
+  };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    await proxy.start();
+    const stats = 'cluster.backend.health_check.name.ready';
+    await waitForCondition(() => proxy.counters.get(`${stats}.failure`) === 1
+      && proxy.counters.get(`${stats}.success`) === 1, 'both probes should finish');
+    const dump = await sendHttp(proxy.adminAddress().port, { path: '/clusters?format=json' });
+    const hosts = JSON.parse(dump.body).cluster_statuses[0].host_statuses;
+    assert.equal(hosts.filter((host) => host.health_status.failed_active_health_check).length, 1);
+    assert.ok(hosts.every((host) => !host.health_status.pending_active_hc));
+    const healthy = hosts.findIndex((host) => !host.health_status.failed_active_health_check);
+    const runtime = proxy.clusters.get('backend');
+    assert.equal(proxy.endpointHealthStatus(runtime, 1 - healthy), 'UNHEALTHY');
+    assert.equal(proxy.selectUpstream(runtime, 'request').endpointIndex, healthy);
+    assert.equal(proxy.selectUpstream(runtime, 'connection').endpointIndex, healthy);
+  } finally {
+    await proxy.stop();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports pending active health only until all named checks have returned a result', async () => {
+  const bootstrap = httpBootstrap(8080);
+  bootstrap.static_resources.clusters[0].health_checks = [httpProbe('ready'), httpProbe('live')];
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  const checks = [];
+  proxy.scheduleActiveHealthCheck = (_runtime, state) => checks.push(state);
+  const health = () => proxy.adminClusterStatuses()[0].host_statuses[0].health_status;
+  try {
+    await proxy.start();
+    const runtime = proxy.clusters.get('backend');
+    const success = { success: true, network: false, retriable: false };
+    assert.equal(health().pending_active_hc, true);
+    proxy.recordActiveHealthCheckResult(runtime, checks[0], success);
+    assert.equal(health().pending_active_hc, true);
+    proxy.recordActiveHealthCheckResult(runtime, checks[1], { ...success, degraded: true });
+    assert.equal(health().pending_active_hc, undefined);
+    assert.equal(health().failed_active_degraded_check, true);
+    assert.equal(proxy.endpointHealthStatus(runtime, 0), 'DEGRADED');
+    proxy.recordActiveHealthCheckResult(runtime, checks[1], success);
+    assert.deepEqual(health(), { eds_health_status: 'HEALTHY' });
+  } finally {
+    await proxy.stop();
+  }
+});
+
+test('keeps in-flight health checks with their endpoint when an earlier host finishes draining', async () => {
+  const bootstrap = httpBootstrap(8080);
+  const cluster = bootstrap.static_resources.clusters[0];
+  cluster.load_assignment.endpoints[0].lb_endpoints.push({
+    endpoint: { address: { socket_address: { address: '127.0.0.1', port_value: 8081 } } },
+  });
+  cluster.health_checks = [httpProbe('ready')];
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  proxy.scheduleActiveHealthCheck = () => {};
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  proxy.performActiveHealthCheck = (_runtime, _state, endpoint) => endpoint.port === 8080 ? first.promise : second.promise;
+  try {
+    await proxy.start();
+    const runtime = proxy.clusters.get('backend');
+    const [removed] = proxy.activeHealthChecksForEndpoint(runtime, 0);
+    const [retained] = proxy.activeHealthChecksForEndpoint(runtime, 1);
+    const removedProbe = proxy.runActiveHealthCheck(runtime, removed);
+    const retainedProbe = proxy.runActiveHealthCheck(runtime, retained);
+    runtime.activeRequests[0] = 1;
+    proxy.updateStrictDnsEndpoints(runtime, [runtime.config.endpoints[1]]);
+    runtime.activeRequests[0] = 0;
+    proxy.destroyRetiredRuntimeIfIdle(runtime);
+    assert.equal(removed.disposed, true);
+    assert.equal(proxy.activeHealthChecksForEndpoint(runtime, 0)[0], retained);
+    first.resolve({ success: false, network: true, retriable: false });
+    second.resolve({ success: true, network: false, retriable: false, degraded: true });
+    await Promise.all([removedProbe, retainedProbe]);
+    assert.equal(proxy.counters.get('cluster.backend.health_check.name.ready.failure'), undefined);
+    assert.equal(proxy.endpointHealthStatus(runtime, 0), 'DEGRADED');
+    assert.equal(retained.endpointIndex, 0);
+  } finally {
+    await proxy.stop();
+  }
+});
+
 test('active HTTP health checks apply status, payload, threshold, and recovery behavior', async () => {
   let firstStatus = 503;
   let firstBody = 'OK';
@@ -19177,8 +19285,8 @@ test('active HTTP health checks apply status, payload, threshold, and recovery b
   try {
     await proxy.start();
     const runtime = proxy.clusters.get('backend');
-    const states = [...runtime.healthCheckStates.values()];
-    const [firstState, secondState] = states;
+    const [firstState] = proxy.activeHealthChecksForEndpoint(runtime, 0);
+    const [secondState] = proxy.activeHealthChecksForEndpoint(runtime, 1);
     await waitForCondition(() => firstState.consecutiveFailures === 1, 'first retriable HTTP failure was not recorded');
     assert.equal(firstState.unhealthy, false);
     await waitForCondition(() => firstState.unhealthy, 'HTTP health check did not apply unhealthy threshold');
@@ -19285,7 +19393,7 @@ test('active TCP health checks reuse one connection and remove probe listeners',
   try {
     await proxy.start();
     const runtime = proxy.clusters.get('backend');
-    const state = [...runtime.healthCheckStates.values()][0];
+    const [state] = proxy.activeHealthChecksForEndpoint(runtime, 0);
     await waitForCondition(() => receivedProbes >= 3, 'TCP health checker did not complete repeated probes');
     await waitForCondition(() => state.timer !== undefined && state.timeoutTimer === undefined
       && state.tcpSocket?.listenerCount('data') === 0, 'TCP probe listeners were not removed between checks');
@@ -19339,7 +19447,7 @@ test('active TCP health checks establish authenticated upstream TLS', async () =
 
   try {
     await proxy.start();
-    const state = [...proxy.clusters.get('backend').healthCheckStates.values()][0];
+    const [state] = proxy.activeHealthChecksForEndpoint(proxy.clusters.get('backend'), 0);
     await waitForCondition(() => probes > 0 && state.tcpSocket?.encrypted === true, 'TCP health check did not establish the configured TLS connection');
     assert.equal(state.unhealthy, false);
   } finally {
@@ -19434,8 +19542,7 @@ test('active HTTP/2 and gRPC health checks validate their response protocols', a
 
   try {
     await proxy.start();
-    const states = [...proxy.clusters.get('backend').healthCheckStates.values()];
-    const [http2State, grpcState] = states;
+    const [http2State, grpcState] = proxy.activeHealthChecksForEndpoint(proxy.clusters.get('backend'), 0);
     await waitForCondition(() => http2ProbeCount > 0 && grpcRequest !== undefined, 'HTTP/2 health probes did not reach the upstream');
     assert.equal(http2State.unhealthy, false);
     assert.equal(grpcState.unhealthy, false);
@@ -19500,7 +19607,7 @@ test('active gRPC health checks negotiate upstream TLS with configured ALPN', as
 
   try {
     await proxy.start();
-    const state = [...proxy.clusters.get('backend').healthCheckStates.values()][0];
+    const [state] = proxy.activeHealthChecksForEndpoint(proxy.clusters.get('backend'), 0);
     await waitForCondition(() => healthRequests > 0 && state.http2Session?.socket.alpnProtocol === 'h2', 'gRPC health check did not establish an upstream HTTP/2 TLS session');
     assert.equal(state.unhealthy, false);
   } finally {
@@ -19597,7 +19704,7 @@ test('applies upstream PROXY protocol to HTTP/1, HTTP/2, and TCP health checks',
       [http2Bridge, 'backend-http2-health'],
       [tcpBridge, 'backend-tcp-health'],
     ]) {
-      const state = [...proxy.clusters.get(clusterName).healthCheckStates.values()][0];
+      const [state] = proxy.activeHealthChecksForEndpoint(proxy.clusters.get(clusterName), 0);
       assert.equal(state.unhealthy, false);
       const header = bridge.headers[0].toString().trim().split(' ');
       assert.deepEqual(header.slice(0, 4), ['PROXY', 'TCP4', '127.0.0.1', '127.0.0.1']);
@@ -25161,37 +25268,30 @@ test('preserves existing endpoint slow-start age when a cluster gains an endpoin
   await proxy.stop();
 });
 
-test('restarts slow start when active health checks restore an endpoint', () => {
+test('restarts slow start when active health checks restore an endpoint', async () => {
   const bootstrap = httpBootstrap(8080);
-  bootstrap.static_resources.clusters[0].round_robin_lb_config = {
+  const cluster = bootstrap.static_resources.clusters[0];
+  cluster.round_robin_lb_config = {
     slow_start_config: { slow_start_window: '30s' },
   };
+  cluster.health_checks = [httpProbe('ready')];
   const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
-  const runtime = proxy.clusters.get('backend');
-  const fullEndpointKey = runtime.outlierEndpointKeys[0];
-  const separatorIndex = fullEndpointKey.lastIndexOf('\u0000');
-  const endpointKey = fullEndpointKey.slice(0, separatorIndex);
-  const endpointOrdinal = Number(fullEndpointKey.slice(separatorIndex + 1));
-  const previousStart = performance.now() - 20_000;
-  runtime.endpointSlowStartStartedAtByKey.set(fullEndpointKey, previousStart);
-  const state = {
-    id: 'test-health-check',
-    endpointKey,
-    endpointOrdinal,
-    checkerIndex: 0,
-    config: { name: 'ready', healthyThreshold: 1 },
-    degraded: false,
-    consecutiveFailures: 0,
-    consecutiveSuccesses: 0,
-    unhealthy: true,
-    disposed: false,
-  };
-  runtime.healthCheckStates.set(state.id, state);
-  const healthRecoveryAt = performance.now();
-  proxy.recordActiveHealthCheckResult(runtime, state, { success: true, network: false, retriable: false });
-  const restartedAt = runtime.endpointSlowStartStartedAtByKey.get(fullEndpointKey);
-  assert.ok(restartedAt >= healthRecoveryAt);
-  assert.equal(state.unhealthy, false);
+  proxy.scheduleActiveHealthCheck = () => {};
+  try {
+    await proxy.start();
+    const runtime = proxy.clusters.get('backend');
+    const [state] = proxy.activeHealthChecksForEndpoint(runtime, 0);
+    const key = runtime.outlierEndpointKeys[0];
+    runtime.endpointSlowStartStartedAtByKey.set(key, performance.now() - 20_000);
+    proxy.recordActiveHealthCheckResult(runtime, state, { success: false, network: false, retriable: false });
+    assert.equal(state.unhealthy, true);
+    const healthRecoveryAt = performance.now();
+    proxy.recordActiveHealthCheckResult(runtime, state, { success: true, network: false, retriable: false });
+    assert.ok(runtime.endpointSlowStartStartedAtByKey.get(key) >= healthRecoveryAt);
+    assert.equal(state.unhealthy, false);
+  } finally {
+    await proxy.stop();
+  }
 });
 
 test('ejects an HTTP upstream after consecutive 5xx responses', async () => {
@@ -29038,7 +29138,7 @@ test('runs TCP health checks with the PROXY v2 LOCAL header over a Unix-domain u
   try {
     await proxy.start();
     await waitForCondition(() => probes >= 2, 'the Unix TCP health checker did not complete repeated probes');
-    const state = [...proxy.clusters.get('backend').healthCheckStates.values()][0];
+    const [state] = proxy.activeHealthChecksForEndpoint(proxy.clusters.get('backend'), 0);
     assert.equal(validProxyHeader, true);
     assert.equal(state.tcpProxyProtocolSent, true);
     assert.equal(state.unhealthy, false);

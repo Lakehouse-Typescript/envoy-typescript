@@ -662,6 +662,10 @@ xDS-delivered endpoints. A cluster with several checks keeps an endpoint in the
 healthy lane while checks pass, uses the degraded lane when a check reports
 `x-envoy-degraded`, and removes it from selection after an unhealthy result.
 
+Each entry in `lb_endpoints` has its own probe results, even when two entries
+use the same address. In `/clusters?format=json`, the entry's `pending_active_hc`
+flag clears once every configured check has returned its first result.
+
 ```yaml
 clusters:
   - name: application
