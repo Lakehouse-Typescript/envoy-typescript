@@ -11703,6 +11703,11 @@ export class EnvoyProxy {
     });
   }
 
+  /** Calls `stop()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
+  }
+
   stop(): Promise<void> {
     const operation = this.lifecycleOperation.then(() => this.stopProxy());
     this.lifecycleOperation = operation.then(() => undefined, () => undefined);

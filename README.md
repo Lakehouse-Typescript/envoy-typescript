@@ -113,6 +113,13 @@ const parsed = normalizeBootstrap(parse(text));
 console.log(parsed.listeners[0].address);
 ```
 
+## Resource cleanup
+
+Use `await using` with `EnvoyProxy` to call `stop()` on scope exit.
+
+Keep the proxy in scope while routing traffic. Leaving the scope waits for the same
+shutdown operation as an explicit stop.
+
 ## Development
 
 ```sh
