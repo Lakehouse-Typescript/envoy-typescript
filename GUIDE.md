@@ -1,0 +1,136 @@
+# Envoy proxy configuration and operations
+
+[Project overview and quick start](README.md)
+
+- [Measure request time](#measure-request-time)
+- [Proxy configuration](#proxy-configuration)
+- [Guides](#guides)
+- [Schedule slow health checks](#schedule-slow-health-checks)
+- [Inspect a bootstrap before starting the proxy](#inspect-a-bootstrap-before-starting-the-proxy)
+- [Resource cleanup](#resource-cleanup)
+- [Narrow caught errors](#narrow-caught-errors)
+- [Development](#development)
+
+## Measure request time
+
+With both servers from the [quick start](README.md#quick-start) running, compare the proxy on port `10000` with the upstream on `8080`. The two timings include connection setup and are measured in seconds.
+
+```sh
+curl --fail --silent --show-error -o /dev/null -w 'first byte %{time_starttransfer}  total %{time_total}\n' http://127.0.0.1:10000/
+```
+
+## Proxy configuration
+
+The runtime supports static bootstrap configuration, HTTP/1.1 and HTTP/2 routing
+and proxying, buffered request bodies, HTTP path and authority normalization,
+CORS, gRPC streams over HTTP/2, TCP proxy filter chains, downstream and upstream
+TLS, static and DNS-discovered upstream clusters, ordered aggregate-cluster failover,
+CDS cluster discovery, EDS endpoint assignments, RDS route tables, on-demand VHDS
+virtual hosts, LDS listeners, SDS certificates, validation contexts, generic HTTP
+credential secrets, and RTDS runtime layers through gRPC ADS with
+State-of-the-World or Delta discovery. Global LRS reports cluster, locality, and
+endpoint load through its own gRPC stream. Active HTTP, TCP, and gRPC health checks
+feed endpoint priority and healthy/degraded load balancing. Passive outlier
+detection ejects endpoints using consecutive failures, interval-based success
+rates and failure percentages, and configurable recovery backoff. Per-priority
+HTTP request circuit breakers apply concurrent
+request and retry limits, while HTTP/1.1 socket pools and HTTP/2 session pools
+bound connections and pending requests for each route priority. TCP proxy pools
+apply upstream connection and pending-connection limits. HTTP overflow responses
+include `x-envoy-overloaded`. The architecture is built to grow across Envoy
+listeners, filters, clusters, discovery, transport security, and observability.
+
+## Guides
+
+[Guide index](docs/index.md)
+
+- [Architecture](docs/architecture.md)
+- [Configure a route](docs/routing.md)
+- [Upstream clusters](docs/clusters.md)
+- [Cluster and endpoint discovery with xDS](docs/xds.md)
+- [HTTP filters](docs/http-filters.md)
+- [TLS listeners](docs/tls-listeners.md)
+- [Library use](docs/library.md)
+- [Admin interface](docs/admin.md)
+- [Capabilities](docs/capabilities.md)
+
+## Schedule slow health checks
+
+A probe starts at 0 ms with `timeoutMs: 500`. If the endpoint stays silent,
+the probe records a timeout at about 500 ms. With traffic present, an
+unhealthy threshold of one, `unhealthyIntervalMs: 2000` and zero jitter, the
+next probe starts around 2,500 ms. The interval starts when the probe finishes.
+
+While failures accumulate toward the threshold, `unhealthyEdgeIntervalMs`
+sets the delay. Before traffic arrives, the no-traffic intervals apply.
+
+## Inspect a bootstrap before starting the proxy
+
+Pass YAML text to `parseBootstrap` or an already parsed object to
+`normalizeBootstrap`. Both return a `ProxyConfig` with normalized listener
+addresses. From the checkout, use the bundled bootstrap. Install
+`npm install envoy-typescript yaml` to follow the same example in a separate project.
+
+```js
+import { readFile } from 'node:fs/promises';
+import { parse } from 'yaml';
+import { normalizeBootstrap, parseBootstrap } from 'envoy-typescript';
+
+const text = await readFile('./examples/bootstrap.yaml', 'utf8');
+const config = parseBootstrap(text);
+for (const { address } of config.listeners) {
+  console.log(address.kind === 'pipe' ? address.path : [address.host, address.port]);
+}
+const parsed = normalizeBootstrap(parse(text));
+console.log(parsed.listeners[0].address);
+```
+
+## Resource cleanup
+
+Use `await using` with `EnvoyProxy` to call `stop()` on scope exit.
+
+Keep the proxy in scope while routing traffic. Leaving the scope waits for the same
+shutdown operation as an explicit stop.
+
+## Narrow caught errors
+
+Import `isConfigDumpError` from `envoy-typescript/errors`.
+`isConfigDumpError(error, 404)` narrows `error.statusCode` to `404`. Pass
+several values to match any of them, or just `error` to match the class.
+
+## Development
+
+```sh
+npm install
+npm run check
+npm test
+```
+
+The install step builds the native TLS session-ticket adapter with the
+`node-gyp` shipped with npm. A C++20 compiler toolchain and Python 3 support the
+build across Node.js releases.
+
+Run the local Envoy v1.40.2 differential fixtures with a matching Envoy binary.
+
+```sh
+ENVOY_BINARY=/path/to/envoy-1.40.2-linux-x86_64 npm run conformance
+```
+
+The conformance command validates each bootstrap with Envoy and compares HTTP
+responses from both implementations. Current fixtures cover cluster-free direct
+responses, HTTP/2, route matching, TLS SNI, RDS
+updates, CDS cluster lifecycle, and EDS endpoint delivery, replacement, and
+empty-cluster behavior. It runs separately from the standard test suite.
+
+See [UPSTREAM.md](UPSTREAM.md) for the upstream contract and [ROADMAP.md](ROADMAP.md) for project direction.
+
+### Trace a rate-limit decision
+
+The local gRPC fixture checks the descriptor sent for a route, the service
+decision and the response headers. It also exercises policies that run when
+the stream ends.
+
+```sh
+npm run build
+node --test test/rate-limit.test.mjs
+```

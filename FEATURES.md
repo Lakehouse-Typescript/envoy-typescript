@@ -17,4 +17,4 @@
 - Inspect the bootstrap configuration before opening listeners.
 - Receive listener, route, cluster and endpoint updates through gRPC discovery streams.
 
-[Inspect a bootstrap before starting the proxy](README.md#inspect-a-bootstrap-before-starting-the-proxy) · [Cluster guide](docs/clusters.md) · [Admin interface](docs/admin.md)
+[Inspect a bootstrap before starting the proxy](GUIDE.md#inspect-a-bootstrap-before-starting-the-proxy) · [Cluster guide](docs/clusters.md) · [Admin interface](docs/admin.md)
