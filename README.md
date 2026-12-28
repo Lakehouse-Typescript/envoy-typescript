@@ -2,7 +2,7 @@
 
 Route traffic through an Envoy-compatible proxy. Configure listeners and upstream clusters in YAML, then use xDS to update routes and endpoints while the proxy runs.
 
-Node.js 22.0+ · [`envoy-typescript` on npm](https://www.npmjs.com/package/envoy-typescript) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.0+ · [`envoy-typescript` on npm](https://www.npmjs.com/package/envoy-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 Install the library with `npm install envoy-typescript` or run the sample proxy from source.
 
