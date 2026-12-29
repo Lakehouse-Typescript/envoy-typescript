@@ -22515,6 +22515,50 @@ test('uses the first raw query value across ordered route candidates', async () 
   }
 });
 
+test('a large route table keeps declaration order, repeated query values and the rewritten target', async (t) => {
+  const upstream = createHttpServer((request, response) => response.end(request.url));
+  const bootstrap = httpBootstrap(await start(upstream));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const table = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.route_config;
+  table.ignore_path_parameters_in_path_matching = true;
+  const item = '/receipts/9007199254740993';
+  table.virtual_hosts[0].routes = [
+    ...Array.from({ length: 96 }, (_, i) => ({
+      match: { prefix: `/receipts/${i}/` }, direct_response: { status: 409 },
+    })),
+    { match: { path: '/receipts' }, direct_response: { status: 201 } },
+    {
+      match: { prefix: '/receipts/', headers: [{ name: 'x-view', string_match: { exact: 'compact' } }] },
+      direct_response: { status: 202 },
+    },
+    {
+      match: { path: item, query_parameters: [{ name: 'currency', string_match: { exact: 'EUR' } }] },
+      route: { cluster: 'backend', prefix_rewrite: '/order/9007199254740993' },
+    },
+    { match: { path: item, case_sensitive: false }, direct_response: { status: 203 } },
+    { match: { path: item }, direct_response: { status: 204 } },
+    { match: { safe_regex: { google_re2: {}, regex: '/receipts/[a-z]+' } }, direct_response: { status: 205 } },
+    { match: { path_separated_prefix: '/receipts' }, direct_response: { status: 206 } },
+    { match: { prefix: '/' }, direct_response: { status: 404 } },
+  ];
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const send = (path, headers) => sendHttp(listener.port, { host: 'api.example.test', path, headers });
+    const query = '?currency=EUR&currency=USD&tag=a+b&tag=x%2Fy';
+    assert.equal((await send(item + query, { 'x-view': 'compact' })).status, 202);
+    assert.equal((await send(item + query)).body, '/order/9007199254740993' + query);
+    assert.equal((await send(item + '?currency=USD&currency=EUR')).status, 203);
+    assert.equal((await send(item.toUpperCase())).status, 203);
+    assert.equal((await send('/receipts;track=007')).status, 201);
+    assert.equal((await send('/receipts/history')).status, 205);
+    assert.equal((await send('/receipts/100')).status, 206);
+    assert.equal((await send('/receipts-v2')).status, 404);
+  } finally {
+    await proxy.stop();
+  }
+});
+
 test('matches query parameter values without form-style plus decoding', async () => {
   const bootstrap = httpBootstrap(8080);
   const routes = bootstrap.static_resources.listeners[0].filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes;

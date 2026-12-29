@@ -10815,8 +10815,8 @@ function parseRoute(
   const pathRewrite = pathRewriteValue === undefined
     ? undefined
     : parsePathRewrite(pathRewriteValue, `${path}.route.path_rewrite`);
-  if (prefixRewrite !== undefined && routeMatch.kind !== 'prefix' && routeMatch.kind !== 'path_separated_prefix') {
-    throw new ConfigurationError(`${path}.route.prefix_rewrite requires a prefix route match`);
+  if (prefixRewrite !== undefined && !['prefix', 'path_separated_prefix', 'path'].includes(routeMatch.kind)) {
+    throw new ConfigurationError(`${path}.route.prefix_rewrite requires a path route match`);
   }
   const regexRewriteValue = field(routeAction, 'regex_rewrite');
   const pathRewritePolicyValue = field(routeAction, 'path_rewrite_policy');

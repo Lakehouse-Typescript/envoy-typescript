@@ -15,6 +15,7 @@ import { Socket as DgramSocket, createSocket as createUdpSocket, type RemoteInfo
 import { networkInterfaces } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { VirtualHostIndex } from './virtual-host-index.js';
+import { findRoute } from './route-index.js';
 import { DynamicForwardProxyDnsCache } from './dynamic-forward-proxy.js';
 import { selectRandomSubsetEndpointIndices } from './random-subsetting.js';
 import {
@@ -6445,7 +6446,7 @@ function selectVirtualHostRoute(
     };
   }
   const target = routeMatchTarget(request, effectiveHeaders, ignorePathParameters);
-  return virtualHost.routes.find((candidate) => routeMatches(
+  return findRoute(virtualHost.routes, target.routePath, (candidate) => routeMatches(
     candidate.match,
     request,
     effectiveHeaders,

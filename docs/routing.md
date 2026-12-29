@@ -70,6 +70,18 @@ Routes are evaluated in order, so the exact health path precedes the
 catch-all prefix. See [static clusters](clusters.md) for endpoint configuration
 and [HTTP filters](http-filters.md) for request processing.
 
+Large virtual hosts index case-sensitive paths and prefixes. Requests still
+use the first matching rule in configuration order. An earlier prefix with
+a matching header can win over a later exact path. A route update builds a
+fresh index on the next request, and each lookup evaluates the current
+headers, query parameters and metadata.
+
+For a service with a single public URL, use an exact path and a
+[`prefix_rewrite`](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/route/v3/route_components.proto#envoy-v3-api-field-config-route-v3-routeaction-prefix-rewrite).
+For example, `match: { path: /receipts/latest }` and
+`route: { cluster: application, prefix_rewrite: /orders/current }` send
+`/receipts/latest?currency=EUR` upstream as `/orders/current?currency=EUR`.
+
 ## Select a route table with scoped routes
 
 HTTP connection managers can choose an inline route configuration from ordered

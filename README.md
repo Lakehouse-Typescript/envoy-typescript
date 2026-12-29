@@ -1,14 +1,14 @@
-# Envoy TypeScript — HTTP, gRPC and TCP proxy for Node.js
+# Envoy TypeScript
 
-Route traffic through an Envoy-compatible proxy. Configure listeners and upstream clusters in YAML, then use xDS to update routes and endpoints while the proxy runs.
+Run an Envoy-compatible proxy for HTTP, gRPC and TCP in Node.js. Start with listeners and upstream clusters in YAML, then update live routes and endpoints through xDS.
 
 Node.js 22.0+ · [`envoy-typescript` on npm](https://www.npmjs.com/package/envoy-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-Install the library with `npm install envoy-typescript` or run the sample proxy from source.
+To embed the proxy in an application, run `npm install envoy-typescript`.
 
 ## Quick start
 
-Start a local HTTP server on port `8080`.
+This walkthrough sends a request through a local proxy to a Node.js server. Open three terminals and start the server in the first one.
 
 ```sh
 node --input-type=module <<'EOF'
@@ -18,7 +18,7 @@ createServer((_, response) => response.end('Hello from the upstream'))
 EOF
 ```
 
-In a second terminal, run the proxy from this checkout. The [sample configuration](examples/bootstrap.yaml) forwards requests from port `10000` to the server.
+In the second terminal, build and start the proxy from the repository root. The [sample configuration](examples/bootstrap.yaml) sends traffic from port `10000` to the server on `8080`.
 
 ```sh
 npm ci
@@ -26,13 +26,13 @@ npm run build
 npm start -- --config-path examples/bootstrap.yaml
 ```
 
-Send a request from a third terminal.
+In the third terminal, call the proxy.
 
 ```sh
 curl --fail --show-error http://127.0.0.1:10000/
 ```
 
-You’ll see `Hello from the upstream`. Press Ctrl+C in each server terminal to finish.
+The server replies `Hello from the upstream`. Press Ctrl+C in the first two terminals to stop both processes.
 
 ## Guides
 
