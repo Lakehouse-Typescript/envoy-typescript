@@ -1,4 +1,4 @@
-import { constants as cryptoConstants, createHash, getFips, randomBytes, randomInt, randomUUID, X509Certificate } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID, X509Certificate } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns';
 import type { EventEmitter } from 'node:events';
 import { appendFile, chmod, readFile } from 'node:fs/promises';
@@ -9,7 +9,11 @@ import { connect as connectTcp, createServer as createTcpServer, isIP, type Look
 import { createRequire } from 'node:module';
 import { createGunzip, createGzip, gunzipSync, gzipSync } from 'node:zlib';
 import { Duplex, PassThrough, Readable, Transform, type Writable } from 'node:stream';
-import { checkServerIdentity as defaultCheckServerIdentity, connect as connectUpstreamTls, createSecureContext, createServer as createTlsServer, TLSSocket, type ConnectionOptions, type SecureContext, type Server as TlsServer, type TlsOptions } from 'node:tls';
+import {
+  connect as connectUpstreamTls, createSecureContext, createServer as createTlsServer,
+  TLSSocket, type ConnectionOptions, type SecureContext, type Server as TlsServer,
+  type TlsOptions,
+} from 'node:tls';
 import { isDeepStrictEqual } from 'node:util';
 import { Socket as DgramSocket, createSocket as createUdpSocket, type RemoteInfo } from 'node:dgram';
 import { networkInterfaces } from 'node:os';
@@ -31,7 +35,40 @@ import { findFormatterTokenEnd, parseFormatterToken } from './formatter-token.js
 import { parseUdpSessionFilter, type ApiKeyAuthPerRouteConfig, type DynamicForwardProxyDnsCacheConfig, type StaticUdpSessionFilterConfig, type UdpDynamicForwardProxyFilterConfig } from './config.js';
 
 const processLoadBalancingClientIdentity = randomUUID();
-import { bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, oauth2SecretReferences, parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration, parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost, validateClusterReferences, validateEndpointHealthCheckCompatibility, validateExtAuthzClusterReferences, validateHttpRateLimitClusterReferences, validateHttpTracingClusterReferences, validateJwtRemoteJwksClusterReferences, validateOAuth2ClusterReferences, validateUdpProxyClusters, type ActiveHealthCheck, type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy, type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig, type CorsPolicy, type DownstreamTlsConfig, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig, type ExtAuthzConfig, type ExtAuthzPerRouteConfig, type FilterMetadata, type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher, type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate, type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig, type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer, type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig, type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig, type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener, type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction, type HttpRateLimitConfig, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy, type HttpRoute, type HttpRouteTracingConfig, type HttpTracingConfig, type HttpTracingCustomTag, type HttpUpgradeConfig, type JsonToMetadataPerRouteConfig, type JwtProviderConfig, type ListenerFilterChainMatch, type ListenerFilterSettings, type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress, type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain, type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation, type RateLimitPerRouteConfig, type RequestMirrorHeaderMutation, type RequestMirrorPolicy, type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference, type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy, type TlsDataSource, type TlsTrustChainVerification, type UdpExtAuthzFilterConfig, type UdpListener, type UdpMatcher, type UdpMatcherContext, type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type UpstreamTlsConfig, type VirtualHost, type WeightedCluster, type XdsResourceLocator } from './config.js';
+import {
+  bootstrapConfigSource, ConfigurationError, httpRouteConfigurations, oauth2SecretReferences,
+  parseRuntimeLayerValues, parseXdsCluster, parseXdsListener, parseXdsRouteConfiguration,
+  parseXdsScopedRouteConfiguration, parseXdsSecret, parseXdsVirtualHost,
+  validateClusterReferences, validateEndpointHealthCheckCompatibility,
+  validateExtAuthzClusterReferences, validateHttpRateLimitClusterReferences,
+  validateHttpTracingClusterReferences, validateJwtRemoteJwksClusterReferences,
+  validateOAuth2ClusterReferences, validateUdpProxyClusters, type ActiveHealthCheck,
+  type BodySizeLimitPerRouteConfig, type Cluster, type ClusterLoadBalancingPolicy,
+  type CompressorPerRouteConfig, type CorsOriginMatcher, type CorsPerFilterConfig,
+  type CorsPolicy, type Endpoint, type EndpointHealthStatus, type EnvoySecretConfig,
+  type ExtAuthzConfig, type ExtAuthzPerRouteConfig, type FilterMetadata,
+  type FilterStateMatcher, type ForwardClientCertAction, type ForwardClientCertMatcher,
+  type ForwardClientCertMatcherOnMatch, type ForwardClientCertMatcherPredicate,
+  type GrpcStatsConfig, type GzipCompressorConfig, type GzipDecompressorConfig,
+  type HeaderAddition, type HeaderKeyMatcher, type HeaderMatch, type HeaderMutationLayer,
+  type HeaderMutationOperation, type HeaderMutationPerRouteConfig, type HttpCompressorConfig,
+  type HttpCsrfConfig, type HttpDecompressorConfig, type HttpFaultConfig,
+  type HttpFilterConfig, type HttpHealthCheckConfig, type HttpListener,
+  type HttpLocalRateLimitConfig, type HttpLocalRateLimitDescriptor, type HttpRateLimitAction,
+  type HttpRateLimitConfig, type HttpRateLimitDescriptorEntry, type HttpRateLimitPolicy,
+  type HttpRoute, type HttpRouteTracingConfig, type HttpTracingConfig,
+  type HttpTracingCustomTag, type HttpUpgradeConfig, type JsonToMetadataPerRouteConfig,
+  type JwtProviderConfig, type ListenerFilterChainMatch, type ListenerFilterSettings,
+  type LrsConfig, type MetadataKey, type MetadataPathSegment, type NetworkAddress,
+  type OverrideHostLoadBalancingPolicy, type ProxyConfig, type ProxyFilterChain,
+  type ProxyListener, type QueryParameterMatch, type QueryParameterMutationOperation,
+  type RateLimitPerRouteConfig, type RequestMirrorHeaderMutation, type RequestMirrorPolicy,
+  type RetryPolicy, type RouteHashPolicy, type RuntimeLayerConfig, type SdsSecretReference,
+  type ScopedRouteHeaderValueExtractor, type SetFilterStateValue, type TcpProxyHashPolicy,
+  type UdpExtAuthzFilterConfig, type UdpListener, type UdpMatcher, type UdpMatcherContext,
+  type UdpMatcherInput, type UdpMatcherOnMatch, type UdpMatcherPredicate, type VirtualHost,
+  type WeightedCluster, type XdsResourceLocator,
+} from './config.js';
 import type { HttpAccessLog, HttpRateLimitLimitOverride, ProxyProtocolPassThroughTlvs, ProxyProtocolTlv, ProxyProtocolTlvConfig, UpstreamProxyProtocolConfig } from './config.js';
 import { applyHeaderToMetadataRules } from './header-to-metadata.js';
 import { applyJsonToMetadataRules, jsonToMetadataContentTypeAllowed } from './json-to-metadata.js';
@@ -96,9 +133,12 @@ import { calculateOrcaEndpointUtilization, calculateOrcaEndpointWeight, decodeOr
 import { computeLoadAwareLocalityWeights, localityIdentityKey, type LoadAwareLocalityWeightState } from './load-aware-locality.js';
 import { runtimeBoolean, runtimeFractionPerMillion, runtimeInteger, runtimeSnapshot } from './runtime.js';
 import { rewriteUriTemplatePath } from './uri-template.js';
-import { b3TraceHeaders, createChildHttpTraceContext, createHttpTraceContext, datadogTraceHeaders, datadogTraceState, encodeDatadogTraceExportRequest, encodeOtlpTraceExportRequest, encodeZipkinTraceExportRequest, parseB3TraceContext, parseDatadogTraceContext, parseTraceParent, parseTraceState, traceParentHeader, traceSamplingValue, type HttpTraceContext, type HttpTraceSpanDetails } from './tracing.js';
-import { createXRayTraceId, encodeXRayDaemonMessage, parseXRaySamplingManifest, parseXRayTraceContext, XRaySamplingStrategy, xRayTraceHeader } from './xray.js';
-import { certificateDnsNamePatterns, certificateMatchesPins, certificateMatchesSubjectAltNames, certificateSubjectAltNames, dnsNameMatches } from './tls-validation.js';
+import {
+  createChildHttpTraceContext, encodeDatadogTraceExportRequest, encodeOtlpTraceExportRequest,
+  encodeZipkinTraceExportRequest, type HttpTraceContext, type HttpTraceSpanDetails,
+} from './tracing.js';
+import { encodeXRayDaemonMessage, XRaySamplingStrategy } from './xray.js';
+import { certificateSubjectAltNames, dnsNameMatches } from './tls-validation.js';
 import { installDownstreamSessionTicketKeys } from './tls-ticket-keys.js';
 import {
   CDS_RESOURCE_TYPE_URL,
@@ -135,9 +175,39 @@ import {
   type LrsServerResponse,
   type XdsDynamicParameterConstraints,
 } from './xds.js';
+import {
+  HttpRequestTimeout, HttpStreamIdleTimeout, type ProxyHttpRequest, type ProxyHttpResponse,
+  dropHeadersWithUnderscores, firstHeaderValue, http2RequestsEndedWithHeaders,
+  isHttp2Request,
+} from './proxy/http-timeouts.js';
+import {
+  applyRequestTraceContext, applyResolvedRouteTraceConfig, createRequestTraceContext,
+} from './proxy/request-tracing.js';
+import {
+  HttpRequestBodyTooLargeError, createBodySizeLimitTransform, createFaultRateLimitTransform,
+  createGrpcFrameEncoder, createGrpcFrameStripper, createGrpcWebTextDecoder,
+  createGrpcWebTextEncoder, decodeGrpcWebBase64, requestBodyTransformErrorMessage,
+  requestBodyTransformErrorStatus, requestContentLengthExceedsLimit,
+} from './proxy/body-transforms.js';
+import {
+  type HttpTracingProvider, type OAuth2SecretValues, type XRaySamplingStrategyEntry,
+  type XRaySamplingStrategyStage, jwtAuthnRemoteProviders, loadBasicAuthUserSources,
+  loadCredentialSecretValues, loadJwtAuthnJwksSources, loadOAuth2SecretValues,
+  stageXRaySamplingStrategies,
+} from './proxy/credential-sources.js';
+import {
+  type DownstreamTlsCertificateMetadata, configureDownstreamSessionCache,
+  downstreamTlsOptions, selectDownstreamCertificateIndex, upstreamTlsOptions,
+} from './proxy/tls-options.js';
+import {
+  close, http2DrainGraceMs, httpConnectionDrainGraceMs, jitteredConnectionDurationMs,
+  scheduleDeadlineTimeout, serverIsListening, socketConnectionKey,
+} from './proxy/drain.js';
+import {
+  downstreamClientCertificatePolicy, downstreamPeerCertificateIsAllowed,
+  upstreamPeerCertificateIsAllowed,
+} from './proxy/peer-validation.js';
 
-type ProxyHttpRequest = IncomingMessage | Http2ServerRequest;
-type ProxyHttpResponse = ServerResponse | Http2ServerResponse;
 type UpstreamRequest = ClientRequest | ClientHttp2Stream | QueuedHttp2UpstreamRequest;
 interface HttpUpstreamTraceOptions {
   listener: HttpListener;
@@ -172,19 +242,11 @@ type BufferRequestBodyResult =
   | { kind: 'too_large'; source?: 'buffer' | 'body_size_limit'; message?: string }
   | { kind: 'transform_error'; error: Error }
   | { kind: 'aborted' };
-
-class HttpRequestBodyTooLargeError extends Error {
-  constructor() {
-    super('request too long');
-    this.name = 'HttpRequestBodyTooLargeError';
-  }
-}
 interface DecompressionByteTotals {
   statsPrefix: string;
   compressedBytes: number;
   uncompressedBytes: number;
 }
-const http2RequestsEndedWithHeaders = new WeakSet<object>();
 const packageVersion = (createRequire(import.meta.url)('../package.json') as { version: string }).version;
 const httpResponseHeaders = new WeakMap<object, IncomingHttpHeaders>();
 const httpResponseHeaderCallbacks = new WeakMap<object, (status: number, headers: IncomingHttpHeaders) => void>();
@@ -210,300 +272,6 @@ type HttpTraceResponse = {
   statusCode?: number;
   getHeaders?: () => Record<string, string | number | string[] | undefined>;
 };
-
-class HttpStreamIdleTimeout {
-  private timer?: NodeJS.Timeout;
-  private maxDurationTimer?: NodeJS.Timeout;
-  private deadline = 0;
-  private readonly startedAt: number;
-  private timeoutMs: number;
-  private active = true;
-  private requestComplete: boolean;
-  private responseStarted = false;
-  private expired = false;
-  private disposed = false;
-  private cancelUpstream?: () => void;
-  private readonly restoreMethods: Array<() => void> = [];
-
-  constructor(
-    private readonly request: ProxyHttpRequest,
-    private readonly response: ProxyHttpResponse | Duplex,
-    timeoutMs: number,
-    private readonly onTimeout: (status: 408 | 504, responseStarted: boolean, reason: 'idle' | 'max_duration') => void,
-  ) {
-    this.timeoutMs = timeoutMs;
-    this.startedAt = performance.now();
-    this.requestComplete = request.readableEnded;
-    this.observeEvents(request, new Set(['data', 'end', 'trailers']));
-    if (response instanceof Duplex) {
-      this.observeEvents(response, new Set(['data']));
-      this.observeWritable(response, true);
-      response.once('close', () => this.dispose());
-    } else {
-      this.observeWritable(response, false);
-      response.once('finish', () => this.dispose());
-      response.once('close', () => this.dispose());
-    }
-    request.once('aborted', () => this.dispose());
-    this.arm();
-  }
-
-  get hasExpired(): boolean {
-    return this.expired;
-  }
-
-  setTimeout(timeoutMs: number): void {
-    if (!this.active || this.expired) return;
-    this.timeoutMs = timeoutMs;
-    this.arm();
-  }
-
-  noteActivity(): void {
-    this.touch();
-  }
-
-  setMaxDuration(timeoutMs: number | undefined): void {
-    if (!this.active || this.expired) return;
-    if (this.maxDurationTimer !== undefined) clearTimeout(this.maxDurationTimer);
-    this.maxDurationTimer = undefined;
-    if (timeoutMs === undefined) return;
-    const durationDeadline = this.startedAt + timeoutMs;
-    const schedule = (): void => {
-      const remainingMs = durationDeadline - performance.now();
-      if (remainingMs <= 0) {
-        this.expired = true;
-        this.maxDurationTimer = undefined;
-        this.dispose();
-        this.onTimeout(this.requestComplete ? 504 : 408, this.responseStarted, 'max_duration');
-        return;
-      }
-      this.maxDurationTimer = setTimeout(() => {
-        this.maxDurationTimer = undefined;
-        schedule();
-      }, Math.min(remainingMs, 2_147_483_647));
-    };
-    schedule();
-  }
-
-  setCancelUpstream(cancel: () => void): void {
-    this.cancelUpstream = cancel;
-    if (this.expired) cancel();
-  }
-
-  cancelUpstreamRequest(): void {
-    this.cancelUpstream?.();
-  }
-
-  private observeEvents(target: object, activityEvents: Set<string>): void {
-    const originalEmit = (target as unknown as { emit: (...args: unknown[]) => boolean }).emit;
-    const originalDescriptor = Object.getOwnPropertyDescriptor(target, 'emit');
-    Object.defineProperty(target, 'emit', {
-      configurable: true,
-      writable: true,
-      value: (event: unknown, ...args: unknown[]): boolean => {
-        if (typeof event === 'string' && activityEvents.has(event)) {
-          if (event === 'end') this.requestComplete = true;
-          this.touch();
-        }
-        return Reflect.apply(originalEmit, target, [event, ...args]) as boolean;
-      },
-    });
-    this.restoreMethods.push(() => {
-      if (originalDescriptor === undefined) delete (target as { emit?: unknown }).emit;
-      else Object.defineProperty(target, 'emit', originalDescriptor);
-    });
-  }
-
-  private observeWritable(target: object, isRawConnection: boolean): void {
-    const wrap = (methodName: string, startsResponse: boolean): void => {
-      const targetMethods = target as unknown as Record<string, unknown>;
-      const originalMethod = targetMethods[methodName];
-      if (typeof originalMethod !== 'function') return;
-      const originalDescriptor = Object.getOwnPropertyDescriptor(target, methodName);
-      Object.defineProperty(target, methodName, {
-        configurable: true,
-        writable: true,
-        value: (...args: unknown[]): unknown => {
-          if (startsResponse) this.responseStarted = true;
-          if (methodName !== 'write' || this.hasNonEmptyChunk(args[0])) this.touch();
-          return Reflect.apply(originalMethod, target, args);
-        },
-      });
-      this.restoreMethods.push(() => {
-        if (originalDescriptor === undefined) delete targetMethods[methodName];
-        else Object.defineProperty(target, methodName, originalDescriptor);
-      });
-    };
-    wrap('write', true);
-    if (!isRawConnection) {
-      wrap('writeHead', true);
-      wrap('flushHeaders', true);
-      wrap('addTrailers', false);
-    }
-    wrap('end', true);
-  }
-
-  private hasNonEmptyChunk(chunk: unknown): boolean {
-    if (typeof chunk === 'string') return chunk.length > 0;
-    if (Buffer.isBuffer(chunk)) return chunk.length > 0;
-    if (ArrayBuffer.isView(chunk)) return chunk.byteLength > 0;
-    return chunk !== undefined && chunk !== null;
-  }
-
-  private touch(): void {
-    if (this.active && !this.expired && this.timeoutMs > 0) this.arm();
-  }
-
-  private arm(): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
-    if (!this.active || this.timeoutMs <= 0) return;
-    this.deadline = performance.now() + this.timeoutMs;
-    this.schedule();
-  }
-
-  private schedule(): void {
-    const remainingMs = this.deadline - performance.now();
-    if (remainingMs <= 0) {
-      this.expired = true;
-      this.timer = undefined;
-      this.dispose();
-      this.onTimeout(this.requestComplete ? 504 : 408, this.responseStarted, 'idle');
-      return;
-    }
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
-      this.schedule();
-    }, Math.min(remainingMs, 2_147_483_647));
-  }
-
-  private dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.active = false;
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
-    if (this.maxDurationTimer !== undefined) clearTimeout(this.maxDurationTimer);
-    this.maxDurationTimer = undefined;
-    for (const restore of this.restoreMethods.splice(0)) restore();
-  }
-}
-
-class HttpRequestTimeout {
-  private timer?: NodeJS.Timeout;
-  private active: boolean;
-  private expired = false;
-  private responseStarted = false;
-  private disposed = false;
-  private requestComplete: boolean;
-  private cancelUpstream?: () => void;
-  private readonly restoreMethods: Array<() => void> = [];
-
-  constructor(
-    request: ProxyHttpRequest,
-    response: ProxyHttpResponse | Duplex,
-    timeoutMs: number,
-    private readonly onTimeout: (requestComplete: boolean, responseStarted: boolean) => void,
-  ) {
-    this.active = timeoutMs > 0;
-    this.requestComplete = request.readableEnded
-      || 'complete' in request && request.complete
-      || isHttp2Request(request) && http2RequestsEndedWithHeaders.has(request.stream);
-    if (!this.active) return;
-    const onRequestEnd = (): void => { this.requestComplete = true; };
-    const onAbort = (): void => this.dispose();
-    const onResponseFinish = (): void => this.dispose();
-    const onResponseClose = (): void => this.dispose();
-    request.once('end', onRequestEnd);
-    request.once('aborted', onAbort);
-    response.once('finish', onResponseFinish);
-    response.once('close', onResponseClose);
-    this.restoreMethods.push(
-      () => request.removeListener('end', onRequestEnd),
-      () => request.removeListener('aborted', onAbort),
-      () => response.removeListener('finish', onResponseFinish),
-      () => response.removeListener('close', onResponseClose),
-    );
-    this.observeWritable(response, response instanceof Duplex);
-    this.arm(timeoutMs);
-  }
-
-  get hasExpired(): boolean {
-    return this.expired;
-  }
-
-  disarm(): void {
-    this.dispose();
-  }
-
-  setCancelUpstream(cancel: () => void): void {
-    this.cancelUpstream = cancel;
-    if (this.expired) cancel();
-  }
-
-  cancelUpstreamRequest(): void {
-    this.cancelUpstream?.();
-  }
-
-  private observeWritable(target: object, isRawConnection: boolean): void {
-    const wrap = (methodName: string): void => {
-      const targetMethods = target as unknown as Record<string, unknown>;
-      const originalMethod = targetMethods[methodName];
-      if (typeof originalMethod !== 'function') return;
-      const originalDescriptor = Object.getOwnPropertyDescriptor(target, methodName);
-      Object.defineProperty(target, methodName, {
-        configurable: true,
-        writable: true,
-        value: (...args: unknown[]): unknown => {
-          this.responseStarted = true;
-          this.dispose();
-          return Reflect.apply(originalMethod, target, args);
-        },
-      });
-      this.restoreMethods.push(() => {
-        if (originalDescriptor === undefined) delete targetMethods[methodName];
-        else Object.defineProperty(target, methodName, originalDescriptor);
-      });
-    };
-    wrap('write');
-    if (!isRawConnection) {
-      wrap('writeHead');
-      wrap('flushHeaders');
-    }
-    wrap('end');
-  }
-
-  private arm(timeoutMs: number): void {
-    const deadline = performance.now() + timeoutMs;
-    const schedule = (): void => {
-      const remainingMs = deadline - performance.now();
-      if (remainingMs <= 0) {
-        this.expired = true;
-        this.timer = undefined;
-        const requestComplete = this.requestComplete;
-        const responseStarted = this.responseStarted;
-        this.dispose();
-        this.cancelUpstreamRequest();
-        this.onTimeout(requestComplete, responseStarted);
-        return;
-      }
-      this.timer = setTimeout(() => {
-        this.timer = undefined;
-        schedule();
-      }, Math.min(remainingMs, 2_147_483_647));
-    };
-    schedule();
-  }
-
-  private dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.active = false;
-    if (this.timer !== undefined) clearTimeout(this.timer);
-    this.timer = undefined;
-    for (const restore of this.restoreMethods.splice(0)) restore();
-  }
-}
 
 class QueuedHttp2UpstreamRequest extends Duplex {
   headersSent = false;
@@ -1664,11 +1432,6 @@ interface OAuth2FilterEvaluation {
   headers: IncomingHttpHeaders;
   reply?: OAuth2FilterReply;
   responseCookies?: string[];
-}
-
-interface OAuth2SecretValues {
-  secret?: Buffer;
-  entries: ReadonlyMap<string, Buffer>;
 }
 
 type OAuth2TokenAttemptFailureKind = 'transport' | 'per_try_timeout' | 'total_timeout' | 'cancelled';
@@ -3109,19 +2872,6 @@ interface Http1ConnectionState {
   cancelIdleDrainTimer?: () => void;
 }
 
-interface DownstreamTlsCertificateMetadata {
-  available: boolean;
-  keyType?: string;
-  curve?: string;
-  serverNames: string[];
-}
-
-interface DownstreamTlsOptions {
-  certificateOptions: TlsOptions[];
-  certificateMetadata: DownstreamTlsCertificateMetadata[];
-  sessionTicketKeys?: Buffer[];
-}
-
 export interface BoundListener {
   name: string;
   address: string;
@@ -3439,11 +3189,6 @@ function csrfTargetOrigin(request: ProxyHttpRequest, headers: IncomingHttpHeader
 function csrfOriginIsValid(config: HttpCsrfConfig, sourceOrigin: string, targetOrigin: string): boolean {
   return sourceOrigin === targetOrigin
     || config.additionalOrigins.some((matcher) => stringMatcherMatches(matcher, sourceOrigin));
-}
-
-function firstHeaderValue(headers: IncomingHttpHeaders, name: string): string | undefined {
-  const value = headers[name.toLowerCase()];
-  return Array.isArray(value) ? value[0] : value;
 }
 
 function contentLengthFromHeaders(headers: IncomingHttpHeaders): number | undefined {
@@ -5430,34 +5175,6 @@ function hostHeader(
 function isLoopbackAddress(address: string): boolean {
   const normalized = address.toLowerCase();
   return normalized === '::1' || normalized === '127.0.0.1';
-}
-
-function isHttp2Request(request: ProxyHttpRequest): request is Http2ServerRequest {
-  return request.httpVersionMajor === 2;
-}
-
-function dropHeadersWithUnderscores(
-  rawHeaders: string[],
-  headers: IncomingHttpHeaders,
-): number {
-  let dropped = 0;
-  let targetIndex = 0;
-  for (let sourceIndex = 0; sourceIndex + 1 < rawHeaders.length; sourceIndex += 2) {
-    const name = rawHeaders[sourceIndex];
-    const value = rawHeaders[sourceIndex + 1];
-    if (name.includes('_')) {
-      dropped += 1;
-      continue;
-    }
-    rawHeaders[targetIndex] = name;
-    rawHeaders[targetIndex + 1] = value;
-    targetIndex += 2;
-  }
-  rawHeaders.length = targetIndex;
-  for (const name of Object.keys(headers)) {
-    if (name.includes('_')) delete headers[name];
-  }
-  return dropped;
 }
 
 function requestHeaderListSizeBytes(request: ProxyHttpRequest): number {
@@ -7834,228 +7551,6 @@ function applyRequestIdResponse(
   return headers;
 }
 
-function createRequestTraceContext(
-  listener: HttpListener,
-  headers: IncomingHttpHeaders,
-  runtimeLayers: RuntimeLayerConfig[] | undefined,
-  requestMethod: string,
-  requestPath: string,
-  xraySampler: XRaySamplingStrategy | undefined,
-): HttpTraceContext | undefined {
-  const tracing = listener.tracing;
-  const provider = tracing?.provider;
-  if (tracing === undefined || provider === undefined
-    || (provider.serviceCluster === undefined && provider.kind !== 'xray')) return undefined;
-  if (provider.kind === 'xray') {
-    const incoming = parseXRayTraceContext(headers);
-    const authority = firstHeaderValue(headers, ':authority') ?? firstHeaderValue(headers, 'host') ?? '';
-    let host = authority;
-    try {
-      if (authority !== '') host = new URL(`http://${authority}`).hostname;
-    } catch {
-      host = authority;
-    }
-    let urlPath = requestPath.split('?', 1)[0] || '/';
-    try {
-      urlPath = new URL(requestPath, 'http://envoy.invalid').pathname;
-    } catch {
-      urlPath = urlPath || '/';
-    }
-    const sampled = incoming?.sampled
-      ?? xraySampler?.shouldSample(host, requestMethod, urlPath)
-      ?? false;
-    const context = createHttpTraceContext(undefined, undefined, sampled);
-    context.traceId = incoming?.traceId ?? createXRayTraceId(Number(context.startTimeUnixNano / 1_000_000n));
-    if (incoming?.parentSpanId !== undefined) context.parentSpanId = incoming.parentSpanId;
-    context.traceDecisionLocked = true;
-    applyRequestTraceContext(headers, tracing, context);
-    return context;
-  }
-  const zipkin = provider.kind === 'zipkin' ? provider : undefined;
-  const datadogHeadersContext = provider.kind === 'datadog' ? parseDatadogTraceContext(headers) : undefined;
-  const b3Context = zipkin === undefined ? undefined : parseB3TraceContext(headers);
-  const hasB3SpanContext = b3Context?.traceId !== undefined && b3Context.spanId !== undefined;
-  const hasDatadogHeaderSpanContext = datadogHeadersContext?.traceId !== undefined && datadogHeadersContext.parentSpanId !== undefined;
-  const useW3cPropagation = zipkin === undefined || zipkin.traceContextOption === 'USE_B3_WITH_W3C_PROPAGATION';
-  const traceParent = hasB3SpanContext || hasDatadogHeaderSpanContext || !useW3cPropagation ? undefined : headers.traceparent;
-  const parentTraceParent = Array.isArray(traceParent)
-    ? traceParent.length === 1 ? traceParent[0] : undefined
-    : traceParent;
-  const parent = parseTraceParent(parentTraceParent);
-  const rawTraceState = useW3cPropagation ? headers.tracestate : undefined;
-  const traceStateValue = Array.isArray(rawTraceState) ? rawTraceState.join(',') : rawTraceState;
-  const traceState = provider.kind === 'datadog'
-    ? parseTraceState(traceStateValue)
-    : parent === undefined ? undefined : parseTraceState(traceStateValue);
-  const datadog = provider.kind === 'datadog' ? parseDatadogTraceContext(headers, traceState) : undefined;
-  const hasDatadogSpanContext = datadog?.traceId !== undefined && datadog.parentSpanId !== undefined;
-  const internalRequest = firstHeaderValue(headers, 'x-envoy-internal') === 'true';
-  const forceTrace = internalRequest && headers['x-envoy-force-trace'] !== undefined;
-  if (!internalRequest) delete headers['x-envoy-force-trace'];
-  const clientTraceRequested = firstHeaderValue(headers, 'x-client-trace-id') !== undefined;
-  const clientFraction = runtimeFractionPerMillion(runtimeLayers ?? [], 'tracing.client_enabled', tracing.clientSamplingFraction);
-  const randomFraction = runtimeFractionPerMillion(runtimeLayers ?? [], 'tracing.random_sampling', tracing.randomSamplingFraction);
-  const overallFraction = runtimeFractionPerMillion(runtimeLayers ?? [], 'tracing.global_enabled', tracing.overallSamplingFraction);
-  const samplingValue = traceSamplingValue(firstHeaderValue(headers, 'x-request-id'));
-  const samplingMatches = (fraction: number): boolean => samplingValue !== undefined && samplingValue * 100 < fraction;
-  const requestedSample = (clientTraceRequested && samplingMatches(clientFraction))
-    || forceTrace
-    || samplingMatches(randomFraction);
-  const sampled = datadog?.samplingPriority !== undefined
-    ? datadog.samplingPriority > 0
-    : b3Context?.sampled
-      ?? (provider.kind === 'datadog' && parent !== undefined
-        ? parent.sampled
-        : requestedSample && samplingMatches(overallFraction));
-  const context = createHttpTraceContext(parentTraceParent, traceState, sampled, zipkin === undefined
-    ? {}
-    : {
-      traceIdBytes: zipkin.traceId128Bit === true ? 16 : 8,
-      timestampTraceIds: zipkin.timestampTraceIds === true,
-    });
-  if (hasDatadogSpanContext) {
-    context.traceId = Buffer.from(datadog.traceId!);
-    context.parentSpanId = Buffer.from(datadog.parentSpanId!);
-    context.samplingPriority = datadog.samplingPriority;
-    context.origin = datadog.origin;
-    context.datadogTags = datadog.tags === undefined ? undefined : { ...datadog.tags };
-    context.traceDecisionLocked = datadog.samplingPriority !== undefined;
-  } else if (hasB3SpanContext) {
-    context.traceId = Buffer.from(b3Context.traceId!);
-    if (zipkin?.sharedSpanContext !== false) {
-      context.spanId = Buffer.from(b3Context.spanId!);
-      context.parentSpanId = b3Context.parentSpanId === undefined ? undefined : Buffer.from(b3Context.parentSpanId);
-      context.shared = true;
-    } else {
-      context.parentSpanId = Buffer.from(b3Context.spanId!);
-      context.shared = false;
-    }
-    context.debug = b3Context.debug === true;
-    context.traceDecisionLocked = b3Context.sampled !== undefined;
-  } else if (parent !== undefined && zipkin !== undefined) {
-    context.sampled = parent.sampled;
-    context.traceDecisionLocked = true;
-    if (zipkin.sharedSpanContext !== false) {
-      context.spanId = Buffer.from(parent.parentSpanId);
-      context.parentSpanId = undefined;
-      context.shared = true;
-    } else {
-      context.parentSpanId = Buffer.from(parent.parentSpanId);
-      context.shared = false;
-    }
-  } else if (b3Context?.sampled !== undefined) {
-    context.traceDecisionLocked = true;
-  } else if (provider.kind === 'datadog' && parent !== undefined) {
-    context.samplingPriority = parent.sampled ? 1 : 0;
-    context.traceDecisionLocked = true;
-  }
-  if (datadog !== undefined) {
-    context.samplingPriority = datadog.samplingPriority ?? context.samplingPriority;
-    context.origin = datadog.origin;
-    context.datadogTags = datadog.tags === undefined ? undefined : { ...datadog.tags };
-  }
-  context.forceTrace = forceTrace;
-  applyRequestTraceContext(headers, tracing, context);
-  return context;
-}
-
-function applyRequestTraceContext(
-  headers: IncomingHttpHeaders,
-  tracing: HttpTracingConfig | undefined,
-  context: HttpTraceContext | undefined,
-): void {
-  if (tracing?.noContextPropagation === true) {
-    delete headers.traceparent;
-    delete headers.tracestate;
-    delete headers.b3;
-    delete headers['x-b3-traceid'];
-    delete headers['x-b3-spanid'];
-    delete headers['x-b3-parentspanid'];
-    delete headers['x-b3-sampled'];
-    delete headers['x-b3-flags'];
-    delete headers['x-datadog-trace-id'];
-    delete headers['x-datadog-parent-id'];
-    delete headers['x-datadog-sampling-priority'];
-    delete headers['x-datadog-origin'];
-    delete headers['x-datadog-tags'];
-    delete headers['x-amzn-trace-id'];
-    return;
-  }
-  if (context === undefined) return;
-  if (tracing?.provider?.kind === 'xray') {
-    headers['x-amzn-trace-id'] = xRayTraceHeader(context);
-    return;
-  }
-  if (tracing?.provider?.kind === 'datadog') {
-    Object.assign(headers, datadogTraceHeaders(context));
-    headers.traceparent = traceParentHeader(context);
-    headers.tracestate = datadogTraceState(context);
-    delete headers.b3;
-    delete headers['x-b3-traceid'];
-    delete headers['x-b3-spanid'];
-    delete headers['x-b3-parentspanid'];
-    delete headers['x-b3-sampled'];
-    delete headers['x-b3-flags'];
-    return;
-  }
-  if (tracing?.provider?.kind === 'zipkin') {
-    Object.assign(headers, b3TraceHeaders(context));
-    if (tracing.provider.traceContextOption === 'USE_B3_WITH_W3C_PROPAGATION') {
-      headers.traceparent = traceParentHeader(context);
-      if (context.traceState === undefined) delete headers.tracestate;
-      else headers.tracestate = context.traceState;
-    } else {
-      delete headers.traceparent;
-      delete headers.tracestate;
-    }
-    delete headers.b3;
-    delete headers['x-b3-parentspanid'];
-    return;
-  }
-  headers.traceparent = traceParentHeader(context);
-  if (context.traceState === undefined) delete headers.tracestate;
-  else headers.tracestate = context.traceState;
-}
-
-function applyResolvedRouteTraceConfig(
-  listener: HttpListener,
-  route: HttpRoute | undefined,
-  headers: IncomingHttpHeaders,
-  context: HttpTraceContext | undefined,
-  runtimeLayers: RuntimeLayerConfig[] | undefined,
-): void {
-  const tracing = listener.tracing;
-  if (tracing === undefined || context === undefined) return;
-  const routeTracing: HttpRouteTracingConfig | undefined = route?.tracing;
-  const samplingValue = traceSamplingValue(firstHeaderValue(headers, 'x-request-id'));
-  const samplingMatches = (fraction: number): boolean => samplingValue !== undefined && samplingValue * 100 < fraction;
-  const clientFraction = runtimeFractionPerMillion(
-    runtimeLayers ?? [],
-    'tracing.client_enabled',
-    routeTracing?.clientSamplingFraction ?? tracing.clientSamplingFraction,
-  );
-  const randomFraction = runtimeFractionPerMillion(
-    runtimeLayers ?? [],
-    'tracing.random_sampling',
-    routeTracing?.randomSamplingFraction ?? tracing.randomSamplingFraction,
-  );
-  const overallFraction = runtimeFractionPerMillion(
-    runtimeLayers ?? [],
-    'tracing.global_enabled',
-    routeTracing?.overallSamplingFraction ?? tracing.overallSamplingFraction,
-  );
-  const clientTraceRequested = firstHeaderValue(headers, 'x-client-trace-id') !== undefined;
-  const requestedSample = (clientTraceRequested && samplingMatches(clientFraction))
-    || context.forceTrace === true
-    || samplingMatches(randomFraction);
-  if (context.traceDecisionLocked !== true) {
-    context.sampled = requestedSample && samplingMatches(overallFraction);
-    if (tracing.provider?.kind === 'datadog') context.samplingPriority = context.sampled ? 2 : -1;
-  }
-  context.operationTemplate = routeTracing?.operation;
-  applyRequestTraceContext(headers, tracing, context);
-}
-
 function randomHash64(): bigint {
   return randomBytes(8).readBigUInt64LE(0);
 }
@@ -8216,813 +7711,6 @@ function listen(server: HttpServer | TcpServer | DgramSocket, address: NetworkAd
   });
 }
 
-async function loadTlsDataSource(source: TlsDataSource, name: string, allowEmptyEnvironmentValue = false): Promise<Buffer> {
-  if (source.kind === 'inline') return source.value;
-  if (source.kind === 'environment_variable') {
-    const value = process.env[source.name];
-    if (value === undefined || (value.length === 0 && !allowEmptyEnvironmentValue)) {
-      throw new ConfigurationError(`${name} requires a non-empty environment variable ${JSON.stringify(source.name)}`);
-    }
-    return Buffer.from(value, 'utf8');
-  }
-  try {
-    return await readFile(source.path);
-  } catch (error) {
-    const detail = error instanceof Error ? `: ${error.message}` : '';
-    throw new ConfigurationError(`unable to read ${name} file ${JSON.stringify(source.path)}${detail}`);
-  }
-}
-
-type HttpTracingProvider = NonNullable<HttpTracingConfig['provider']>;
-type XRayTracingProvider = HttpTracingProvider & {
-  kind: 'xray';
-  daemonEndpoint: NetworkAddress;
-  segmentName: string;
-};
-
-interface XRaySamplingStrategyEntry {
-  signature: string;
-  provider: XRayTracingProvider;
-  strategy: XRaySamplingStrategy;
-}
-
-interface XRaySamplingStrategyStage {
-  byKey: Map<string, XRaySamplingStrategyEntry>;
-  byProvider: WeakMap<HttpTracingProvider, XRaySamplingStrategy>;
-}
-
-function xrayTracingProviderBindings(
-  listeners: readonly ProxyListener[],
-): Array<{ key: string; provider: XRayTracingProvider }> {
-  const bindings: Array<{ key: string; provider: XRayTracingProvider }> = [];
-  const add = (listener: HttpListener, key: string): void => {
-    const provider = listener.tracing?.provider;
-    if (provider?.kind !== 'xray') return;
-    bindings.push({ key, provider: provider as XRayTracingProvider });
-  };
-  for (const listener of listeners) {
-    if (listener.mode === 'http') add(listener, `${listener.name}:main`);
-    for (const [index, chain] of (listener.filterChains ?? []).entries()) {
-      if (chain.mode === 'http') add(chain, `${listener.name}:filter:${index}`);
-    }
-    if (listener.defaultFilterChain?.mode === 'http') add(listener.defaultFilterChain, `${listener.name}:default`);
-  }
-  return bindings;
-}
-
-async function stageXRaySamplingStrategies(
-  listeners: readonly ProxyListener[],
-  previous: Map<string, XRaySamplingStrategyEntry>,
-): Promise<XRaySamplingStrategyStage> {
-  const byKey = new Map<string, XRaySamplingStrategyEntry>();
-  const byProvider = new WeakMap<HttpTracingProvider, XRaySamplingStrategy>();
-  for (const { key, provider } of xrayTracingProviderBindings(listeners)) {
-    const samplingBytes = provider.samplingRuleManifest === undefined
-      ? Buffer.alloc(0)
-      : await loadTlsDataSource(provider.samplingRuleManifest, `X-Ray sampling rule manifest for listener ${key}`, true);
-    const signature = `${JSON.stringify(provider)}:${createHash('sha256').update(samplingBytes).digest('hex')}`;
-    const existing = previous.get(key);
-    const strategy = existing?.signature === signature
-      ? existing.strategy
-      : new XRaySamplingStrategy(parseXRaySamplingManifest(samplingBytes.toString('utf8')));
-    byKey.set(key, { signature, provider, strategy });
-    byProvider.set(provider, strategy);
-  }
-  return { byKey, byProvider };
-}
-
-function credentialSecretReferences(listeners: readonly ProxyListener[]): SdsSecretReference[] {
-  const references: SdsSecretReference[] = [];
-  for (const listener of listeners) {
-    if (listener.mode === 'udp') {
-      for (const reference of Object.values(listener.udpProxy.tunnelingConfig?.genericSecretConfigs ?? {})) {
-        references.push(reference);
-      }
-      continue;
-    }
-    const chains: Array<HttpListener | ProxyFilterChain> = [
-      ...(listener.mode === 'http' ? [listener as HttpListener] : []),
-      ...(listener.filterChains ?? []),
-      ...(listener.defaultFilterChain === undefined ? [] : [listener.defaultFilterChain]),
-    ];
-    for (const chain of chains) {
-      if (chain.mode !== 'http') continue;
-      const filters = [
-        ...(chain.httpFilters ?? []),
-        ...chain.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? []),
-      ];
-      for (const filter of filters) {
-        if (filter.kind === 'credential_injector' && filter.enabled) {
-          references.push(filter.config.credential.secret);
-        }
-      }
-    }
-  }
-  return references;
-}
-
-async function loadCredentialSecretValues(
-  listeners: readonly ProxyListener[],
-  secrets: ReadonlyMap<string, EnvoySecretConfig>,
-): Promise<Map<string, Buffer>> {
-  const values = new Map<string, Buffer>();
-  for (const reference of credentialSecretReferences(listeners)) {
-    if (values.has(reference.name)) continue;
-    const secret = secrets.get(reference.name);
-    if (secret === undefined) {
-      if (reference.source === 'static') {
-        throw new ConfigurationError(`static SDS secret ${reference.name} is not defined`);
-      }
-      continue;
-    }
-    if (secret.kind !== 'generic_secret') {
-      throw new ConfigurationError(`SDS secret ${reference.name} must contain generic_secret`);
-    }
-    if (secret.secret === undefined) {
-      throw new ConfigurationError(`SDS secret ${reference.name} must contain generic_secret.secret`);
-    }
-    values.set(reference.name, await loadTlsDataSource(secret.secret, `generic SDS secret ${reference.name}`));
-  }
-  return values;
-}
-
-async function loadOAuth2SecretValues(
-  listeners: readonly ProxyListener[],
-  secrets: ReadonlyMap<string, EnvoySecretConfig>,
-): Promise<Map<string, OAuth2SecretValues>> {
-  const values = new Map<string, OAuth2SecretValues>();
-  for (const reference of oauth2SecretReferences(listeners)) {
-    if (values.has(reference.name)) continue;
-    const secret = secrets.get(reference.name);
-    if (secret === undefined) {
-      if (reference.source === 'static') {
-        throw new ConfigurationError(`static SDS secret ${reference.name} is not defined`);
-      }
-      continue;
-    }
-    if (secret.kind !== 'generic_secret') {
-      throw new ConfigurationError(`SDS secret ${reference.name} must contain generic_secret`);
-    }
-    const entries = new Map<string, Buffer>();
-    if (secret.secrets !== undefined) {
-      for (const [entryName, source] of Object.entries(secret.secrets)) {
-        entries.set(entryName, await loadTlsDataSource(source, `generic SDS secret ${reference.name}.${entryName}`));
-      }
-    }
-    const scalar = secret.secret === undefined
-      ? undefined
-      : await loadTlsDataSource(secret.secret, `generic SDS secret ${reference.name}`);
-    if (scalar === undefined && entries.size === 0) {
-      if (reference.source === 'static') {
-        throw new ConfigurationError(`static SDS secret ${reference.name} must contain a value`);
-      }
-      continue;
-    }
-    values.set(reference.name, { ...(scalar === undefined ? {} : { secret: scalar }), entries });
-  }
-  return values;
-}
-
-function basicAuthUserSources(listeners: readonly ProxyListener[]): Set<TlsDataSource> {
-  const sources = new Set<TlsDataSource>();
-  const addPerRouteSource = (config: BasicAuthPerRouteConfig | undefined): void => {
-    if (config?.disabled === false) sources.add(config.config.users);
-  };
-  const addHttpListenerSources = (listener: HttpListener): void => {
-    addPerRouteSource(listener.basicAuthPerRouteConfig);
-    const filters = [...(listener.httpFilters ?? []), ...listener.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? [])];
-    for (const filter of filters) {
-      if (filter.kind === 'basic_auth' && filter.enabled) sources.add(filter.config.users);
-    }
-    const addVirtualHostSources = (virtualHosts: readonly VirtualHost[]): void => {
-      for (const virtualHost of virtualHosts) {
-        addPerRouteSource(virtualHost.basicAuthPerRouteConfig);
-        for (const route of virtualHost.routes) {
-          addPerRouteSource(route.basicAuthPerRouteConfig);
-          if (route.action.kind === 'weighted_clusters') {
-            for (const cluster of route.action.clusters) addPerRouteSource(cluster.basicAuthPerRouteConfig);
-          }
-        }
-      }
-    };
-    addVirtualHostSources(listener.virtualHosts);
-    for (const scope of listener.scopedRoutes?.scopes ?? []) {
-      if (scope.routeConfiguration === undefined) continue;
-      addPerRouteSource(scope.routeConfiguration.basicAuthPerRouteConfig);
-      addVirtualHostSources(scope.routeConfiguration.virtualHosts);
-    }
-  };
-  for (const listener of listeners) {
-    if (listener.mode === 'http') addHttpListenerSources(listener);
-    for (const chain of listener.filterChains ?? []) {
-      if (chain.mode === 'http') addHttpListenerSources(chain);
-    }
-    if (listener.defaultFilterChain?.mode === 'http') addHttpListenerSources(listener.defaultFilterChain);
-  }
-  return sources;
-}
-
-async function loadBasicAuthUserSources(listeners: readonly ProxyListener[]): Promise<void> {
-  await Promise.all([...basicAuthUserSources(listeners)].map((source) => loadBasicAuthUsers(source)));
-}
-
-function jwtAuthnJwksSources(listeners: readonly ProxyListener[]): Set<TlsDataSource> {
-  const sources = new Set<TlsDataSource>();
-  const addHttpListenerSources = (listener: HttpListener): void => {
-    const filters = [...(listener.httpFilters ?? []), ...listener.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? [])];
-    for (const filter of filters) {
-      if (filter.kind !== 'jwt_authn' || !filter.enabled) continue;
-      for (const provider of Object.values(filter.config.providers)) {
-        if (provider.localJwks !== undefined) sources.add(provider.localJwks);
-      }
-    }
-  };
-  for (const listener of listeners) {
-    if (listener.mode === 'http') addHttpListenerSources(listener);
-    for (const chain of listener.filterChains ?? []) {
-      if (chain.mode === 'http') addHttpListenerSources(chain);
-    }
-    if (listener.defaultFilterChain?.mode === 'http') addHttpListenerSources(listener.defaultFilterChain);
-  }
-  return sources;
-}
-
-function jwtAuthnRemoteProviders(listeners: readonly ProxyListener[]): JwtProviderConfig[] {
-  const providers = new Map<string, JwtProviderConfig>();
-  const addHttpListenerSources = (listener: HttpListener): void => {
-    const filters = [...(listener.httpFilters ?? []), ...listener.upgradeConfigs.flatMap((upgrade) => upgrade.filters ?? [])];
-    for (const filter of filters) {
-      if (filter.kind !== 'jwt_authn' || !filter.enabled) continue;
-      for (const provider of Object.values(filter.config.providers)) {
-        if (provider.remoteJwks === undefined) continue;
-        providers.set(JSON.stringify(provider.remoteJwks), provider);
-      }
-    }
-  };
-  for (const listener of listeners) {
-    if (listener.mode === 'http') addHttpListenerSources(listener);
-    for (const chain of listener.filterChains ?? []) {
-      if (chain.mode === 'http') addHttpListenerSources(chain);
-    }
-    if (listener.defaultFilterChain?.mode === 'http') addHttpListenerSources(listener.defaultFilterChain);
-  }
-  return [...providers.values()];
-}
-
-async function loadJwtAuthnJwksSources(listeners: readonly ProxyListener[]): Promise<void> {
-  await Promise.all([...jwtAuthnJwksSources(listeners)].map((source) => loadJwtJwks(source)));
-}
-
-function downstreamClientCertificatePolicy(
-  config: DownstreamTlsConfig,
-  secrets: ReadonlyMap<string, EnvoySecretConfig>,
-): {
-  requestCertificate: boolean;
-  requireClientCertificate: boolean;
-  verifyClientCertificate: boolean;
-  verifyTrustChain: boolean;
-  verifyCertificateHash: string[];
-  verifyCertificateSpki: string[];
-  matchSubjectAltNames: CorsOriginMatcher[];
-  matchTypedSubjectAltNames: DownstreamTlsConfig['matchTypedSubjectAltNames'];
-} {
-  const secret = config.validationSecret === undefined ? undefined : secrets.get(config.validationSecret.name);
-  if (secret !== undefined && secret.kind !== 'validation_context') {
-    throw new ConfigurationError(`SDS secret ${config.validationSecret!.name} must contain validation_context`);
-  }
-  const validationSecret = secret?.kind === 'validation_context' ? secret : undefined;
-  const combinedValidationContext = config.combinedValidationContext === true;
-  const validationSecretMissing = config.validationSecret !== undefined
-    && validationSecret === undefined
-    && !combinedValidationContext;
-  const trustChainVerification = combinedValidationContext
-    ? validationSecret?.trustChainVerification === 'ACCEPT_UNTRUSTED'
-      ? 'ACCEPT_UNTRUSTED'
-      : config.trustChainVerification
-    : validationSecret?.trustChainVerification ?? config.trustChainVerification;
-  const configuredVerification = validationSecretMissing
-    ? true
-    : combinedValidationContext
-      ? config.verifyClientCertificate || validationSecret?.verifyServerCertificate === true
-      : validationSecret?.verifyServerCertificate ?? config.verifyClientCertificate;
-  const acceptUntrusted = trustChainVerification === 'ACCEPT_UNTRUSTED';
-  const verifyTrustChain = (combinedValidationContext
-    ? config.verifyTrustChain || validationSecret?.verifyTrustChain === true
-    : validationSecret?.verifyTrustChain ?? config.verifyTrustChain) && !acceptUntrusted;
-  const verifyCertificateHash = acceptUntrusted
-    ? []
-    : combinedValidationContext
-      ? [...config.verifyCertificateHash, ...(validationSecret?.verifyCertificateHash ?? [])]
-      : validationSecret?.verifyCertificateHash ?? config.verifyCertificateHash;
-  const verifyCertificateSpki = acceptUntrusted
-    ? []
-    : combinedValidationContext
-      ? [...config.verifyCertificateSpki, ...(validationSecret?.verifyCertificateSpki ?? [])]
-      : validationSecret?.verifyCertificateSpki ?? config.verifyCertificateSpki;
-  const combinedTypedSubjectAltNames = combinedValidationContext
-    ? [...config.matchTypedSubjectAltNames, ...(validationSecret?.matchTypedSubjectAltNames ?? [])]
-    : validationSecret?.matchTypedSubjectAltNames ?? config.matchTypedSubjectAltNames;
-  const matchSubjectAltNames = acceptUntrusted
-    ? []
-    : combinedValidationContext
-      ? combinedTypedSubjectAltNames.length > 0
-        ? []
-        : [...config.matchSubjectAltNames, ...(validationSecret?.matchSubjectAltNames ?? [])]
-      : validationSecret?.matchSubjectAltNames ?? config.matchSubjectAltNames;
-  const matchTypedSubjectAltNames = acceptUntrusted
-    ? []
-    : combinedTypedSubjectAltNames;
-  const requiresClientCertificate = !acceptUntrusted && (
-    verifyCertificateHash.length > 0
-    || verifyCertificateSpki.length > 0
-    || matchSubjectAltNames.length > 0
-    || matchTypedSubjectAltNames.length > 0
-  );
-  return {
-    requestCertificate: config.requireClientCertificate || configuredVerification || acceptUntrusted,
-    requireClientCertificate: config.requireClientCertificate || requiresClientCertificate,
-    verifyClientCertificate: configuredVerification && !acceptUntrusted,
-    verifyTrustChain,
-    verifyCertificateHash,
-    verifyCertificateSpki,
-    matchSubjectAltNames,
-    matchTypedSubjectAltNames,
-  };
-}
-
-function downstreamPeerCertificateIsAllowed(
-  policy: ReturnType<typeof downstreamClientCertificatePolicy>,
-  socket: TLSSocket,
-): boolean {
-  const certificate = socket.getPeerCertificate();
-  const certificateDer = certificate === undefined || certificate === null ? undefined : certificate.raw;
-  const hasPeerCertificate = certificateDer !== undefined && certificateDer !== null;
-  if (policy.requireClientCertificate && !hasPeerCertificate) return false;
-  if (!hasPeerCertificate || !policy.verifyClientCertificate) return true;
-  if (policy.verifyTrustChain && !socket.authorized) return false;
-  return certificateMatchesPins(certificateDer, policy.verifyCertificateHash, policy.verifyCertificateSpki)
-    && certificateMatchesSubjectAltNames(
-      certificateDer,
-      policy.matchSubjectAltNames,
-      policy.matchTypedSubjectAltNames,
-    );
-}
-
-function upstreamCertificateValidationPolicy(
-  config: UpstreamTlsConfig,
-  secrets: ReadonlyMap<string, EnvoySecretConfig>,
-): {
-  verifyTrustChain: boolean;
-  verifyCertificateHash: string[];
-  verifyCertificateSpki: string[];
-  matchSubjectAltNames: CorsOriginMatcher[];
-  matchTypedSubjectAltNames: UpstreamTlsConfig['matchTypedSubjectAltNames'];
-  trustChainVerification: TlsTrustChainVerification;
-} {
-  const secret = config.validationSecret === undefined ? undefined : secrets.get(config.validationSecret.name);
-  if (secret !== undefined && secret.kind !== 'validation_context') {
-    throw new ConfigurationError(`SDS secret ${config.validationSecret!.name} must contain validation_context`);
-  }
-  const validationSecret = secret?.kind === 'validation_context' ? secret : undefined;
-  const combinedValidationContext = config.combinedValidationContext === true;
-  const trustChainVerification = combinedValidationContext
-    ? validationSecret?.trustChainVerification === 'ACCEPT_UNTRUSTED'
-      ? 'ACCEPT_UNTRUSTED'
-      : config.trustChainVerification
-    : validationSecret?.trustChainVerification ?? config.trustChainVerification;
-  const combinedTypedSubjectAltNames = combinedValidationContext
-    ? [...config.matchTypedSubjectAltNames, ...(validationSecret?.matchTypedSubjectAltNames ?? [])]
-    : validationSecret?.matchTypedSubjectAltNames ?? config.matchTypedSubjectAltNames;
-  return {
-    verifyTrustChain: combinedValidationContext
-      ? config.verifyTrustChain || validationSecret?.verifyTrustChain === true
-      : validationSecret?.verifyTrustChain ?? config.verifyTrustChain,
-    verifyCertificateHash: trustChainVerification === 'ACCEPT_UNTRUSTED'
-      ? []
-      : combinedValidationContext
-        ? [...config.verifyCertificateHash, ...(validationSecret?.verifyCertificateHash ?? [])]
-        : validationSecret?.verifyCertificateHash ?? config.verifyCertificateHash,
-    verifyCertificateSpki: trustChainVerification === 'ACCEPT_UNTRUSTED'
-      ? []
-      : combinedValidationContext
-        ? [...config.verifyCertificateSpki, ...(validationSecret?.verifyCertificateSpki ?? [])]
-        : validationSecret?.verifyCertificateSpki ?? config.verifyCertificateSpki,
-    matchSubjectAltNames: trustChainVerification === 'ACCEPT_UNTRUSTED' || config.autoSniSanValidation
-      ? []
-      : combinedValidationContext
-        ? combinedTypedSubjectAltNames.length > 0
-          ? []
-          : [...config.matchSubjectAltNames, ...(validationSecret?.matchSubjectAltNames ?? [])]
-        : validationSecret?.matchSubjectAltNames ?? config.matchSubjectAltNames,
-    matchTypedSubjectAltNames: trustChainVerification === 'ACCEPT_UNTRUSTED' || config.autoSniSanValidation
-      ? []
-      : combinedTypedSubjectAltNames,
-    trustChainVerification,
-  };
-}
-
-function upstreamPeerCertificateIsAllowed(
-  config: UpstreamTlsConfig,
-  secrets: ReadonlyMap<string, EnvoySecretConfig>,
-  socket: TLSSocket,
-): boolean {
-  const policy = upstreamCertificateValidationPolicy(config, secrets);
-  if (policy.trustChainVerification === 'ACCEPT_UNTRUSTED') return true;
-  if (policy.verifyTrustChain && !socket.authorized) return false;
-  return certificateMatchesPins(
-    socket.getPeerCertificate().raw,
-    policy.verifyCertificateHash,
-    policy.verifyCertificateSpki,
-  ) && certificateMatchesSubjectAltNames(
-    socket.getPeerCertificate().raw,
-    policy.matchSubjectAltNames,
-    policy.matchTypedSubjectAltNames,
-  );
-}
-
-async function downstreamTlsOptions(
-  config: DownstreamTlsConfig,
-  secrets: ReadonlyMap<string, EnvoySecretConfig>,
-): Promise<DownstreamTlsOptions> {
-  let validationSecret: Extract<EnvoySecretConfig, { kind: 'validation_context' }> | undefined;
-  if (config.validationSecret !== undefined) {
-    const secret = secrets.get(config.validationSecret.name);
-    if (secret !== undefined) {
-      if (secret.kind !== 'validation_context') {
-        throw new ConfigurationError(`SDS secret ${config.validationSecret.name} must contain validation_context`);
-      }
-      validationSecret = secret;
-    }
-  }
-  let sessionTicketKeySources = config.sessionTicketKeySources;
-  if (config.sessionTicketKeysSecret !== undefined) {
-    const secret = secrets.get(config.sessionTicketKeysSecret.name);
-    if (secret !== undefined && secret.kind !== 'session_ticket_keys') {
-      throw new ConfigurationError(`SDS secret ${config.sessionTicketKeysSecret.name} must contain session_ticket_keys`);
-    }
-    if (secret?.kind === 'session_ticket_keys') sessionTicketKeySources = secret.keys;
-  }
-  const sessionTicketKeys = sessionTicketKeySources === undefined
-    ? undefined
-    : await Promise.all(sessionTicketKeySources.map(async (source, index) => {
-      const key = await loadTlsDataSource(source, `downstream TLS session ticket key ${index + 1}`);
-      if (key.byteLength !== 80) {
-        throw new ConfigurationError(`downstream TLS session ticket key ${index + 1} must contain exactly 80 bytes`);
-      }
-      return key;
-    }));
-  const certificates: Array<{
-    cert?: Buffer;
-    key?: Buffer;
-    keyType?: string;
-    curve?: string;
-    serverNames: string[];
-  }> = [];
-  for (const [index, source] of config.certificates.entries()) {
-    let certificateSecret: Extract<EnvoySecretConfig, { kind: 'tls_certificate' }> | undefined;
-    if (source.certificateSecret !== undefined) {
-      const secret = secrets.get(source.certificateSecret.name);
-      if (secret !== undefined && secret.kind !== 'tls_certificate') {
-        throw new ConfigurationError(`SDS secret ${source.certificateSecret.name} must contain tls_certificate`);
-      }
-      if (secret?.kind === 'tls_certificate') certificateSecret = secret;
-    }
-    const certificateChain = source.certificateChain ?? certificateSecret?.certificateChain;
-    const privateKey = source.privateKey ?? certificateSecret?.privateKey;
-    if (certificateChain === undefined || privateKey === undefined) {
-      certificates.push({ serverNames: [] });
-      continue;
-    }
-    const certificateIndex = config.certificates.length < 2 ? '' : ` ${index + 1}`;
-    const [cert, key] = await Promise.all([
-      loadTlsDataSource(certificateChain, `downstream TLS certificate chain${certificateIndex}`),
-      loadTlsDataSource(privateKey, `downstream TLS private key${certificateIndex}`),
-    ]);
-    const leaf = new X509Certificate(cert);
-    const keyType = leaf.publicKey.asymmetricKeyType ?? 'unknown';
-    const curve = leaf.publicKey.asymmetricKeyDetails?.namedCurve;
-    if (keyType !== 'rsa' && keyType !== 'rsa-pss' && keyType !== 'ec') {
-      throw new ConfigurationError(`downstream TLS certificate ${index + 1} uses unsupported key type ${keyType}`);
-    }
-    if (keyType === 'ec' && curve !== 'prime256v1' && curve !== 'secp256r1'
-      && curve !== 'secp384r1' && curve !== 'secp521r1') {
-      throw new ConfigurationError(`downstream TLS certificate ${index + 1} uses unsupported ECDSA curve ${curve ?? 'unknown'}`);
-    }
-    certificates.push({
-      cert,
-      key,
-      keyType,
-      ...(curve === undefined ? {} : { curve }),
-      serverNames: certificateDnsNamePatterns(leaf.raw),
-    });
-  }
-  const validationSecretMissing = config.validationSecret !== undefined
-    && validationSecret === undefined
-    && config.combinedValidationContext !== true;
-  const trustedCa = config.combinedValidationContext === true
-    ? validationSecret?.trustedCa ?? config.trustedCa
-    : config.trustedCa ?? validationSecret?.trustedCa;
-  const ca = validationSecretMissing
-    ? []
-    : trustedCa === undefined ? undefined : await loadTlsDataSource(trustedCa, 'downstream TLS trusted CA');
-  const clientCertificatePolicy = downstreamClientCertificatePolicy(config, secrets);
-  const commonOptions: TlsOptions = {
-    ...(ca === undefined ? {} : { ca }),
-    ...(clientCertificatePolicy.requestCertificate ? { requestCert: true } : {}),
-    rejectUnauthorized: false,
-    minVersion: config.minVersion,
-    maxVersion: config.maxVersion,
-    ciphers: tlsCipherSuiteList(config.cipherSuites),
-    ecdhCurve: tlsEcdhCurveList(config.ecdhCurves),
-    sigalgs: tlsSignatureAlgorithmList(config.signatureAlgorithms),
-    honorCipherOrder: config.compliancePolicy === 'CNSA1_202603' || !config.preferClientCiphers,
-    sessionTimeout: config.sessionTimeoutSeconds ?? defaultDownstreamSessionTimeoutSeconds,
-    ...(config.disableStatelessSessionResumption
-      ? { secureOptions: cryptoConstants.SSL_OP_NO_TICKET }
-      : {}),
-    ...(config.alpnProtocols.length > 0 ? { ALPNProtocols: config.alpnProtocols } : {}),
-  };
-  const certificateOptions = certificates.length === 0
-    ? [commonOptions]
-    : certificates.map((certificate) => ({
-      ...commonOptions,
-      ...(certificate.cert === undefined || certificate.key === undefined
-        ? {}
-        : { cert: certificate.cert, key: certificate.key }),
-    }));
-  return {
-    certificateOptions,
-    certificateMetadata: certificates.map((certificate) => ({
-      available: certificate.cert !== undefined && certificate.key !== undefined,
-      ...(certificate.keyType === undefined ? {} : { keyType: certificate.keyType }),
-      ...(certificate.curve === undefined ? {} : { curve: certificate.curve }),
-      serverNames: certificate.serverNames,
-    })),
-    ...(sessionTicketKeys === undefined ? {} : { sessionTicketKeys }),
-  };
-}
-
-interface CachedDownstreamSession {
-  sessionData: Buffer;
-  expiresAt: number;
-}
-
-const maxCachedDownstreamSessionsPerTlsServer = 20_480;
-const defaultDownstreamSessionTimeoutSeconds = 7_200;
-const defaultNonFipsTlsCipherSuites = [
-  'ECDHE-ECDSA-AES128-GCM-SHA256',
-  'ECDHE-ECDSA-CHACHA20-POLY1305',
-  'ECDHE-RSA-AES128-GCM-SHA256',
-  'ECDHE-RSA-CHACHA20-POLY1305',
-  'ECDHE-ECDSA-AES256-GCM-SHA384',
-  'ECDHE-RSA-AES256-GCM-SHA384',
-];
-const defaultFipsTlsCipherSuites = [
-  'ECDHE-ECDSA-AES128-GCM-SHA256',
-  'ECDHE-RSA-AES128-GCM-SHA256',
-  'ECDHE-ECDSA-AES256-GCM-SHA384',
-  'ECDHE-RSA-AES256-GCM-SHA384',
-];
-const defaultNonFipsTlsEcdhCurves = ['X25519', 'P-256'];
-const defaultFipsTlsEcdhCurves = ['P-256'];
-const defaultTlsSignatureAlgorithms = [
-  'ecdsa_secp256r1_sha256',
-  'rsa_pss_rsae_sha256',
-  'rsa_pkcs1_sha256',
-  'ecdsa_secp384r1_sha384',
-  'rsa_pss_rsae_sha384',
-  'rsa_pkcs1_sha384',
-  'rsa_pss_rsae_sha512',
-  'rsa_pkcs1_sha512',
-  'rsa_pkcs1_sha1',
-];
-
-function tlsCipherSuiteList(cipherSuites?: string[]): string {
-  const selectedSuites = cipherSuites ?? (getFips() === 1 ? defaultFipsTlsCipherSuites : defaultNonFipsTlsCipherSuites);
-  return selectedSuites.join(':');
-}
-
-function tlsEcdhCurveList(ecdhCurves?: string[]): string {
-  const selectedCurves = ecdhCurves ?? (getFips() === 1 ? defaultFipsTlsEcdhCurves : defaultNonFipsTlsEcdhCurves);
-  return selectedCurves.join(':');
-}
-
-function tlsSignatureAlgorithmList(signatureAlgorithms?: string[]): string {
-  return (signatureAlgorithms ?? defaultTlsSignatureAlgorithms).join(':');
-}
-
-function configureDownstreamSessionCache(server: TlsServer, config: DownstreamTlsConfig): void {
-  if (config.disableStatefulSessionResumption) return;
-
-  const sessionCache = new Map<string, CachedDownstreamSession>();
-  const sessionTimeoutMs = (config.sessionTimeoutSeconds ?? defaultDownstreamSessionTimeoutSeconds) * 1_000;
-  server.on('newSession', (sessionId, sessionData, callback) => {
-    const now = performance.now();
-    for (const [key, entry] of sessionCache) {
-      if (entry.expiresAt <= now) sessionCache.delete(key);
-    }
-    const key = sessionId.toString('hex');
-    sessionCache.delete(key);
-    sessionCache.set(key, { sessionData: Buffer.from(sessionData), expiresAt: now + sessionTimeoutMs });
-    while (sessionCache.size > maxCachedDownstreamSessionsPerTlsServer) {
-      const oldestKey = sessionCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      sessionCache.delete(oldestKey);
-    }
-    callback();
-  });
-  server.on('resumeSession', (sessionId, callback) => {
-    const key = sessionId.toString('hex');
-    const entry = sessionCache.get(key);
-    if (entry === undefined || entry.expiresAt <= performance.now()) {
-      sessionCache.delete(key);
-      callback(null);
-      return;
-    }
-    sessionCache.delete(key);
-    sessionCache.set(key, entry);
-    callback(null, entry.sessionData);
-  });
-}
-
-function certificateSupportsClientHello(
-  certificate: DownstreamTlsCertificateMetadata,
-  clientHello: ClientHelloInfo | undefined,
-): boolean {
-  if (clientHello === undefined) return true;
-  const algorithms = clientHello.signatureAlgorithms;
-  const groups = clientHello.supportedGroups;
-  if (certificate.keyType === 'ec') {
-    const curveGroup = certificate.curve === undefined
-      ? undefined
-      : ({
-        prime256v1: 23,
-        secp256r1: 23,
-        secp384r1: 24,
-        secp521r1: 25,
-      } as Record<string, number>)[certificate.curve];
-    const supportsCurve = groups === undefined || curveGroup === undefined || groups.includes(curveGroup);
-    const supportsSignature = algorithms === undefined
-      || algorithms.some((algorithm) => [0x0203, 0x0403, 0x0503, 0x0603].includes(algorithm));
-    return supportsCurve && supportsSignature;
-  }
-  if (certificate.keyType === 'rsa' || certificate.keyType === 'rsa-pss') {
-    return algorithms === undefined
-      || algorithms.some((algorithm) => [0x0201, 0x0401, 0x0501, 0x0601, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b].includes(algorithm));
-  }
-  return true;
-}
-
-function selectCompatibleDownstreamCertificate(
-  indexes: readonly number[],
-  certificates: readonly DownstreamTlsCertificateMetadata[],
-  clientHello: ClientHelloInfo | undefined,
-): number | undefined {
-  const available = indexes.filter((index) => certificates[index]?.available === true);
-  if (available.length === 0) return undefined;
-  if (clientHello === undefined) return available[0];
-
-  const firstEcdsa = available.find((index) => certificates[index]?.keyType === 'ec'
-    && certificateSupportsClientHello(certificates[index]!, clientHello));
-  if (firstEcdsa !== undefined) return firstEcdsa;
-  const firstRsa = available.find((index) => (certificates[index]?.keyType === 'rsa'
-    || certificates[index]?.keyType === 'rsa-pss')
-    && certificateSupportsClientHello(certificates[index]!, clientHello));
-  if (firstRsa !== undefined) return firstRsa;
-  return undefined;
-}
-
-function selectDownstreamCertificateIndex(
-  config: DownstreamTlsConfig,
-  certificates: readonly DownstreamTlsCertificateMetadata[],
-  clientHello: ClientHelloInfo | undefined,
-): number {
-  const allIndexes = certificates.map((_certificate, index) => index);
-  const fallbackIndex = certificates.findIndex((certificate) => certificate.available);
-  const firstCertificateIndex = fallbackIndex < 0 ? 0 : fallbackIndex;
-  if (clientHello?.serverName === undefined || clientHello.serverName.length === 0) {
-    return selectCompatibleDownstreamCertificate(allIndexes, certificates, clientHello) ?? firstCertificateIndex;
-  }
-
-  const serverName = clientHello.serverName.toLowerCase();
-  const exactMatches = certificates.flatMap((certificate, index) => certificate.available
-    && certificate.serverNames.some((pattern) => pattern.toLowerCase() === serverName) ? [index] : []);
-  const exactSelection = selectCompatibleDownstreamCertificate(exactMatches, certificates, clientHello);
-  if (exactSelection !== undefined) return exactSelection;
-
-  const wildcardMatches = certificates.flatMap((certificate, index) => {
-    if (!certificate.available) return [];
-    const matchingPatterns = certificate.serverNames.filter((pattern) => pattern.includes('*')
-      && dnsNameMatches(serverName, pattern));
-    return matchingPatterns.length === 0
-      ? []
-      : [{ index, specificity: Math.max(...matchingPatterns.map((pattern) => pattern.length)) }];
-  });
-  if (wildcardMatches.length > 0) {
-    const specificity = Math.max(...wildcardMatches.map((match) => match.specificity));
-    const wildcardSelection = selectCompatibleDownstreamCertificate(
-      wildcardMatches.filter((match) => match.specificity === specificity).map((match) => match.index),
-      certificates,
-      clientHello,
-    );
-    if (wildcardSelection !== undefined) return wildcardSelection;
-  }
-
-  if (config.fullScanCertsOnSniMismatch) {
-    return selectCompatibleDownstreamCertificate(allIndexes, certificates, clientHello) ?? firstCertificateIndex;
-  }
-  return firstCertificateIndex;
-}
-
-async function upstreamTlsOptions(
-  config: UpstreamTlsConfig,
-  secrets: ReadonlyMap<string, EnvoySecretConfig>,
-): Promise<ConnectionOptions | undefined> {
-  let certificateSecret: Extract<EnvoySecretConfig, { kind: 'tls_certificate' }> | undefined;
-  if (config.certificateSecret !== undefined) {
-    const secret = secrets.get(config.certificateSecret.name);
-    if (secret === undefined) return undefined;
-    if (secret.kind !== 'tls_certificate') {
-      throw new ConfigurationError(`SDS secret ${config.certificateSecret.name} must contain tls_certificate`);
-    }
-    certificateSecret = secret;
-  }
-  let validationSecret: Extract<EnvoySecretConfig, { kind: 'validation_context' }> | undefined;
-  if (config.validationSecret !== undefined) {
-    const secret = secrets.get(config.validationSecret.name);
-    if (secret === undefined && config.combinedValidationContext !== true) return undefined;
-    if (secret !== undefined && secret.kind !== 'validation_context') {
-      throw new ConfigurationError(`SDS secret ${config.validationSecret.name} must contain validation_context`);
-    }
-    if (secret !== undefined) validationSecret = secret;
-  }
-  const certificateChain = config.certificateChain ?? certificateSecret?.certificateChain;
-  const privateKey = config.privateKey ?? certificateSecret?.privateKey;
-  const trustedCa = config.combinedValidationContext === true
-    ? validationSecret?.trustedCa ?? config.trustedCa
-    : config.trustedCa ?? validationSecret?.trustedCa;
-  const policy = upstreamCertificateValidationPolicy(config, secrets);
-  if (config.autoSniSanValidation && !policy.verifyTrustChain) {
-    throw new ConfigurationError('upstream TLS auto_sni_san_validation requires a configured certificate trust source');
-  }
-  const verifyServerCertificate = policy.verifyTrustChain && policy.trustChainVerification !== 'ACCEPT_UNTRUSTED';
-  const [cert, key, ca] = await Promise.all([
-    certificateChain === undefined ? undefined : loadTlsDataSource(certificateChain, 'upstream TLS client certificate chain'),
-    privateKey === undefined ? undefined : loadTlsDataSource(privateKey, 'upstream TLS client private key'),
-    trustedCa === undefined ? undefined : loadTlsDataSource(trustedCa, 'upstream TLS trusted CA'),
-  ]);
-  if (certificateChain === undefined !== (privateKey === undefined)) {
-    throw new ConfigurationError('upstream TLS SDS certificate must contain both certificate_chain and private_key');
-  }
-  return {
-    ...(cert === undefined ? {} : { cert }),
-    ...(key === undefined ? {} : { key }),
-    ...(ca === undefined
-      ? policy.verifyCertificateHash.length + policy.verifyCertificateSpki.length > 0 && !policy.verifyTrustChain ? { ca: [] } : {}
-      : { ca }),
-    rejectUnauthorized: verifyServerCertificate,
-    minVersion: config.minVersion,
-    maxVersion: config.maxVersion,
-    ciphers: tlsCipherSuiteList(config.cipherSuites),
-    ecdhCurve: tlsEcdhCurveList(config.ecdhCurves),
-    sigalgs: tlsSignatureAlgorithmList(config.signatureAlgorithms),
-    checkServerIdentity: config.autoSniSanValidation && policy.trustChainVerification !== 'ACCEPT_UNTRUSTED'
-      ? defaultCheckServerIdentity
-      : () => undefined,
-  };
-}
-
-function close(server: HttpServer | TcpServer | DgramSocket): Promise<void> {
-  return new Promise((resolve) => {
-    if (server instanceof DgramSocket) {
-      try {
-        server.close(() => resolve());
-      } catch {
-        resolve();
-      }
-      return;
-    }
-    if (!server.listening) {
-      resolve();
-      return;
-    }
-    server.close(() => resolve());
-    if ('closeAllConnections' in server && typeof server.closeAllConnections === 'function') {
-      server.closeAllConnections();
-    }
-  });
-}
-
-function serverIsListening(server: HttpServer | TcpServer | DgramSocket): boolean {
-  if (!(server instanceof DgramSocket)) return server.listening;
-  try {
-    server.address();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function closeListener(listener: RunningListener): Promise<void> {
   const closing = close(listener.server);
   const parserServersClosing = closeHttp1ParserServers(listener);
@@ -9054,62 +7742,6 @@ function closeHttp1ParserServers(listener: RunningListener): Promise<void> {
   return Promise.all(servers.map((server) => new Promise<void>((resolve) => {
     server.close(() => resolve());
   }))).then(() => undefined);
-}
-
-function http2DrainGraceMs(listener: HttpListener): number {
-  const maximumDrainMs = 30_000;
-  const baseDrainMs = Math.min(listener.drainTimeoutMs, maximumDrainMs);
-  const maximumJitterMs = Math.min(
-    maximumDrainMs - baseDrainMs,
-    Math.ceil(listener.drainTimeoutMs * listener.drainTimeoutJitterPercent / 100),
-  );
-  return baseDrainMs + (maximumJitterMs === 0 ? 0 : randomInt(0, maximumJitterMs + 1));
-}
-
-function randomMillisecondsAtMost(maximumMs: number): number {
-  if (maximumMs <= 0) return 0;
-  if (maximumMs < 2 ** 48 - 1) return randomInt(0, maximumMs + 1);
-  return Math.floor(Math.random() * (maximumMs + 1));
-}
-
-function jitteredConnectionDurationMs(durationMs: number, jitterPercent: number): number {
-  const maximumJitterMs = Math.ceil(durationMs * (jitterPercent / 100));
-  return durationMs + randomMillisecondsAtMost(maximumJitterMs);
-}
-
-function httpConnectionDrainGraceMs(listener: HttpListener): number {
-  const maximumJitterMs = Math.ceil(listener.drainTimeoutMs * (listener.drainTimeoutJitterPercent / 100));
-  return listener.drainTimeoutMs + randomMillisecondsAtMost(maximumJitterMs);
-}
-
-function scheduleDeadlineTimeout(deadline: number, callback: () => void): () => void {
-  let timer: NodeJS.Timeout | undefined;
-  let cancelled = false;
-  const schedule = (): void => {
-    if (cancelled) return;
-    const remainingMs = deadline - performance.now();
-    if (remainingMs <= 0) {
-      timer = undefined;
-      callback();
-      return;
-    }
-    timer = setTimeout(schedule, Math.min(remainingMs, 2_147_483_647));
-    timer.unref();
-  };
-  if (deadline <= performance.now()) {
-    timer = setTimeout(() => {
-      timer = undefined;
-      if (!cancelled) callback();
-    }, 0);
-    timer.unref();
-  } else {
-    schedule();
-  }
-  return () => {
-    cancelled = true;
-    if (timer !== undefined) clearTimeout(timer);
-    timer = undefined;
-  };
 }
 
 function startHttp2SessionDrain(
@@ -9210,10 +7842,6 @@ function trackSockets(server: HttpServer | TcpServer): Set<Socket> {
     socket.once('close', () => sockets.delete(socket));
   });
   return sockets;
-}
-
-function socketConnectionKey(socket: Socket): string {
-  return [socket.localAddress ?? '', socket.localPort ?? '', socket.remoteAddress ?? '', socket.remotePort ?? ''].join('\u0000');
 }
 
 function listenerFilterChains(listener: ProxyListener): ProxyFilterChain[] {
@@ -9963,187 +8591,6 @@ function maxInflatedBytes(compressedBytes: number, maxInflateRatio: number): num
 
 function gzipDecompressorOptions(config: GzipDecompressorConfig): { windowBits: number; chunkSize: number } {
   return { windowBits: config.windowBits, chunkSize: config.chunkSize };
-}
-
-function grpcWebInvalidBase64Error(): Error {
-  const error = new Error('Bad gRPC-web request, invalid base64 data.');
-  error.name = 'GrpcWebBase64Error';
-  return error;
-}
-
-function requestBodyTransformErrorMessage(error: Error | undefined): string {
-  if (error instanceof HttpRequestBodyTooLargeError) return 'request too long';
-  return error?.name === 'GrpcWebBase64Error'
-    ? 'Bad gRPC-web request, invalid base64 data.'
-    : 'request body decompression failed';
-}
-
-function requestBodyTransformErrorStatus(error: Error | undefined): number {
-  return error instanceof HttpRequestBodyTooLargeError ? 413 : 400;
-}
-
-function requestContentLengthExceedsLimit(contentLength: string | undefined, maxRequestBytes: string): boolean {
-  if (contentLength === undefined || !/^\d+$/.test(contentLength)) return false;
-  return BigInt(contentLength) > BigInt(maxRequestBytes);
-}
-
-function createBodySizeLimitTransform(maxRequestBytes: string): Transform {
-  const limit = BigInt(maxRequestBytes);
-  let requestBytes = 0n;
-  return new Transform({
-    transform(chunkValue: Buffer | string, _encoding, callback) {
-      const chunk = Buffer.isBuffer(chunkValue) ? chunkValue : Buffer.from(chunkValue);
-      requestBytes += BigInt(chunk.length);
-      if (requestBytes > limit) {
-        callback(new HttpRequestBodyTooLargeError());
-        return;
-      }
-      callback(null, chunk);
-    },
-  });
-}
-
-function validGrpcWebBase64Quartet(quartet: string): boolean {
-  return /^[A-Za-z0-9+/]{4}$/.test(quartet)
-    || /^[A-Za-z0-9+/]{3}=$/.test(quartet)
-    || /^[A-Za-z0-9+/]{2}==$/.test(quartet);
-}
-
-function decodeGrpcWebBase64(body: Buffer): Buffer {
-  const input = body.toString('latin1');
-  if (input.length % 4 !== 0) throw grpcWebInvalidBase64Error();
-  const output: Buffer[] = [];
-  let padded = false;
-  for (let offset = 0; offset < input.length; offset += 4) {
-    const quartet = input.slice(offset, offset + 4);
-    if (padded || !validGrpcWebBase64Quartet(quartet)) throw grpcWebInvalidBase64Error();
-    output.push(Buffer.from(quartet, 'base64'));
-    padded = quartet.includes('=');
-  }
-  return Buffer.concat(output);
-}
-
-function createGrpcWebTextDecoder(): Transform {
-  let pending = '';
-  let padded = false;
-  return new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      const input = Buffer.isBuffer(chunk) ? chunk.toString('latin1') : Buffer.from(chunk).toString('latin1');
-      if (padded && input.length > 0) {
-        callback(grpcWebInvalidBase64Error());
-        return;
-      }
-      const combined = pending + input;
-      const completeLength = Math.floor(combined.length / 4) * 4;
-      const complete = combined.slice(0, completeLength);
-      pending = combined.slice(completeLength);
-      const decoded: Buffer[] = [];
-      for (let offset = 0; offset < complete.length; offset += 4) {
-        const quartet = complete.slice(offset, offset + 4);
-        if (padded || !validGrpcWebBase64Quartet(quartet)
-          || quartet.includes('=') && offset + 4 !== complete.length || quartet.includes('=') && pending.length > 0) {
-          callback(grpcWebInvalidBase64Error());
-          return;
-        }
-        decoded.push(Buffer.from(quartet, 'base64'));
-        padded = quartet.includes('=');
-      }
-      callback(null, Buffer.concat(decoded));
-    },
-    flush(callback) {
-      if (pending.length > 0) callback(grpcWebInvalidBase64Error());
-      else callback();
-    },
-  });
-}
-
-function createGrpcWebTextEncoder(): Transform {
-  let pending = Buffer.alloc(0);
-  return new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      const combined = pending.length === 0 ? input : Buffer.concat([pending, input]);
-      const completeLength = combined.length - combined.length % 3;
-      pending = Buffer.from(combined.subarray(completeLength));
-      callback(null, combined.subarray(0, completeLength).toString('base64'));
-    },
-    flush(callback) {
-      callback(null, pending.length === 0 ? undefined : pending.toString('base64'));
-    },
-  });
-}
-
-function createFaultRateLimitTransform(rateKbps: number): Transform {
-  const bytesPerSecond = Math.max(1, rateKbps * 1024);
-  const tokenCapacity = bytesPerSecond;
-  const fillIntervalMs = 50;
-  let tokens = Math.floor(tokenCapacity * fillIntervalMs / 1000);
-  let lastFilledAt = performance.now();
-  let timer: NodeJS.Timeout | undefined;
-  return new Transform({
-    transform(chunkValue: Buffer | string, _encoding, callback) {
-      const chunk = Buffer.isBuffer(chunkValue) ? chunkValue : Buffer.from(chunkValue);
-      let offset = 0;
-      const writeAvailableTokens = (): void => {
-        const now = performance.now();
-        tokens = Math.min(tokenCapacity, tokens + (now - lastFilledAt) * bytesPerSecond / 1000);
-        lastFilledAt = now;
-        const availableBytes = Math.floor(tokens);
-        if (availableBytes > 0) {
-          const count = Math.min(availableBytes, chunk.length - offset);
-          tokens -= count;
-          this.push(chunk.subarray(offset, offset + count));
-          offset += count;
-        }
-        if (offset === chunk.length) {
-          callback();
-          return;
-        }
-        timer = setTimeout(() => {
-          timer = undefined;
-          writeAvailableTokens();
-        }, fillIntervalMs);
-      };
-      writeAvailableTokens();
-    },
-    destroy(error, callback) {
-      if (timer !== undefined) clearTimeout(timer);
-      timer = undefined;
-      callback(error);
-    },
-  });
-}
-
-function createGrpcFrameEncoder(maxBytes: number): Transform {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  return new Transform({
-    transform(chunkValue: Buffer | string, _encoding, callback) {
-      const chunk = Buffer.isBuffer(chunkValue) ? chunkValue : Buffer.from(chunkValue);
-      if (size + chunk.length > maxBytes || size + chunk.length > 0xffff_ffff) {
-        callback(new HttpRequestBodyTooLargeError());
-        return;
-      }
-      chunks.push(Buffer.from(chunk));
-      size += chunk.length;
-      callback();
-    },
-    flush(callback) {
-      callback(null, encodeGrpcFrame(Buffer.concat(chunks, size)));
-    },
-  });
-}
-
-function createGrpcFrameStripper(): Transform {
-  let bytesToStrip = 5;
-  return new Transform({
-    transform(chunkValue: Buffer | string, _encoding, callback) {
-      const chunk = Buffer.isBuffer(chunkValue) ? chunkValue : Buffer.from(chunkValue);
-      const count = Math.min(bytesToStrip, chunk.length);
-      bytesToStrip -= count;
-      callback(null, chunk.subarray(count));
-    },
-  });
 }
 
 function createHttpBodyTransformStreams(

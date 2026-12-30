@@ -67,7 +67,9 @@
   "scripts": {
     "install": "node scripts/build-native.mjs",
     "build:native": "node scripts/build-native.mjs",
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json",
     "check": "tsc --noEmit -p tsconfig.json",
@@ -86,6 +88,7 @@
   "devDependencies": {
     "@babel/parser": ">=7.29.21",
     "@types/node": ">=22.0.0",
+    "oxlint": ">=1.95.0",
     "typescript": ">=5.9.0"
   }
 }
