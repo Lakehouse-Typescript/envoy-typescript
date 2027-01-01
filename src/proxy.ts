@@ -9827,23 +9827,44 @@ export class EnvoyProxy {
     }
     if (this.config.statsFlushOnAdmin === true) this.histograms.flush();
     const usedOnly = query.has('usedonly');
-    const udpSessionGauges = new Map<string, number>();
+    const gauges = new Map<string, number>();
     for (const [prefix, value] of this.activeHttpFaults) {
-      udpSessionGauges.set(`${prefix}.active_faults`, value);
+      gauges.set(`${prefix}.active_faults`, value);
     }
     for (const listener of this.listeners) {
       if (listener.udpStatPrefix === undefined) continue;
       const name = `udp.${listener.udpStatPrefix}.downstream_sess_active`;
-      udpSessionGauges.set(name, (udpSessionGauges.get(name) ?? 0) + listener.udpSessions.size);
+      gauges.set(name, (gauges.get(name) ?? 0) + listener.udpSessions.size);
+    }
+    const counters = new Map(this.counters);
+    const includeTraffic = (prefix: string): void => {
+      for (const suffix of ['total', '1xx', '2xx', '3xx', '4xx', '5xx']) {
+        const name = prefix + suffix;
+        if (!counters.has(name)) counters.set(name, 0);
+      }
+    };
+    for (const listener of this.config.listeners) {
+      if (listener.mode === 'http') includeTraffic(`http.${listener.statPrefix}.downstream_rq_`);
     }
     for (const runtime of this.clusters.values()) {
+      const prefix = `cluster.${runtime.config.name}.`;
+      includeTraffic(prefix + 'upstream_rq_');
+      const hosts = this.adminClusterHosts(runtime);
+      gauges.set(prefix + 'membership_total', hosts.length);
+      gauges.set(prefix + 'membership_healthy', hosts.filter(({ hostRuntime, endpoint, endpointIndex }) => {
+        const key = hostRuntime.outlierEndpointKeys[endpointIndex];
+        return (endpoint.healthStatus === 'UNKNOWN' || endpoint.healthStatus === 'HEALTHY')
+          && !this.activeHealthChecksForEndpoint(hostRuntime, endpointIndex).some(state =>
+            state.unhealthy || state.degraded || state.firstCheckPending)
+          && !(key !== undefined && (hostRuntime.outlierDetector?.isEjected(key) || hostRuntime.outlierDetector?.isDegraded(key)));
+      }).length);
       const policy = runtime.config.lbPolicyConfig?.clientSideWeightedRoundRobin;
       if (policy?.enableOobLoadReport !== true) continue;
-      udpSessionGauges.set(`cluster.${runtime.config.name}.lb_orca_oob.active_sessions`, runtime.orcaOobSessions.size);
+      gauges.set(`cluster.${runtime.config.name}.lb_orca_oob.active_sessions`, runtime.orcaOobSessions.size);
     }
     const stats: Array<{ name: string; value: number; type: 'COUNTER' | 'GAUGE' }> = [
-      ...[...this.counters.entries()].map(([name, value]) => ({ name, value, type: 'COUNTER' as const })),
-      ...[...udpSessionGauges.entries()].map(([name, value]) => ({ name, value, type: 'GAUGE' as const })),
+      ...[...counters.entries()].map(([name, value]) => ({ name, value, type: 'COUNTER' as const })),
+      ...[...gauges.entries()].map(([name, value]) => ({ name, value, type: 'GAUGE' as const })),
     ].sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
       .filter(({ name, value }) => {
         if (usedOnly && value === 0) return false;
@@ -21348,6 +21369,9 @@ export class EnvoyProxy {
     };
     request.once('end', rejectExcessiveRequestTrailers);
     if (request.readableEnded && rejectExcessiveRequestTrailers()) return;
+    const requestPrefix = `http.${listener.statPrefix}.downstream_rq_`;
+    this.incrementCounter(requestPrefix + 'total');
+    response.once('finish', () => this.incrementCounter(requestPrefix + Math.floor(response.statusCode / 100) + 'xx'));
     let downstreamRequestRecorded = false;
     const recordDownstreamRequestDuration = (): void => {
       if (downstreamRequestRecorded) return;
@@ -25746,6 +25770,7 @@ export class EnvoyProxy {
 
   private recordHostRequestStarted(runtime: ClusterRuntime, endpointIndex: number): void {
     const stats = this.hostRequestStats(runtime, endpointIndex);
+    this.incrementCounter(`cluster.${runtime.config.name}.upstream_rq_total`);
     if (stats !== undefined) stats.rqTotal += 1;
   }
 
@@ -25781,6 +25806,8 @@ export class EnvoyProxy {
     response: UpstreamResponse,
     recordOutcome?: (isError: boolean) => void,
   ): void {
+    const statusClass = Math.floor((response.statusCode ?? 502) / 100);
+    this.incrementCounter(`cluster.${runtime.config.name}.upstream_rq_${statusClass}xx`);
     const recordOutcomeOnce = (isError: boolean): void => {
       if (recordOutcome === undefined) this.recordHostRequestOutcome(runtime, endpointIndex, isError);
       else recordOutcome(isError);

@@ -31123,3 +31123,37 @@ test('uses a UDP constant-key hash policy with consistent-hash clusters', async 
     await closeUdpSocket(secondBackend.server);
   }
 });
+
+test('exposes zero and completed request counters in each admin format', async () => {
+  let calls = 0;
+  const upstream = createHttpServer((_request, response) => response.writeHead(++calls === 1 ? 200 : 503).end());
+  const bootstrap = httpBootstrap(await start(upstream));
+  bootstrap.admin = { address: { socket_address: { address: '127.0.0.1', port_value: 0 } } };
+  const proxy = new EnvoyProxy(normalizeBootstrap(bootstrap));
+  try {
+    const [listener] = await proxy.start();
+    const stats = async path => (await sendHttp(proxy.adminAddress().port, { path })).body;
+    const initial = await stats('/stats');
+    assert.match(initial, /cluster.backend.membership_healthy: 1/);
+    assert.match(initial, /http.ingress.downstream_rq_total: 0/);
+    for (const status of [200, 503]) {
+      const result = await sendHttp(listener.port, { method: 'POST', host: 'api.example.test', path: '/api?limit=2' });
+      assert.equal(result.status, status);
+    }
+    const text = await stats('/stats');
+    const json = JSON.parse(await stats('/stats?format=json')).stats;
+    const prometheus = await stats('/stats/prometheus');
+    for (const prefix of ['http.ingress.downstream_rq_', 'cluster.backend.upstream_rq_']) {
+      for (const [suffix, value] of [['total', 2], ['2xx', 1], ['5xx', 1]]) {
+        const name = prefix + suffix;
+        assert.ok(text.includes(name + ': ' + value));
+        assert.equal(json.find(stat => stat.name === name).value, value);
+        const metric = 'envoy_' + name.replaceAll('.', '_') + (suffix === 'total' ? '' : '_total');
+        assert.ok(prometheus.includes(metric + ' ' + value));
+      }
+    }
+  } finally {
+    await proxy.stop();
+    await new Promise(resolve => upstream.close(resolve));
+  }
+});
