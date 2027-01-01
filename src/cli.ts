@@ -12,7 +12,7 @@ Options:
   --config-path <file>   Read the bootstrap configuration
   --service-zone <zone>  Set the local service zone
   -h, --help             Show this help
-  --version              Print the version
+  --version              Print the installed version
 
 Example:
   ${cliName} --config-path bootstrap.yaml --service-zone local

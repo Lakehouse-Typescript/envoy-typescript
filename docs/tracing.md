@@ -1,5 +1,9 @@
 # HTTP tracing
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Zipkin](#zipkin) · [Datadog](#datadog) · [AWS X-Ray](#aws-x-ray) · [OpenTelemetry](#opentelemetry)
+
 HTTP listeners can create server spans and export them with OpenTelemetry OTLP
 gRPC, Zipkin HTTP JSON and protobuf, or Datadog Agent MessagePack. Exporter endpoints, load-balancing
 policies, and TLS settings follow their cluster configurations.

@@ -8,7 +8,7 @@ To embed the proxy in an application, run `npm install envoy-typescript`.
 
 ## Quick start
 
-This walkthrough sends a request through a local proxy to a Node.js server. Open three terminals and start the server in the first one.
+Send a request through a local proxy and check that the Node.js server replies with `Hello from the upstream`. Open three terminals and start the server in the first one.
 
 ```sh
 node --input-type=module <<'EOF'
@@ -42,7 +42,18 @@ Use `--config-path` for the bootstrap file and `--service-zone` for the local zo
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `envoy` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `envoy`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `envoy` from that project.
 
 ```sh
 npm install

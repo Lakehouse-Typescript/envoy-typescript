@@ -1,5 +1,7 @@
 # Capabilities
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 - Static YAML and JSON bootstraps with multiple filter chains per listener,
   Envoy match precedence, optional default chains, and TLS inspection for SNI,
   transport protocol, and ALPN selection.

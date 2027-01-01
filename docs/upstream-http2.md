@@ -1,5 +1,7 @@
 # HTTP/2 upstream clusters
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Static HTTP clusters can use HTTP/2 for upstream requests. Cleartext clusters
 connect with HTTP/2 prior knowledge. TLS clusters negotiate `h2` with ALPN and
 can use server-certificate validation, a client certificate, or both.

@@ -1,5 +1,9 @@
 # UDP proxy
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Configure a listener](#configure-a-listener) · [Session routing](#session-routing) · [HTTP capsule filters and tunneling](#http-capsule-filters-and-tunneling) · [UDP session authorization](#udp-session-authorization) · [UDP Dynamic Forward Proxy](#udp-dynamic-forward-proxy) · [UDP session-filter discovery](#udp-session-filter-discovery) · [Original source address](#original-source-address) · [File access logging](#file-access-logging) · [Circuit breakers and statistics](#circuit-breakers-and-statistics)
+
 UDP listeners forward datagrams to a configured upstream cluster. The proxy keeps a session for each downstream remote address and port within the listener socket, so upstream replies return to the client that created the session.
 
 ## Configure a listener

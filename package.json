@@ -65,6 +65,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "cli": "node dist/bin.js",
     "install": "node scripts/build-native.mjs",
     "build:native": "node scripts/build-native.mjs",
     "lint": "node scripts/lint.mjs && npm run lint:errors",

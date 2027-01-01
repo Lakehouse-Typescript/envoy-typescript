@@ -1,5 +1,7 @@
 # Admin interface
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Configure `bootstrap.admin.address` to start the HTTP admin listener. The
 listener is separate from data-plane listeners and supports an ephemeral port
 with `port_value: 0`. The library exposes its bound address through

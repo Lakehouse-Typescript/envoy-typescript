@@ -1,5 +1,7 @@
 # HTTP/2 CONNECT and upgrades
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The HTTP/2 listener supports RFC 8441 extended CONNECT when
 `http2_protocol_options.allow_connect` is enabled. Configure upgrade types on
 the HTTP connection manager or route to select the protocols that can be

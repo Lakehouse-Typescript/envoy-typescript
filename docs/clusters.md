@@ -1,5 +1,7 @@
 # Upstream clusters
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Static clusters connect routes to literal upstream socket addresses. Endpoint
 weights guide round-robin selection, and least-request selection can account
 for in-flight work while honoring configured endpoint weights.

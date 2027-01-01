@@ -1,5 +1,7 @@
 # URI-template route matching and rewrites
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Routes can use Envoy URI templates to match structured paths and reuse named
 path values in upstream rewrites. The implementation follows the v1.40.2
 `UriTemplateMatchConfig` and `UriTemplateRewriteConfig` APIs.

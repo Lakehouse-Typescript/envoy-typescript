@@ -1,5 +1,7 @@
 # HTTP retries
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Static route and virtual-host retry policies follow the Envoy v1.40.2 route
 configuration model. A route policy takes precedence over its virtual-host
 policy. The selected policy controls retry conditions, attempt count, per-try

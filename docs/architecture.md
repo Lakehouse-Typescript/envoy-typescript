@@ -1,5 +1,7 @@
 # Architecture
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The proxy follows Envoy's listener, filter, route, and cluster model. A bootstrap
 configuration creates listeners and clusters. A listener accepts downstream
 traffic and runs its configured filter chain. HTTP connection management

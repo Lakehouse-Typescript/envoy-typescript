@@ -1,5 +1,7 @@
 # CORS
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The HTTP CORS filter handles browser preflight requests and adds CORS response
 headers for requests from allowed origins. Add it before the router in the HTTP
 connection manager.

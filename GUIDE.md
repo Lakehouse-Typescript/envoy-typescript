@@ -1,6 +1,6 @@
 # Envoy proxy configuration and operations
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
 
 - [Measure request time](#measure-request-time)
 - [Proxy configuration](#proxy-configuration)

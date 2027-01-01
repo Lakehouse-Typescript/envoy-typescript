@@ -1,5 +1,7 @@
 # HTTP request mirroring
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Static HTTP routes can send a copy of each selected request to one or more
 shadow clusters. Mirror policies can be configured on a route action, virtual
 host, route configuration, or primary cluster.

@@ -1,5 +1,7 @@
 # Configure a route
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Start the local upstream and build the proxy as shown in the
 [quick start](../README.md#quick-start).
 Save this configuration as `routes.yaml` in the repository root.

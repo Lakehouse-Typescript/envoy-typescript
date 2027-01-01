@@ -1,5 +1,7 @@
 # Library use
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Run this example from the repository root to load `examples/bootstrap.yaml`.
 
 On this page
