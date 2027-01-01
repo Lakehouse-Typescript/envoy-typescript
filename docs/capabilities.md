@@ -75,7 +75,7 @@
   `downstream_cx_max_duration_reached` counter.
   `common_http_protocol_options.idle_timeout` defaults to one hour, supports
   `0s` to disable the timeout, and closes HTTP/1.1 and HTTP/2 connections after
-  they have no active requests for the configured period. HTTP/2 uses GOAWAY
+  they stay idle for the configured period. HTTP/2 uses GOAWAY
   and graceful session close, and expirations increment
   `downstream_cx_idle_timeout`.
   Request paths support RFC 3986 normalization, slash merging, and configurable
@@ -139,7 +139,7 @@
   its runtime enablement flag, and exposes per-tag counters.
 - The HTTP credential injector adds workload credentials from static or ADS
   generic SDS secrets, with configurable header names, prefixes, overwrite
-  behavior, and handling for unavailable credentials.
+  behavior, and fallback behavior for missing credentials.
 - Static bootstrap and LDS updates decode HTTP filter configs for credential
   injection, gRPC-Web, IP Tagging, Set-Metadata, fault injection, and HTTP RBAC.
   RDS route updates decode RBAC per-route settings.
@@ -225,7 +225,7 @@
   Compressor settings support route-configuration, virtual-host, route, and
   weighted-cluster scopes. Compressor and decompressor direction flags resolve
   layered runtime keys with their configured default values, including the
-  legacy compressor response flag when no response-direction config is set.
+  legacy compressor response flag when the response direction is unset.
 - HTTP request buffering with a configurable request-size limit, HTTP 413
   responses, route-configuration, virtual-host, route, and weighted-cluster
   overrides, layered runtime control of generated content lengths, and replay
@@ -382,7 +382,7 @@
   and panic settings. Override Host selection accepts ordered request-header
   and dynamic-metadata address sources, carries listed addresses across retries,
   records the selected host in dynamic metadata, and applies its configured
-  fallback policy after source addresses are unavailable or exhausted. Load-aware
+  fallback policy when the source address list is empty or exhausted. Load-aware
   locality selection uses per-request and out-of-band ORCA utilization, EWMA
   smoothing, locality headroom weights, bootstrap node locality preference,
   configurable remote probes, and nested endpoint-picking policies.

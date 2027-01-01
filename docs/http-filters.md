@@ -218,8 +218,8 @@ from their first matching value.
 
 `forwarding.header` adds the matched credential's client identity to the request
 before forwarding. `hide_credentials: true` removes every configured header,
-query parameter, and cookie key source from the request. Query removal safely
-handles requests without a path, including pathless CONNECT requests.
+query parameter, and cookie key source from the request. Query removal preserves
+pathless requests, including CONNECT requests.
 
 `ApiKeyAuthPerRoute` can replace nonempty credentials and key-source lists,
 restrict authenticated clients with `allowed_clients`, and override forwarding
@@ -261,8 +261,8 @@ another header. A valid credential can add the authenticated username to
 configured filter name. Later filters and dynamic metadata route matchers can
 use that value.
 
-`allow_missing: true` lets requests without Basic credentials continue through
-the filter chain. Basic credentials remain fully validated when present. This
+`allow_missing: true` makes Basic credentials optional. The filter fully validates
+any supplied Basic credentials before continuing the chain. This
 supports combining Basic Auth with other authentication filters and a later
 policy filter.
 
@@ -322,7 +322,7 @@ load JWKS through a configured HTTP cluster.
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 ```
 
-When no extraction locations are configured, the filter checks the Bearer
+By default, the filter checks the Bearer
 `Authorization` header and the `access_token` query parameter. A successful
 verification publishes the configured payload under
 `envoy.filters.http.jwt_authn` dynamic metadata, adds the base64url payload to
@@ -350,9 +350,9 @@ payload metadata. This makes those values available to dynamic-metadata route
 matchers that inspect lists.
 
 `provider_name` requirements can be combined with `provider_and_audiences`,
-`requires_any`, and `requires_all`. An empty requirement allows a matched rule
-to continue without JWT verification. `allow_missing` accepts requests with no
-token and verifies tokens when present. `allow_missing_or_failed` publishes
+`requires_any`, and `requires_all`. An empty requirement skips JWT verification
+for a matched rule. `allow_missing` makes tokens optional and verifies tokens
+when present. `allow_missing_or_failed` publishes
 verified payloads while allowing missing or invalid tokens. `bypass_cors_preflight`
 lets CORS preflight requests continue through the filter chain. The default
 clock skew is 60 seconds. `max_lifetime` limits how long a valid token can
@@ -400,7 +400,7 @@ transport_socket:
 overrides. `PerRouteConfig` can select a named requirement or disable the filter
 at route-configuration, virtual-host, route, or weighted-cluster scope. A
 failure returns HTTP 401, or HTTP 403 for a disallowed audience. Set
-`strip_failure_response` to return the status without response details. The
+`strip_failure_response` to return just the status. The
 filter records successful and denied requests under
 `http.<stat_prefix>.jwt_authn.ok` and `http.<stat_prefix>.jwt_authn.denied`.
 
@@ -532,8 +532,8 @@ Add the filter before the router and provide a `CsrfPolicy` with the required
 `additional_origins` uses Envoy string matchers against the normalized source
 host-and-port. `shadow_enabled` evaluates and records origin outcomes while
 allowing the request to continue when enforcement is sampled off. Runtime keys
-on both fractional settings use the configured default fractions when no
-runtime value is present.
+on both fractional settings use the configured default fractions when the
+runtime value is unset.
 
 `typed_per_filter_config` can supply a policy at route-configuration,
 virtual-host, route, and weighted-cluster scopes. The most specific configured
@@ -596,7 +596,7 @@ server delivers the parsed request to the HTTP connection manager.
 ## HTTP connection idle timeout
 
 `common_http_protocol_options.idle_timeout` limits how long a downstream
-connection stays open without active requests. It defaults to one hour, and
+connection stays open while idle. It defaults to one hour, and
 `0s` disables the timeout. The timer is suspended while HTTP/1.1 requests or
 HTTP/2 streams are active and starts again when the connection becomes idle.
 
@@ -671,7 +671,7 @@ http1_safe_max_connection_duration: true
 
 Set `add_user_agent: true` to apply the bootstrap node identity to each request
 before HTTP filters run. The connection manager fills `user-agent` from
-`bootstrap.node.cluster` when the request has no value, and sets
+`bootstrap.node.cluster` when the request omits the value, and sets
 `x-envoy-downstream-service-cluster` to that cluster. When
 `bootstrap.node.id` has a value, the connection manager sets
 `x-envoy-downstream-service-node` to the node ID. The setting defaults to
@@ -775,7 +775,7 @@ The `matcher` and `shadow_matcher` fields support ordered matcher lists and
 exact or longest-prefix matcher trees. Request headers, source and destination
 addresses and ports, requested server names, peer-certificate SAN or subject
 values, dynamic metadata, and network namespace values can supply matcher input.
-When no namespace path is configured, the network-namespace input is empty.
+The network-namespace input defaults to an empty value until a namespace path is configured.
 Matcher actions use the same ALLOW, DENY, and LOG decisions as rules. The
 `keep_matching` option continues
 evaluation through later list entries and the configured `on_no_match` action.
@@ -1024,8 +1024,8 @@ keeps an existing key in the selected namespace. An empty namespace uses
 
 `allow_content_types` defaults to `application/json`, including when the list
 is empty. `allow_content_types_regex` adds a regular-expression match, and
-`allow_empty_content_type` enables requests or responses with no content-type
-header. Request bodies are buffered for extraction before route selection.
+`allow_empty_content_type` accepts requests and responses that omit the
+content-type header. Request bodies are buffered for extraction before route selection.
 Eligible response bodies are buffered for extraction so their metadata is
 available to response filters. Responses outside the configured content types
 continue through the stream unless an earlier response filter can make their
@@ -1223,7 +1223,7 @@ The filter compresses eligible request bodies before sending them upstream and
 captures the downstream `Accept-Encoding` value before an optional upstream
 header removal. Compressed request and response bodies carry
 `Content-Encoding: gzip`. Compressed responses include `Vary: Accept-Encoding`
-and stream without the original `Content-Length`. Strong ETags are removed by
+and omit the original `Content-Length` as they stream. Strong ETags are removed by
 default or can be weakened with `weaken_etag_on_compress`. Compression
 eligibility follows the `Cache-Control: no-transform` directive, existing
 content encodings, configured response-code exclusions, content-type matchers,
@@ -1309,7 +1309,7 @@ typed_per_filter_config:
     disabled: true
 ```
 
-When a request has no `Content-Length`, Buffer populates it after the body is
+When a request omits `Content-Length`, Buffer sets it after the body is
 complete. The layered runtime key
 `envoy.reloadable_features.buffer_filter_populate_content_length` controls this
 behavior. Buffer applies its size limit at its configured filter position, so
@@ -1321,8 +1321,8 @@ preserving retry and mirror replay.
 
 The Body Size Limit filter enforces `max_request_bytes` while request data flows
 through the configured filter chain. A request with a larger `Content-Length`
-receives HTTP 413 during header decoding. Requests without a declared length are
-checked as their body streams. A zero or omitted limit disables enforcement.
+receives HTTP 413 during header decoding. For requests that omit the length,
+the filter checks the body as it streams. A zero or omitted limit disables enforcement.
 
 Place the filter before the router and set its UInt64 request-size limit.
 
@@ -1349,8 +1349,8 @@ typed_per_filter_config:
 
 The filter measures request bytes at its configured position. Placing it after
 request decompression measures the decoded body, and placing it before request
-compression measures the incoming body. Enforcement remains streaming for
-requests with and without `Content-Length`.
+compression measures the incoming body. Enforcement remains streaming
+whether the request includes or omits `Content-Length`.
 
 ## HTTP fault injection
 
@@ -1467,8 +1467,8 @@ values.
 Each generated descriptor can set `hits_addend` to a fixed `number` or a
 single substitution `format`. A positive addend spends that many tokens from
 the matched descriptor bucket. Set `is_negative_hits: true` to return tokens,
-up to the bucket's configured capacity. A policy without `hits_addend` spends
-one token. Formatted values are converted to whole token counts and support
+up to the bucket's configured capacity. A policy spends one token by default when
+it omits `hits_addend`. Formatted values are converted to whole token counts and support
 request values such as `%REQ(x-usage)%`.
 
 ```yaml
@@ -1626,8 +1626,8 @@ minimum. Matching requests include the `x-envoy-upstream-healthchecked-cluster`
 response header, using `node.cluster` from the bootstrap configuration.
 
 Static endpoint statuses also guide upstream selection. Healthy endpoints receive
-traffic first, with degraded endpoints receiving spillover when healthy capacity is
-insufficient. When availability falls below the cluster's healthy-panic threshold,
+traffic first, with degraded endpoints receiving spillover once healthy endpoints reach
+capacity. When availability falls below the cluster's healthy-panic threshold,
 Envoy's panic behavior uses the configured cluster hosts. The threshold defaults to
 50 percent and can be configured with `common_lb_config.healthy_panic_threshold`.
 `common_lb_config.zone_aware_lb_config.fail_traffic_on_panic` makes panic-mode
@@ -1793,7 +1793,7 @@ fallback header and maximum output length, as in
 `%REQ(x-tenant?x-default):32%`.
 
 `%PATH(X:Y)%` reads the request path. `X` selects `WQ` (with the query) or
-`NQ` (without the query), defaulting to `WQ`. `Y` selects `ORIG`, `PATH`, or
+`NQ` (path only), defaulting to `WQ`. `Y` selects `ORIG`, `PATH`, or
 `ORIG_OR_PATH`, defaulting to `ORIG_OR_PATH`.
 `%QUERY_PARAM(name)%` reads the first matching query parameter, while
 `%QUERY_PARAMS(ORIG)%` (the default) preserves the full query string and
@@ -1824,8 +1824,9 @@ With `use_remote_address` enabled, zero trusted hops selects the direct socket
 address, and a positive hop count selects that numbered address from the right
 side of XFF. With `use_remote_address` disabled, zero trusted hops selects the
 last XFF address, and a positive hop count selects the next address beyond the
-configured trusted hops. An XFF list without enough addresses uses the direct
-socket address. `original_ip_detection_extensions` can select the built-in XFF
+configured trusted hops. If the requested position falls outside the XFF
+list, the detector uses the direct socket address.
+`original_ip_detection_extensions` can select the built-in XFF
 detector with trusted CIDRs or hop counts, and the custom-header detector. The
 extensions run in order until one finds an address. XFF trusted CIDRs are
 checked from right to left, and only the configured proxy ranges are skipped.
@@ -1851,8 +1852,8 @@ The direct downstream connection operators expose socket addresses and ports
 through `%DOWNSTREAM_DIRECT_REMOTE_ADDRESS%`,
 `%DOWNSTREAM_DIRECT_LOCAL_ADDRESS%`, `%DOWNSTREAM_DIRECT_REMOTE_PORT%`, and
 `%DOWNSTREAM_DIRECT_LOCAL_PORT%`. The corresponding `*_ADDRESS_WITHOUT_PORT`
-operators return an address without its port, with an optional IPv4 or IPv6
-prefix length for CIDR masking. The standard local operators expose the local
+operators return just the address and accept an optional IPv4 or IPv6 prefix
+length for CIDR masking. The standard local operators expose the local
 downstream socket address and port.
 
 ## Scoped header additions

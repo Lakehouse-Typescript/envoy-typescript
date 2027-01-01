@@ -31,8 +31,8 @@ route:
 Each policy selects either a static `cluster` or a `cluster_header`. Header
 selection uses the first raw request-header value. HTTP/1 `:authority` selection
 uses the incoming `Host` value. When `runtime_fraction` is configured, its
-`default_value` sets the fixed sampling percentage. Policies without a
-`runtime_fraction` mirror every eligible request. A configured `runtime_key`
+`default_value` sets the fixed sampling percentage. By default, policies mirror
+every eligible request. A configured `runtime_key`
 resolves through the layered runtime configuration and uses `default_value` as
 its fallback.
 

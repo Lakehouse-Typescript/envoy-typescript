@@ -23,8 +23,8 @@ listener_filters:
 ```
 
 The listener accepts PROXY protocol v1 and v2 by default. Set
-`allow_requests_without_proxy_protocol` to `true` when the listener also
-accepts connections without a PROXY header. `disallowed_versions` selects the
+`allow_requests_without_proxy_protocol` to `true` to make the PROXY header optional
+for incoming connections. `disallowed_versions` selects the
 versions the listener processes. Listener `pass_through_tlvs` selects v2 TLVs
 stored with the connection for upstream propagation.
 
@@ -44,7 +44,7 @@ proxy_protocol_tlv_merge_policy: OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD
 ```
 
 `ADD_IF_ABSENT` keeps incoming TLVs when the listener stored PROXY state and
-uses the configured entries when it did not. `OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD`
+uses the configured entries when that state is absent. `OVERWRITE_BY_TYPE_IF_EXISTS_OR_ADD`
 places configured entries first and retains incoming entries with other types.
 `APPEND_IF_EXISTS_OR_ADD` preserves incoming entries followed by configured
 entries, including repeated types.

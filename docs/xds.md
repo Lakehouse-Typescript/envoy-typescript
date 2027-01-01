@@ -196,8 +196,8 @@ Downstream and upstream TLS contexts can resolve a certificate with
 `tls_certificate_sds_secret_configs` and a trust bundle with
 `validation_context_sds_secret_config`. References with `sds_config.ads` join
 the shared ADS stream. The SDS source accepts `resource_api_version: V3` and an
-`initial_fetch_timeout`, which defaults to 15 seconds. A reference without
-`sds_config` resolves from `static_resources.secrets`.
+`initial_fetch_timeout`, which defaults to 15 seconds. If a reference omits
+`sds_config`, it resolves from `static_resources.secrets`.
 
 Downstream TLS contexts can reference multiple certificate secrets. Each
 configured reference retains its certificate-selection slot as SDS resources
@@ -301,8 +301,8 @@ NACKed with the last accepted resource version while the active route table
 continues serving traffic.
 
 For a route configuration with VHDS, the proxy keeps its RDS virtual hosts and
-loads additional virtual hosts on demand over Delta ADS. When no existing host
-matches a request authority, the VHDS subscription requests the alias
+loads additional virtual hosts on demand over Delta ADS. For an unmatched
+request authority, the VHDS subscription requests the alias
 `<route_config_name>/<authority>`. The management server can return a resource
 under a canonical name and include that alias. Dynamic virtual hosts join the
 route table with VHDS precedence. Empty resource responses resolve unknown
@@ -342,7 +342,7 @@ expire, after which the listener is ready with accepted assignments, route
 tables, and dynamic listeners received so far. A value of `0s` keeps the initial
 fetch open until its first resource update or an xDS update error. The first
 VHDS response completes the initial load for its route configuration, including
-an empty response when no virtual hosts are available yet.
+an empty response while the virtual host list is empty.
 
 ADS streams reconnect with an exponential delay that starts at 500 milliseconds
 and grows to 30 seconds. Reconnect requests carry the last accepted version for

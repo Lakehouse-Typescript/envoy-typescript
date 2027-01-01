@@ -144,9 +144,9 @@ ECDSA certificate on P-256, P-384, or P-521 is preferred when supported by the
 client, followed by RSA. When multiple certificates share a name and key type,
 the first configured certificate is selected.
 
-Connections without SNI scan the configured certificates for a compatible key
+When a client omits SNI, the listener scans the certificates for a compatible key
 type. `full_scan_certs_on_sni_mismatch` enables the same key-type scan when the
-client sends an SNI name with no matching certificate. With the default
+client sends an unmatched SNI name. With the default
 `false` setting, the first configured certificate is used as the fallback for
 an unmatched SNI name.
 
@@ -209,7 +209,7 @@ set_current_client_cert_details:
   format: JSON
 ```
 
-`SANITIZE` starts each request without inherited XFCC entries. `FORWARD_ONLY`
+`SANITIZE` clears inherited XFCC entries at the start of each request. `FORWARD_ONLY`
 forwards the existing value for requests with a downstream client certificate.
 `APPEND_FORWARD` adds the current certificate to prior entries, and
 `SANITIZE_SET` writes the current certificate as the request's XFCC value.
@@ -227,8 +227,8 @@ Use `forward_client_cert_matcher` to select forwarding behavior for each
 request. Matcher lists support request-header string matches, boolean predicate
 composition, and nested matchers. Matcher trees support exact and prefix
 request-header values. Each action can set its forwarding mode and certificate
-detail fields, with static HCM settings as the fallback when no action is
-selected.
+detail fields, with static HCM settings as the fallback when the selected
+action is absent.
 
 ```yaml
 forward_client_cert_matcher:

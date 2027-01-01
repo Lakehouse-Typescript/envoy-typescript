@@ -67,9 +67,8 @@ compares every endpoint and chooses uniformly among ties.
 
 For unequal weights, Envoy's earliest-deadline scheduler uses each endpoint's
 configured weight divided by `(active requests + 1)^active_request_bias`.
-`active_request_bias` defaults to `1.0` when omitted. A value of zero keeps the
-configured endpoint weights in the scheduling calculation without scaling them
-by active requests.
+`active_request_bias` defaults to `1.0` when omitted. A value of zero uses the
+configured endpoint weights directly, independently of active request counts.
 
 The ordered `load_balancing_policy.policies` list follows Envoy's fallback-chain
 contract. The proxy selects the first supported extension in configuration
@@ -205,8 +204,8 @@ load_balancing_policy:
 The weight calculation uses `rps_fractional` as queries per second and applies
 `error_utilization_penalty` to the `eps / rps_fractional` error rate. Utilization
 is selected from the configured metric names first, followed by
-`application_utilization`, then `cpu_utilization`. An endpoint without a fresh,
-usable report receives the median weight of endpoints with usable reports.
+`application_utilization`, then `cpu_utilization`. Until an endpoint supplies a fresh,
+usable report, it receives the median weight of endpoints with usable reports.
 `blackout_period` sets how long continuous reports are observed before their
 weight takes effect, `weight_expiration_period` sets the freshness window, and
 weight updates run at the configured period with a 100 ms minimum.
@@ -372,8 +371,8 @@ load_balancing_policy:
 Sources are read in configuration order, and addresses within each value keep
 their listed order. A matching address is selected for the request. Additional
 addresses are available to subsequent retry attempts, and the configured
-fallback policy selects a host when no source address matches or the list is
-exhausted. `selected_host_key` writes the chosen endpoint address to request
+fallback policy selects a host when source address matching fails or the
+list is exhausted. `selected_host_key` writes the chosen endpoint address to request
 dynamic metadata for later filters and response formatting.
 In a nested fallback chain, each reached policy writes its own selected-host
 key as the selection returns through the wrappers.
@@ -782,7 +781,7 @@ the accumulated hash available to following policies.
 The host key comes from the `envoy.lb.hash_key` string in endpoint metadata.
 When that key is empty or absent, `use_hostname_for_hashing` selects the
 endpoint hostname, and the socket address is used when hostname hashing is
-disabled or the hostname is unavailable.
+disabled or the hostname is absent.
 
 RingHash defaults to a 1024-entry minimum ring and an 8,388,608-entry maximum.
 Its hash function can be `XX_HASH` or `MURMUR_HASH_2`. Maglev defaults to a
@@ -882,9 +881,9 @@ clusters:
 
 The cluster also accepts the typed `envoy.clusters.original_dst` extension
 configuration. Dynamic hosts use the cluster's existing HTTP connection pools,
-and idle hosts are retired on the configured cleanup interval. With no request
-override, Linux transparent connections use their recovered original socket
-destination, while other connections use the accepted socket's local IP and
+and idle hosts are retired on the configured cleanup interval. Unless the request
+overrides the destination, Linux transparent connections use their recovered
+original socket destination, while other connections use the accepted socket's local IP and
 port. TCP proxy connections use this same socket destination path. Original
 destination clusters can be used directly or as children of an aggregate
 cluster.

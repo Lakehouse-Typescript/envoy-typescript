@@ -24,8 +24,8 @@ http2_protocol_options:
   max_concurrent_streams: 256
 ```
 
-Both forms select HTTP/2 for the cluster. Without an upstream HTTP protocol
-selection, a cluster uses HTTP/1.1. The supported HTTP/2 settings are
+Both forms select HTTP/2 for the cluster. The default upstream HTTP protocol
+is HTTP/1.1. The supported HTTP/2 settings are
 `hpack_table_size`, `max_concurrent_streams`, `initial_stream_window_size`,
 and `initial_connection_window_size`. Their defaults follow Envoy v1.40.2.
 
@@ -116,7 +116,7 @@ the upstream header. HTTP/1 sockets and HTTP/2 sessions are pooled by that
 tuple, so a request keeps the address identity associated with its downstream
 connection. TCP proxy connections use the downstream socket tuple. Active
 HTTP/1, HTTP/2, and TCP health checks and out-of-band ORCA reporting use the
-same cluster transport. When a connection has no downstream address tuple,
+same cluster transport. When the downstream address tuple is absent,
 version 1 uses its upstream socket addresses and version 2 sends a LOCAL
 header. The PROXY header is written before the upstream TLS handshake.
 

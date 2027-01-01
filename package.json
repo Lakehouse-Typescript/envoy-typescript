@@ -81,7 +81,6 @@
   },
   "dependencies": {
     "@bufbuild/cel": ">=0.6.2",
-    "@bufbuild/protobuf": ">=2.6.2",
     "re2js": ">=2.11.0",
     "yaml": ">=2.8.1"
   },

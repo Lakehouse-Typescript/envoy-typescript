@@ -123,7 +123,8 @@ the first value associated with a configured key-value element. Key-value
 extraction reads the first header value, skips empty elements, and selects the
 first matching key. Index extractors join repeated header values with commas
 before splitting them.
-Missing fragments leave the request without a selected scope.
+The proxy selects a scope once all required fragments are present and match
+a configured key. A missing fragment leaves the scope unset.
 Inline scope definitions are available through
 `/config_dump?resource=inline_scoped_route_configs`.
 

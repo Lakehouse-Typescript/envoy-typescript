@@ -28,7 +28,7 @@ admin:
 When `allow_paths` contains matchers, the listener serves paths that match at
 least one entry. An exact `/stats` matcher can be paired with a prefix matcher
 when statistics are queried with parameters or through `/stats/prometheus`.
-With no path matchers, all implemented endpoints are available.
+By default, the admin interface exposes all implemented endpoints. Add path matchers to restrict access.
 
 ## Endpoints
 

@@ -45,4 +45,4 @@ unmatched origin continues upstream.
 `filter_enabled` and `shadow_enabled` accept Envoy fractional percentages. In
 shadow mode, origin validity is recorded while the request continues through
 the normal route. A `runtime_key` resolves through layered runtime values, with
-the configured default percentage used when that key has no active value.
+the configured default percentage used when that key is unset.
