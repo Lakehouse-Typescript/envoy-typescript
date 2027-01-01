@@ -2,7 +2,7 @@
 
 Run an Envoy-compatible proxy for HTTP, gRPC and TCP in Node.js. Start with listeners and upstream clusters in YAML, then update live routes and endpoints through xDS.
 
-Node.js 22.0+ · [`envoy-typescript` on npm](https://www.npmjs.com/package/envoy-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.0+ · [`envoy-typescript` on npm](https://www.npmjs.com/package/envoy-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/envoy-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 To embed the proxy in an application, run `npm install envoy-typescript`.
 
@@ -39,6 +39,18 @@ The server replies `Hello from the upstream`. Press Ctrl+C in the first two term
 After `npm run build`, use `node dist/bin.js --help` for options or `node dist/bin.js --version` to check the version. The installed command is `envoy`.
 
 Use `--config-path` for the bootstrap file and `--service-zone` for the local zone. The [Istio routing demo](https://github.com/Lakehouse-Typescript/istio-typescript) sends two requests through the proxy and uses a header to choose the backend.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `envoy` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/envoy" --version
+```
 
 ## Guides
 

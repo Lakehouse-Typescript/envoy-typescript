@@ -63,6 +63,14 @@ export type {
   UpstreamTlsConfig,
   VirtualHost,
   WeightedCluster,
+  ClusterLbPolicy,
+  ClusterLoadBalancingPolicy,
+  OutlierDetectionConfig,
+  SlowStartConfig,
+  EndpointLocality,
+  HttpRouteAction,
+  RetryPolicy,
+  DownstreamTlsConfig,
 } from './config.js';
 export type {
   UriTemplateMatchPattern,
