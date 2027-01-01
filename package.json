@@ -29,15 +29,18 @@
     },
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "module-sync": "./dist/index.js"
     },
     "./config": {
       "types": "./dist/config.d.ts",
-      "import": "./dist/config.js"
+      "import": "./dist/config.js",
+      "module-sync": "./dist/config.js"
     },
     "./proxy": {
       "types": "./dist/proxy.d.ts",
-      "import": "./dist/proxy.js"
+      "import": "./dist/proxy.js",
+      "module-sync": "./dist/proxy.js"
     },
     "./package.json": "./package.json"
   },
